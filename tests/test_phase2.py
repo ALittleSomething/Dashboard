@@ -5,7 +5,7 @@ Run:  /tmp/phase2-venv/bin/python tests/test_phase2.py
 (exits non-zero if any check fails; prints a summary at the end)
 
 Covers:
-- migration 001+002+003+004+005 on a v1-shaped DB (user_version 1 -> 7, rows kept)
+- migration 001+002+003+004+005 on a v1-shaped DB (user_version 1 -> 8, rows kept)
 - upload endpoint (multipart, multiple files + description + kind)
 - queue claim/resolve state machine (double-claim, bad status, 404s)
 - FRIDAY queue analysis against a stub Ollama server (groceries /
@@ -197,7 +197,7 @@ def main():
     check("migrate.py exits 0", r.returncode == 0, r.stderr[-300:])
     conn = sqlite3.connect(DB)
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("migration stamps user_version 7", v == 7, f"got {v}")
+    check("migration stamps user_version 8", v == 8, f"got {v}")
     check("3 calorie entries preserved", conn.execute(
         "SELECT COUNT(*) FROM calorie_entries").fetchone()[0] == 3)
     check("1,599 kcal preserved", conn.execute(
@@ -222,7 +222,7 @@ def main():
         [sys.executable, os.path.join(REPO, "migrations", "migrate.py"),
          "--db", DB], capture_output=True, text=True)
     check("migration re-run is a clean no-op",
-          r.returncode == 0 and "Already at user_version 7" in r.stdout,
+          r.returncode == 0 and "Already at user_version 8" in r.stdout,
           r.stdout[-200:])
 
     # -- 2. start the app ---------------------------------------------

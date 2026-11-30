@@ -1,0 +1,41 @@
+{# Add grocery item #}
+<div class="modal-overlay" id="modal-add-grocery" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add grocery item">
+    <div class="modal-head">
+      <div><h3>Add grocery item</h3><p>{{ copy.add_grocery_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form method="post" action="/groceries/add" class="entry-form">
+      <div class="form-grid">
+        <div class="field"><label for="g-name">Item *</label>
+          <input id="g-name" name="name" type="text" placeholder="e.g. Chicken breasts" required></div>
+        <div class="field"><label for="g-qty">Quantity</label>
+          <input id="g-qty" name="quantity" type="number" step="any" min="0" placeholder="1"></div>
+        <div class="field"><label for="g-unit">Unit</label>
+          <input id="g-unit" name="unit" type="text" placeholder="pack, g, kg, bottle…"></div>
+        <div class="field"><label for="g-store">Store / place</label>
+          <input id="g-store" name="store" type="text" placeholder="e.g. Tesco, Aldi"></div>
+        <div class="field"><label for="g-price">Price (£)</label>
+          <input id="g-price" name="price" type="number" step="any" min="0" placeholder="—"></div>
+        <div class="field"><label for="g-expiry">Expiry date</label>
+          <input id="g-expiry" name="expiry_date" type="date"></div>
+        <div class="field"><label for="g-storage">Storage</label>
+          <select id="g-storage" name="storage">
+            <option value="">—</option>
+            {% for s in grocery_storage %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="g-purchase">Linked purchase (shopping trip)</label>
+          <select id="g-purchase" name="purchase_id">
+            <option value="">No linked purchase</option>
+            {% for t in transactions %}
+            <option value="{{ t['id'] }}">{{ t['tx_date'] }} — {{ t['merchant'] }} · {{ fmt_money(t['amount']) }}</option>
+            {% endfor %}
+          </select></div>
+        <div class="field wide"><label for="g-notes">Notes</label>
+          <input id="g-notes" name="notes" type="text" placeholder="Optional"></div>
+      </div>
+      <button class="btn primary" type="submit">{{ icon('plus', 15) }} Add item</button>
+    </form>
+  </div>
+</div>
+

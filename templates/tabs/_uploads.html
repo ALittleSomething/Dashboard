@@ -1,0 +1,38 @@
+  <!-- ================= UPLOADS ================= -->
+  <section id="tab-uploads" class="tab-panel {{ 'active' if tab == 'uploads' else '' }}">
+    <div class="sec-head"><h2>{{ icon('upload', 17) }} Uploads</h2>
+      <span class="sec-actions"><span class="hint">{{ copy.uploads_hint }}</span>
+      <button class="icon-btn gear-btn" type="button" title="Uploads settings" aria-label="Uploads settings" data-open-settings="uploads">{{ icon('gear', 16) }}</button>
+      <button class="btn primary" type="button" data-open-modal="modal-upload">{{ icon('upload', 15) }} Upload photos</button></span></div>
+
+    <div class="sec-head"><h2>{{ icon('inbox', 17) }} Queue</h2><span class="hint">{{ copy.queue_hint }}</span></div>
+    {% if queue_items %}
+    <div class="queue-list scroll-list scroll-tall">
+      {% for q in queue_items %}
+      {% set st = q['status'] %}
+      {% if st == 'done' %}{% set pill = 'b-green' %}{% set label = 'Done' %}
+      {% elif st == 'processing' %}{% set pill = 'b-accent' %}{% set label = 'Processing' %}
+      {% elif st == 'needs_review' %}{% set pill = 'b-amber' %}{% set label = 'Needs review' %}
+      {% elif st == 'failed' %}{% set pill = 'b-red' %}{% set label = 'Failed' %}
+      {% else %}{% set pill = 'b-amber' %}{% set label = 'Pending' %}{% endif %}
+      <div class="card queue-item">
+        <div class="queue-head">
+          <span class="badge {{ pill }}">{{ label }}</span>
+          <span class="q-kind">{{ q['kind'] }}</span>
+          <span class="q-time">#{{ q['id'] }} · {{ q['created_at'] }}</span>
+        </div>
+        {% if q['description'] %}<div class="queue-desc">{{ q['description'] }}</div>{% endif %}
+        {% if q['file_urls'] %}
+        <div class="upload-thumbs">
+          {% for u in q['file_urls'] %}<a href="{{ u }}" target="_blank" rel="noopener"><img src="{{ u }}" alt="Uploaded photo" loading="lazy"></a>{% endfor %}
+        </div>
+        {% endif %}
+        {% if q['result_summary'] %}<div class="queue-result">{{ q['result_summary'] }}</div>{% endif %}
+        <div class="queue-meta">{% if q['processed_by'] %}Processed by {{ q['processed_by'] }} · {% endif %}{{ q['files'] | length }} photo(s){% if q['source'] %} · via {{ q['source'] }}{% endif %}</div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty">{{ icon('upload', 26) }}{{ copy.uploads_empty }}</p>
+    {% endif %}
+  </section>

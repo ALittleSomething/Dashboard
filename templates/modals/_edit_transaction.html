@@ -1,0 +1,38 @@
+{# Edit a transaction (Finance tab) — one shared modal, filled from the
+   row's data-* attributes by _scripts.html. Same fields as Add record. #}
+<div class="modal-overlay" id="modal-edit-transaction" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Edit transaction">
+    <div class="modal-head">
+      <div><h3>Edit transaction</h3><p>{{ copy.edit_tx_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form id="edit-tx-form" method="post" action="" class="entry-form">
+      <div class="form-grid">
+        <div class="field wide"><label for="et-merchant">Merchant / description *</label>
+          <input id="et-merchant" name="merchant" type="text" required></div>
+        <div class="field"><label for="et-amount">Amount (£) *</label>
+          <input id="et-amount" name="amount" type="number" step="any" required></div>
+        <div class="field"><label for="et-date">Date</label>
+          <input id="et-date" name="tx_date" type="date"></div>
+        <div class="field"><label for="et-category">Category</label>
+          <select id="et-category" name="category">
+            {% for c in tx_categories %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="et-account">Paid from</label>
+          <select id="et-account" name="account_id">
+            <option value="">—</option>
+            {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }}</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="et-method">Card</label>
+          <input id="et-method" name="payment_method" type="text" list="card-list"></div>
+        <div class="field wide"><label for="et-path">Path</label>
+          <input id="et-path" name="payment_path" type="text" list="path-list"></div>
+        <div class="field"><label for="et-reward">Cashback %</label>
+          <input id="et-reward" name="reward_rate" type="number" step="any" min="0"></div>
+        <div class="field wide"><label for="et-note">Note</label>
+          <input id="et-note" name="note" type="text"></div>
+      </div>
+      <button class="btn primary" type="submit">Save changes</button>
+    </form>
+  </div>
+</div>

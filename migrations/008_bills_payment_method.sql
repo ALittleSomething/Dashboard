@@ -1,0 +1,20 @@
+-- Migration 008 — how each bill is paid (v7 -> v8 user_version)
+--
+-- Applies to an EXISTING user_version-7 database in place. Safe to run
+-- repeatedly: the column is added only if missing (the guard in
+-- migrate.py checks PRAGMA table_info first).
+--
+-- What changes (all on bills, all optional/nullable):
+--   * payment_method TEXT — how the bill is paid, e.g. "Zilch card" or
+--     "Revolut main account". The table already had name, payee,
+--     due_day (day of the month) and amount; this was the missing
+--     piece — the Bills section must show how each bill is paid, and
+--     until now that only lived inside the free-text notes ("Monthly,
+--     charged on Zilch card").
+--   * Backfill: rows whose notes say "charged on X" get payment_method
+--     = X (notes are left untouched). Rows without that phrase stay
+--     NULL until filled in from the Bills section — nothing is guessed.
+--   * No rows are deleted or rewritten otherwise; no seeds change.
+--     Seed data still holds only Rent + Council Tax — bills are data,
+--     never hardcoded.
+ALTER TABLE bills ADD COLUMN payment_method TEXT;

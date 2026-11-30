@@ -1,6 +1,6 @@
 # Dashboard — deploy copy for ~/stacks/dashboard/ on the VPS.
 # The port is published ONLY on the Tailscale IP: never on 0.0.0.0.
-# Copy this file plus app.py, schema.sql, seed.py, templates/ and
+# Copy this file plus app.py, schema.sql, seed.py, dashboard/, templates/ and
 # requirements.txt into ~/stacks/dashboard/, create a .env (see .env.example),
 # then:  docker compose up -d --build
 services:

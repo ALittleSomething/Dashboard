@@ -1,0 +1,70 @@
+{# Add record (Finance): one pop-up, two tabs — payment or transfer. #}
+<div class="modal-overlay" id="modal-add-record" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add record">
+    <div class="modal-head">
+      <div><h3>Add record</h3><p>{{ copy.add_record_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <div class="modal-tabs" role="tablist">
+      <button type="button" class="modal-tab-btn active" data-modal-tab="payment">{{ icon('wallet', 15) }} Payment</button>
+      <button type="button" class="modal-tab-btn" data-modal-tab="transfer">{{ icon('swap', 15) }} Transfer</button>
+    </div>
+    <div class="modal-tab-panel active" data-modal-panel="payment">
+      <form method="post" action="/transactions/add" class="entry-form">
+        <div class="form-grid">
+          <div class="field"><label for="ar-merchant">Merchant *</label>
+            <input id="ar-merchant" name="merchant" type="text" placeholder="e.g. Tesco, Joe &amp; The Juice" required></div>
+          <div class="field"><label for="ar-amount">Amount (£) *</label>
+            <input id="ar-amount" name="amount" type="number" step="any" min="0" placeholder="0.00" required></div>
+          <div class="field"><label for="ar-date">Date</label>
+            <input id="ar-date" name="tx_date" type="date" value="{{ today }}"></div>
+          <div class="field"><label for="ar-category">Category</label>
+            <select id="ar-category" name="category">
+              {% for c in tx_categories %}<option>{{ c }}</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="ar-account">Paid from</label>
+            <select id="ar-account" name="account_id">
+              <option value="">Paid from…</option>
+              {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }}</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="ar-card">Card</label>
+            <input id="ar-card" name="payment_method" type="text" list="card-list" placeholder="e.g. Zilch">
+            <datalist id="card-list">
+              {% for m in payment_methods %}<option value="{{ m }}">{% endfor %}
+            </datalist></div>
+          <div class="field"><label for="ar-path">Path</label>
+            <input id="ar-path" name="payment_path" type="text" placeholder="e.g. Zilch → PayPal+ → Revolut Savings"></div>
+          <div class="field"><label for="ar-rate">Cashback / rewards %</label>
+            <input id="ar-rate" name="reward_rate" type="number" step="any" min="0" placeholder="e.g. 2"></div>
+          <div class="field wide"><label for="ar-note">Note</label>
+            <input id="ar-note" name="note" type="text" placeholder="Optional"></div>
+        </div>
+        <button class="btn primary" type="submit">{{ icon('plus', 15) }} Add payment</button>
+      </form>
+    </div>
+    <div class="modal-tab-panel" data-modal-panel="transfer">
+      <form method="post" action="/transfers/add" class="entry-form">
+        <div class="form-grid">
+          <div class="field"><label for="ar-from">From *</label>
+            <select id="ar-from" name="from_account_id" required>
+              <option value="">From…</option>
+              {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }} ({{ fmt_money(a['balance']) }})</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="ar-to">To *</label>
+            <select id="ar-to" name="to_account_id" required>
+              <option value="">To…</option>
+              {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }}</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="ar-tamount">Amount (£) *</label>
+            <input id="ar-tamount" name="amount" type="number" step="any" min="0" placeholder="0.00" required></div>
+          <div class="field"><label for="ar-tdate">Date</label>
+            <input id="ar-tdate" name="transfer_date" type="date" value="{{ today }}"></div>
+          <div class="field wide"><label for="ar-tnote">Note</label>
+            <input id="ar-tnote" name="note" type="text" placeholder="Optional"></div>
+        </div>
+        <button class="btn primary" type="submit">{{ icon('swap', 15) }} Transfer</button>
+      </form>
+    </div>
+  </div>
+</div>
+

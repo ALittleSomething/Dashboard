@@ -5,7 +5,7 @@ Run: /tmp/dash-venv/bin/python tests/test_work.py
 (exits non-zero if any check fails; prints a summary at the end)
 
 Covers:
-- migration 4 -> 7 on a v4-shaped DB (rows kept, 10 work days seeded,
+- migration 4 -> 8 on a v4-shaped DB (rows kept, 10 work days seeded,
   correct refs/statuses, Dec purchase links resolve to the matching
   transactions, 25 Nov transport unknown)
 - migration 005 re-runnable with no changes on second run
@@ -125,7 +125,7 @@ def start_server(handler_or_app, host="127.0.0.1", port=0):
 
 
 def main():
-    # -- 1. migration 4 -> 7 ----------------------------------------
+    # -- 1. migration 4 -> 8 ----------------------------------------
     build_v4_db(DB)
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
@@ -143,7 +143,7 @@ def main():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 7 after migration", v == 7, f"got {v}")
+    check("DB is user_version 8 after migration", v == 8, f"got {v}")
     after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
              for t in ("calorie_entries", "transactions",
                        "grocery_items", "agents")}

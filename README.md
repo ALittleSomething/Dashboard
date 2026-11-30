@@ -82,7 +82,12 @@ Data lives in a SQLite file on the VPS only.
   hours target the Work tab measures weeks against),
   `budget_anchor_day` (28 — salary date), `budget_period_start`
   (`2026-11-30`) and `budget_period_end` (`2026-12-27`).
-- **bills** — recurring bills (Rent / Council Tax) with due day + amount.
+- **bills** — recurring bills & subscriptions with name, payee, due day,
+  amount and `payment_method` (how it is paid, e.g. "Zilch card").
+  Full CRUD via the API (`GET` / `POST` / `PATCH` / `DELETE /api/bills`)
+  and the Add / Edit modals on the Finance tab — a bill never needs a
+  database command. Seed data holds only Rent + Council Tax; the section
+  is data-driven, never hardcoded.
 - **agents** — the personified-agent roster (JARVIS / EDITH / FRIDAY /
   DUM-E / U): `role`, `host`, `status` (`online` / `working` / `standby` /
   `warning` / `off`), `current_task`, `last_action`, `last_seen`. Agents
@@ -144,9 +149,7 @@ record at all** — its transport is `unknown`, with the note "First day
 and no ticket was invented for it. If a record for that day ever turns
 up, set the status and ref on the day itself.
 
-**Payslips.** Payslips arrive on the 28th of every month; the first is
-due 28 Dec 2026. The tab shows the empty state "No payslip yet — first
-one due 28 Dec. Add it when it arrives." until one is added. One
+**Payslips.** Payslips arrive on the 28th of every month. The tab shows the empty state "No payslip yet — add it when it arrives." until one is added. One
 payslip per month (`pay_month` UNIQUE — a duplicate gets 400).
 
 ## Budgets + balances (v6)
@@ -245,8 +248,10 @@ display + edit-panel pattern runs across all seven tabs:
   Combined Budget (£5/day) and Personal Budget (£2.50/day) — the amount
   in large type, a spent-of-target progress bar, the pot balance and
   days left in the period, plus rollover when anything is due. Below
-  them, a balances card with a pot-allocation donut (conic-gradient,
-  share per account), a per-account list grouped by type, and the total.
+  them, a balances section: a summary strip (total, savings pots,
+  main & wallets), a stacked allocation bar with a legend, and one
+  card per account type with the group total, its share of the total,
+  and the accounts inside it (zero-balance accounts shown dimmed).
 - **Add record pop-up (Finance).** The transfer form and the
   add-transaction form are NOT on the main screen. One prominent
   "Add record" button opens a single modal with two tabs — **Payment**
@@ -260,14 +265,17 @@ display + edit-panel pattern runs across all seven tabs:
   Every tab header has a small gear button that opens the pop-up
   straight to that page's panel; the form posts to `/settings` and
   returns to the tab it was opened from.
-- **Display-only cards, edit in a panel.** Budgets and bills (rent,
-  council tax) show as read-only cards — no open text boxes on the
-  main screen. Each card has an Edit button that opens an edit panel
-  (budget: daily target + notes via `POST /budgets/<id>`; bill: amount
-  via `POST /bills/<id>`). The same pattern covers the other add forms:
-  calorie entries, groceries, work days and payslips are all added from
-  modal buttons ("Add entry", "Add item", "Add work day", "Add payslip")
-  instead of inline cards, and photos from an "Upload photos" modal.
+- **Display-only cards, edit in a panel.** Budgets and bills show as
+  read-only cards — no open text boxes on the main screen. Each card
+  has an Edit button that opens an edit panel (budget: daily target +
+  notes via `POST /budgets/<id>`; bill: every field — name, payee, due
+  day, amount, how paid, notes — via `POST /bills/<id>`, filled from the
+  card by `_scripts.html`, same pattern as the transaction edit modal).
+  New bills come from an "Add bill" modal (`POST /bills/add`). The same
+  pattern covers the other add forms: calorie entries, groceries, work
+  days and payslips are all added from modal buttons ("Add entry",
+  "Add item", "Add work day", "Add payslip") instead of inline cards,
+  and photos from an "Upload photos" modal.
 - **Scrollable lists.** Every list — calorie entries, transactions,
   groceries, work days, payslips, agent events/messages/thoughts,
   queue, transfers, bills — sits in a fixed-height scroll container
@@ -333,7 +341,18 @@ updates in place. Full design + deploy steps in
 
 | File | What it is |
 |---|---|
-| `app.py` | The whole web app + JSON API |
+| `app.py` | Thin shim — re-exports `app` from the `dashboard/` package so `python app.py` and `import app` (tests) keep working |
+| `dashboard/` | The app, as a package (see [Layout](#layout-modular-refactor) below) |
+| `dashboard/config.py` | Env vars, paths, enums, limits, donut colours |
+| `dashboard/copy.py` | **All** user-facing text: seed notes, template copy (`TEMPLATE`), error strings (`ERR_*`) |
+| `dashboard/seeds.py` | Seed rows (accounts, budgets, agents, work days) — notes referenced from `copy.py` |
+| `dashboard/db.py` | SQLite connect / init / settings / existence checks |
+| `dashboard/util.py` | Number/date/time formatting helpers |
+| `dashboard/services/` | Business logic: `finance.py` (budgets, transactions, transfers), `work.py`, `calories.py`, `groceries.py`, `agents.py` |
+| `dashboard/auth.py` | Session login + API-key auth + `api_error` |
+| `dashboard/routes/web.py` | Session UI routes (`/dashboard`, form posts, edit pages) |
+| `dashboard/routes/api.py` | JSON API routes (`/api/*`, key auth) |
+| `dashboard/flask_app.py` | Creates the Flask app, teardown, context processor (`copy`, `donut_colors`) |
 | `seed.py` | Imports `calories-log.xlsx` into the DB (openpyxl) |
 | `schema.sql` | Table definitions, shared by app + seed (v7 schema) |
 | `migrations/001_link_purchases_groceries.sql` | v1 → v2 migration (idempotent) |
@@ -344,9 +363,10 @@ updates in place. Full design + deploy steps in
 | `migrations/006_budgets_balances.sql` | v5 → v6 migration: accounts + budgets + transfers, transactions.account_id (idempotent) |
 | `migrations/007_payment_method.sql` | v6 → v7 migration: transactions.payment_method, payment_path, reward_rate (idempotent) |
 | `migrations/migrate.py` | Runner for the migrations (guards + verification) |
+| `docs/copy-audit.md` | Content audit: the generic-copy rule, what changed, what was deliberately not changed |
 | `docs/agents-design.md` | The five-agent design: roster, brainboard, FRIDAY, safety rules |
 | `agents/friday/` | FRIDAY service: `friday.py`, `Dockerfile`, `docker-compose.yml`, `requirements.txt` |
-| `templates/` | `login.html`, `dashboard.html`, `edit_entry.html`, `entry_form.html`, `workday_form.html`, `edit_workday.html`, `payslip_form.html`, `edit_payslip.html`, `_styles.html` (design system), `_icons.html` (inline SVG icons) |
+| `templates/` | `login.html`, `dashboard.html` (thin shell — head, topbar, tab nav, includes), `tabs/_overview.html`, `tabs/_calories.html`, `tabs/_finance.html`, `tabs/_finance_balances.html`, `tabs/_finance_bills.html`, `tabs/_groceries.html`, `tabs/_work.html`, `tabs/_agents.html`, `tabs/_uploads.html`, `modals/_add_record.html`, `modals/_settings.html`, `modals/_add_entry.html`, `modals/_add_grocery.html`, `modals/_add_workday.html`, `modals/_add_payslip.html`, `modals/_upload.html`, `modals/_edit_budget.html`, `modals/_edit_transaction.html`, `_scripts.html` (inline JS), `_styles.html` (design system), `_icons.html` (inline SVG icons); plus the standalone edit pages `edit_entry.html`, `entry_form.html`, `workday_form.html`, `edit_workday.html`, `payslip_form.html`, `edit_payslip.html` |
 | `requirements.txt` | Flask, Waitress, openpyxl |
 | `Dockerfile` | `python:3.12-slim` image, serves on 8080 |
 | `docker-compose.yml` | Deploy copy for `~/stacks/dashboard/` on the VPS |
@@ -356,6 +376,42 @@ updates in place. Full design + deploy steps in
 from env vars only. **No user data in this repo either** — the SQLite DB and
 the `.xlsx` live only in the container volume / on the machine that runs the
 seed; `.gitignore` excludes `*.db`, `*.xlsx`, `.env` and `data/`.
+
+## Layout (modular refactor)
+
+The app is a package, not a monolith, so a change touches one small file:
+
+- **Copy:** change text in `dashboard/copy.py` only (`TEMPLATE` for
+  rendered copy, `ERR_*` for error strings — web strings end with a
+  period and are capitalised, API strings are lowercase without one).
+  Templates reference it as `{{ copy.<key> }}`; the context processor
+  in `flask_app.py` injects `copy` (and `donut_colors`) into every
+  template. Copy rule: generic and stable, important info only, less
+  text / more organised info — see `docs/copy-audit.md`.
+- **A route:** add the handler in `dashboard/routes/web.py` (session
+  UI) or `dashboard/routes/api.py` (JSON API) — both decorate the
+  shared `app` imported from `flask_app.py`; importing
+  `dashboard.routes` registers everything. No blueprints (they would
+  change `url_for` endpoint names). Business logic goes in
+  `dashboard/services/`, never in a route.
+- **A tab or modal:** one partial per tab under `templates/tabs/`,
+  one per modal under `templates/modals/`; `templates/dashboard.html`
+  is only the shell (head, topbar, nav, includes). Jinja `{% include %}`
+  shares context, so partials see the same variables.
+- **Replaceable components:** the Finance balances section is
+  `templates/tabs/_finance_balances.html` (scoped classes
+  `.bal-*`), and Bills & Subscriptions is
+  `templates/tabs/_finance_bills.html` — cards **plus** their edit
+  panels, so the whole section can be redesigned without touching
+  anything else. The bills section is data-driven; no personal bills
+  are hardcoded (see `docs/copy-audit.md`).
+- **Design tokens:** `templates/_styles.html` `:root` holds colours,
+  spacing (`--space-1`…`--space-6`), radii (`--r-*`, `--pill`),
+  shadows and `--card-pad`. A visual change is one token edit; values
+  are identical across light/dark unless the dark block overrides them.
+- **Seeds:** `dashboard/seeds.py` holds the seed rows, but
+  `migrations/migrate.py` carries its own literal copy of the same
+  seed (it must work standalone) — keep the two in sync by hand.
 
 ## Configuration (env vars)
 
@@ -464,8 +520,10 @@ python app.py                               # http://127.0.0.1:8080
   (salary 28th)": today spent vs daily target, period spent, days
   left, rollover due) each with an Edit button that opens an edit
   panel, **Transfers** (recent list, scrollable), the transaction list
-  with a **Paid from** column and delete (deleting gives the money back
-  to the account that paid; scrollable, newest first); each transaction
+  with a **Paid from** column, an edit icon per row (one shared edit
+  panel; amount/account changes refund the old deduction and apply the
+  new one, so balances stay in step) and delete (deleting gives the
+  money back to the account that paid; scrollable, newest first); each transaction
   shows the food eaten from it and the grocery items bought on it;
   budgets by category, and bills as display cards with an Edit button
   per bill. New records go through the **"Add record"** pop-up (Payment
@@ -485,7 +543,7 @@ python app.py                               # http://127.0.0.1:8080
   table (date, weekday, shift, break, work hours, transport badge +
   booking ref + linked finance transaction, notes) with add (via the
   "Add work day" pop-up) / edit / delete, and the payslip section
-  (empty state until the first payslip arrives 28 Dec 2026) with an
+  (empty state until the first payslip arrives) with an
   "Add payslip" pop-up for all payslip fields.
 - **Agents** — mission-control hub (phase 3): five personified agents
   (JARVIS / EDITH / FRIDAY / DUM-E / U) with live status from their own
@@ -509,8 +567,12 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 |---|---|---|
 | `GET` | `/api/calories[?date=YYYY-MM-DD]` | List calorie entries (incl. `purchase_id`) |
 | `POST` | `/api/calories` | Add an entry (JSON; requires `entry_date`, `item`, `kcal`; any other column accepted, incl. `purchase_id` — rejected with 400 if the purchase does not exist) |
+| `PATCH` | `/api/calories/<id>` | Edit an entry — only the keys present change; required fields must stay filled, linked purchase must exist; unknown id → 404 |
+| `DELETE` | `/api/calories/<id>` | Delete an entry; unknown id → 404 |
 | `GET` | `/api/transactions[?month=YYYY-MM]` | List transactions |
 | `POST` | `/api/transactions` | Add a transaction (JSON; requires `merchant`, `amount`; `date`, `category`, `account`, `note` optional; `account_id` optional — when given it must exist and the amount is deducted from that account's balance; the text `account` label is filled from the account's name when not supplied; `payment_method`, `payment_path`, `reward_rate` optional — card tapped, full route, cashback % that applied) |
+| `PATCH` | `/api/transactions/<id>` | Edit a transaction — only the keys present change, a key set to null clears that column (`merchant`, `amount`, `tx_date`, `category`, `account`, `account_id`, `payment_method`, `payment_path`, `reward_rate`, `note`); amount / account changes refund the old deduction and apply the new one in the same commit, so balances stay in step; the `account` label follows the account unless one is given explicitly; unknown id → 404, empty body → 400 |
+| `DELETE` | `/api/transactions/<id>` | Delete a transaction — the money goes back to the account that paid; linked food / grocery items are unlinked, not deleted; unknown id → 404 |
 | `GET` | `/api/accounts` | List accounts (name, type, balance, currency) |
 | `POST` | `/api/accounts` | Add an account (JSON; requires `name`; `type` one of main/savings/credit/linked/wallet, `balance`, `currency`, `notes` optional; duplicate name → 400) |
 | `PATCH` | `/api/accounts/<id>` | Partial update (incl. `balance`); duplicate name or invalid type → 400 |
@@ -518,9 +580,15 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `GET` | `/api/budgets` | List budgets |
 | `POST` | `/api/budgets` | Add a budget (JSON; requires `name`; `categories` comma-separated or a list, `daily_target`, `pot_account_id`, `rollover_account_id`, `period_start`, `period_end`, `notes` optional; unknown pot/rollover account or end before start → 400) |
 | `PATCH` | `/api/budgets/<id>` | Partial update (same validation as POST) |
+| `DELETE` | `/api/budgets/<id>` | Delete a budget; unknown id → 404 |
 | `GET` | `/api/budgets/summary[?today=YYYY-MM-DD]` | Current-period budget state per budget: `daily_target`, `spent_today`, `spent_period`, `remaining_today`, `days_left`, `rollover_due` (null when the budget has no rollover account), plus the effective `period_start`/`period_end` |
+| `GET` | `/api/bills` | List bills & subscriptions, due-day order (each: `name`, `payee`, `amount`, `due_day`, `payment_method` — how it is paid) |
+| `POST` | `/api/bills` | Add a bill (JSON; requires `name`; `payee`, `due_day` 1–31, `amount`, `payment_method`, `notes` optional; duplicate name → 400) |
+| `PATCH` | `/api/bills/<id>` | Edit a bill — only the keys present change, a key set to null clears that column; name must stay non-empty, due_day 1–31, duplicate name → 400, unknown id → 404 |
+| `DELETE` | `/api/bills/<id>` | Delete a bill (nothing references bills, so nothing blocks it); unknown id → 404 |
 | `GET` | `/api/transfers` | List transfers, newest first (with from/to account names) |
 | `POST` | `/api/transfers` | Move money between accounts (JSON; requires `from_account_id`, `to_account_id`, `amount`; `transfer_date`, `note` optional; from ≠ to, amount > 0, from-balance ≥ amount, else 400; both balances update atomically) |
+| `DELETE` | `/api/transfers/<id>` | Undo a transfer — the money moves back (from account refunded, to account debited) and the row is deleted; no edit for transfers, delete + re-add instead; unknown id → 404 |
 | `GET` | `/api/groceries[?status=fresh\|used\|expired]` | List grocery items (each with `days_left`) |
 | `POST` | `/api/groceries` | Add a grocery item (JSON; requires `name`; `quantity`, `unit`, `purchase_id`, `store`, `price`, `expiry_date`, `storage`, `status`, `notes` optional) |
 | `PATCH` | `/api/groceries/<id>` | Partial update (incl. `status`) |
@@ -530,10 +598,14 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `GET` | `/api/work-days[?month=YYYY-MM]` | List work days (each with `work_hours`, `onsite_hours`) |
 | `POST` | `/api/work-days` | Add a work day (JSON; requires `work_date`; defaults 09:00/17:30/break 60; future dates default `not_covered`, past `unknown`; duplicate date → 400) |
 | `PATCH` | `/api/work-days/<id>` | Edit times/break/status/ref/notes; recomputes `work_minutes`; end ≤ start or break ≥ span → 400 |
+| `DELETE` | `/api/work-days/<id>` | Delete a work day; unknown id → 404 |
 | `GET` | `/api/work-days/summary?month=YYYY-MM` | Days, on-site/break/work hours for the month, per-ISO-week breakdown vs the 37.5 h contract (short/over), plus `needs_ticket` (today-or-later days not covered) |
 | `GET` | `/api/payslips` | List payslips, newest month first |
 | `POST` | `/api/payslips` | Add a payslip (JSON; requires `pay_month`; all money fields optional; duplicate month → 400) |
 | `PATCH` | `/api/payslips/<id>` | Partial update (duplicate month → 400) |
+| `DELETE` | `/api/payslips/<id>` | Delete a payslip; unknown id → 404 |
+| `GET` | `/api/settings` | All settings as one object (`daily_calorie_target`, `monthly_budget`, `budget_anchor_day`, `contract_hours_per_week`, `category_budgets`, …) |
+| `PATCH` | `/api/settings` | Upsert settings — only the keys present change; numeric targets must be numbers when non-blank, `budget_anchor_day` 1–28, `category_budgets` a JSON object (or a JSON string of one); empty body → 400 |
 | `GET` | `/api/summary` | Day totals, latest day, spend this month, targets, bills, accounts (list + total), budgets (current-period summary), groceries (`fresh` count + `expiring` counts), grand totals |
 | `POST` | `/api/uploads` | Upload photos for the queue (session auth, multipart: `images` + `description` + `kind`; returns the created pending row) |
 | `GET` | `/api/queue[?status=]` | List queue items, newest first (with `files` + `file_urls`) |
@@ -582,6 +654,38 @@ curl -s http://100.86.98.93:8080/api/groceries/expiring \
 # {"today": "2026-11-30", "groups": {"expired": [...], "today": [...],
 #  "tomorrow": [...], "this_week": [...]}, "counts": {...}}
 ```
+
+## Helper scripts
+
+`scripts/add_transaction.py` adds one transaction via the API in one
+command — same SSH-to-VPS path as `scripts/gmail_payment_sync.py`
+(key read from `~/stacks/dashboard/.env` on the VPS, never on this VM).
+Dry run by default; `--post` sends it.
+
+```bash
+python scripts/add_transaction.py "SpiceMarket" 5.00 --post
+python scripts/add_transaction.py "Uber" 0.00 --date 2026-12-01 \
+    --category Transport --account-id 4 --card Zilch \
+    --path "Zilch -> PayPal+ -> Revolut Savings" --reward-rate 2 --post
+python scripts/add_transaction.py --accounts   # list accounts (id, name, balance)
+```
+
+`scripts/gmail_payment_sync.py` is the Gmail → dashboard payment sync
+(dry run by default, `--post` to write; see `docs/payment-automation.md`).
+
+## API-first rule
+
+Every routine data change goes through the API — never raw SQL.
+Accounts, budgets, bills, settings, work days, payslips, groceries,
+calories, transactions and transfers all have `GET` + `POST` +
+`PATCH`/`DELETE` where the operation makes sense (see the table above).
+The one deliberate gap: transfers have no `PATCH` — a transfer is
+undone with `DELETE /api/transfers/<id>` (money moved back) and
+re-added, so a half-edited transfer can never leave balances wrong.
+The browser UI uses the session web forms (`POST /bills/add`,
+`POST /bills/<id>`, `POST /transactions/<id>`, …) with the same
+validation — the browser has no API key, so it cannot call the
+key-auth API directly; scripts and agents use the API.
 
 ## Verified locally (2026-11-30, this VM — v2)
 

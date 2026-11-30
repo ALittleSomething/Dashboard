@@ -1,0 +1,96 @@
+  <!-- ================= GROCERIES ================= -->
+  <section id="tab-groceries" class="tab-panel {{ 'active' if tab == 'groceries' else '' }}">
+    <div class="sec-head"><h2>{{ icon('basket', 17) }} Groceries</h2>
+      <span class="sec-actions"><span class="hint">{{ copy.groceries_hint }}</span>
+      <button class="icon-btn gear-btn" type="button" title="Groceries settings" aria-label="Groceries settings" data-open-settings="groceries">{{ icon('gear', 16) }}</button>
+      <button class="btn primary" type="button" data-open-modal="modal-add-grocery">{{ icon('plus', 15) }} Add item</button></span></div>
+
+    <div class="sec-head"><h2>Your items</h2></div>
+    <div class="search-wrap">{{ icon('search', 17) }}<input class="search" id="groc-search" type="search" placeholder="Search items, stores…"></div>
+    <div class="filter-chips" id="groc-chips">
+      <button type="button" class="chip active" data-filter="all">All <span class="count">{{ groceries|length }}</span></button>
+      <button type="button" class="chip" data-filter="fresh">Fresh <span class="count">{{ groceries | selectattr('status', 'equalto', 'fresh') | list | length }}</span></button>
+      <button type="button" class="chip" data-filter="used">Used <span class="count">{{ groceries | selectattr('status', 'equalto', 'used') | list | length }}</span></button>
+      <button type="button" class="chip" data-filter="expired">Expired <span class="count">{{ groceries | selectattr('status', 'equalto', 'expired') | list | length }}</span></button>
+    </div>
+
+    {% if groceries %}
+    <div class="scroll-list scroll-tall">
+      {% set fresh_items = groceries | selectattr('status', 'equalto', 'fresh') | list %}
+      {% set done_items = groceries | rejectattr('status', 'equalto', 'fresh') | list %}
+      {% if fresh_items %}
+      <div class="groc-section">Fresh — soonest expiry first</div>
+      {% for g in fresh_items %}
+      <div class="groc-row" style="--d: {{ loop.index0 * 0.03 }}s" data-status="fresh"
+           data-search="{{ ((g['name'] or '') ~ ' ' ~ (g['store'] or '') ~ ' ' ~ (g['notes'] or '')) | lower }}">
+        <span class="groc-ic">{{ icon('basket', 19) }}</span>
+        <div class="groc-main">
+          <div class="groc-name">{{ g['name'] }}{% if g['quantity'] is not none %} · {{ fmt_num(g['quantity']) }} {{ g['unit'] or '' }}{% endif %}</div>
+          <div class="groc-sub">
+            {% if g['store'] %}<span>{{ icon('store', 13) }} {{ g['store'] }}</span>{% endif %}
+            {% if g['storage'] %}<span class="pill">{{ g['storage'] }}</span>{% endif %}
+            {% if g['price'] is not none %}<span>{{ fmt_money(g['price']) }}</span>{% endif %}
+            {% if g['purchase_id'] and g['purchase_id'] in tx_by_id %}<span>{{ icon('link', 13) }} {{ tx_by_id[g['purchase_id']]['merchant'] }}</span>{% endif %}
+            {% if g['notes'] %}<span>· {{ g['notes'] }}</span>{% endif %}
+          </div>
+        </div>
+        <div class="groc-side">
+          {% if g['expiry_date'] %}
+            <div style="font-size:13px">{{ g['expiry_date'] }}</div>
+            {% if g['days_left'] is not none and g['days_left'] < 0 %}<span class="badge b-red">Expired {{ -g['days_left'] }}d ago</span>
+            {% elif g['days_left'] == 0 %}<span class="badge b-red">Expires today</span>
+            {% elif g['days_left'] == 1 %}<span class="badge b-amber">Tomorrow</span>
+            {% elif g['days_left'] <= 3 %}<span class="badge b-amber">in {{ g['days_left'] }} days</span>
+            {% elif g['days_left'] <= 7 %}<span class="badge b-amber">in {{ g['days_left'] }} days</span>
+            {% else %}<span class="badge b-green">in {{ g['days_left'] }} days</span>{% endif %}
+          {% else %}<span class="badge b-neutral">No expiry date</span>{% endif %}
+        </div>
+        <div class="groc-actions">
+          <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="status" value="used">
+            <button class="btn sm" type="submit">{{ icon('check', 13) }} Used</button>
+          </form>
+          <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="status" value="expired">
+            <button class="btn sm danger" type="submit">Expired</button>
+          </form>
+          <form method="post" action="/groceries/{{ g['id'] }}/delete" onsubmit="return confirm('Delete this item?')">
+            <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
+          </form>
+        </div>
+      </div>
+      {% endfor %}
+      {% endif %}
+      {% if done_items %}
+      <div class="groc-section">Used &amp; expired</div>
+      {% for g in done_items %}
+      <div class="groc-row done" style="--d: {{ loop.index0 * 0.03 }}s" data-status="{{ g['status'] }}"
+           data-search="{{ ((g['name'] or '') ~ ' ' ~ (g['store'] or '') ~ ' ' ~ (g['notes'] or '')) | lower }}">
+        <span class="groc-ic">{{ icon('check', 19) }}</span>
+        <div class="groc-main">
+          <div class="groc-name">{{ g['name'] }}{% if g['quantity'] is not none %} · {{ fmt_num(g['quantity']) }} {{ g['unit'] or '' }}{% endif %}</div>
+          <div class="groc-sub">
+            {% if g['store'] %}<span>{{ g['store'] }}</span>{% endif %}
+            {% if g['expiry_date'] %}<span>Expired {{ g['expiry_date'] }}</span>{% endif %}
+            {% if g['price'] is not none %}<span>{{ fmt_money(g['price']) }}</span>{% endif %}
+          </div>
+        </div>
+        <div class="groc-side"><span class="badge {{ 'b-green' if g['status'] == 'used' else 'b-red' }}">{{ g['status'] }}</span></div>
+        <div class="groc-actions">
+          <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="status" value="fresh">
+            <button class="btn sm" type="submit">Back to fresh</button>
+          </form>
+          <form method="post" action="/groceries/{{ g['id'] }}/delete" onsubmit="return confirm('Delete this item?')">
+            <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
+          </form>
+        </div>
+      </div>
+      {% endfor %}
+      {% endif %}
+    </div>
+    {% else %}
+      <p class="empty">{{ icon('basket', 26) }}{{ copy.groceries_empty }}</p>
+    {% endif %}
+  </section>
+

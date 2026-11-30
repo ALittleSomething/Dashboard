@@ -1,0 +1,26 @@
+{# Upload photos #}
+<div class="modal-overlay" id="modal-upload" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Upload photos">
+    <div class="modal-head">
+      <div><h3>Upload photos</h3><p>{{ copy.upload_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form id="upload-form" enctype="multipart/form-data" class="entry-form">
+      <div class="form-grid">
+        <div class="field wide"><label for="up-images">Photos * (up to 10 images)</label>
+          <input id="up-images" name="images" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple required>
+          <div class="file-hint">{{ copy.file_hint }}</div></div>
+        <div class="field wide"><label for="up-desc">Description</label>
+          <textarea id="up-desc" name="description" rows="2" placeholder="e.g. Weekly shop at Tesco — or: lunch, cheeseburger, 840 kcal"></textarea></div>
+        <div class="field"><label for="up-kind">What is it?</label>
+          <select id="up-kind" name="kind">
+            <option value="auto" selected>Auto — let FRIDAY decide</option>
+            {% for k in upload_kinds %}{% if k != 'auto' %}<option value="{{ k }}">{{ k }}</option>{% endif %}{% endfor %}
+          </select></div>
+      </div>
+      <button class="btn primary" type="submit" style="margin-top:16px">{{ icon('upload', 15) }} Upload for FRIDAY</button>
+      <div id="upload-error" class="error upload-error"></div>
+    </form>
+  </div>
+</div>
+

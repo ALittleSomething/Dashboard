@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Money: accounts, daily budgets, transfers, transactions.
+
+Balance rules live here and nowhere else:
+- creating a transaction deducts from its account (a negative amount adds);
+- deleting one gives the money back (routes/web.py);
+- a transfer moves money between two accounts atomically;
+- updating a transaction refunds the old deduction and applies the new one.
+"""
+import sqlite3
+from datetime import date, datetime, timedelta
+
+from .. import config, copy
+from ..db import account_exists, get_setting
+from ..util import as_int, num, valid_date
+
+
+def budget_anchor_day(db):
+    """Salary date the budget periods anchor to; 28 when missing/blank."""
+    value = as_int(get_setting(db, "budget_anchor_day"))
+    return value if value and 1 <= value <= 28 else 28
+
+
+def _add_months(year, month, delta):
+    """(year, month) shifted by delta months."""
+    idx = (year * 12 + (month - 1)) + delta
+    return idx // 12, idx % 12 + 1
+
+
+def anchor_period(today, anchor_day=28):
+    """The budget period containing today, anchored to the salary date:
+    it runs from the anchor day of one month to the day before it next
+    month (28th -> 27th)."""
+    if today.day >= anchor_day:
+        start = date(today.year, today.month, anchor_day)
+        y, m = _add_months(today.year, today.month, 1)
+        end = date(y, m, anchor_day) - timedelta(days=1)
+    else:
+        end = date(today.year, today.month, anchor_day) - timedelta(days=1)
+        y, m = _add_months(today.year, today.month, -1)
+        start = date(y, m, anchor_day)
+    return start, end
+
+
+def budget_period_for(row, today, anchor_day=28):
+    """The effective period for one budget row on a given day: the
+    row's stored period while today is inside it (the first period is
+    a stub starting 2026-11-30, not the 28th), otherwise the
+    anchor-day period containing today."""
+    try:
+        start = datetime.strptime(row["period_start"], "%Y-%m-%d").date()
+        end = datetime.strptime(row["period_end"], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        start = end = None
+    if start and end and start <= today <= end:
+        return start, end
+    return anchor_period(today, anchor_day)
+
+
+def budget_summary(db, today=None):
+    """Daily-budget state for the current period, per budget.
+
+    Returns {"today", "anchor_day", "period_start", "period_end",
+    "budgets": [...]} where each budget carries daily_target,
+    spent_today / spent_period (by transaction category),
+    remaining_today, days_left (full days after today until the period
+    ends), and rollover_due — for completed days in the period
+    (period start .. yesterday), the sum of max(0, daily_target -
+    spent that day); None when the budget has no rollover account.
+    On a DB without the v6 tables returns an empty summary instead
+    of raising.
+    """
+    today = today or datetime.now().date()
+    anchor = budget_anchor_day(db)
+    empty = {"today": today.strftime("%Y-%m-%d"), "anchor_day": anchor,
+             "period_start": None, "period_end": None, "budgets": []}
+    try:
+        rows = db.execute("SELECT * FROM budgets ORDER BY id").fetchall()
+        accounts = {r["id"]: dict(r) for r in db.execute(
+            "SELECT * FROM accounts").fetchall()}
+    except sqlite3.Error:
+        return empty
+    out = []
+    for row in rows:
+        start, end = budget_period_for(row, today, anchor)
+        categories = [c.strip() for c in
+                      (row["categories"] or "").split(",") if c.strip()]
+        daily = row["daily_target"]
+        spent_today = spent_period = 0.0
+        per_day = {}
+        if categories:
+            marks = ",".join("?" for _ in categories)
+            spent_today = db.execute(
+                "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
+                f"WHERE tx_date = ? AND category IN ({marks})",
+                [today.strftime("%Y-%m-%d")] + categories).fetchone()["s"]
+            spent_period = db.execute(
+                "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
+                f"WHERE tx_date BETWEEN ? AND ? AND category IN ({marks})",
+                [start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")]
+                + categories).fetchone()["s"]
+            for r in db.execute(
+                    "SELECT tx_date, COALESCE(SUM(amount),0) AS s "
+                    "FROM transactions "
+                    f"WHERE tx_date >= ? AND tx_date < ? "
+                    f"AND category IN ({marks}) GROUP BY tx_date",
+                    [start.strftime("%Y-%m-%d"),
+                     today.strftime("%Y-%m-%d")] + categories).fetchall():
+                per_day[r["tx_date"]] = r["s"]
+        rollover_due = None
+        if row["rollover_account_id"] is not None and daily is not None:
+            rollover_due = 0.0
+            day = start
+            while day < today:
+                rollover_due += max(
+                    0.0, daily - per_day.get(day.strftime("%Y-%m-%d"), 0.0))
+                day += timedelta(days=1)
+            rollover_due = round(rollover_due, 2)
+        pot = accounts.get(row["pot_account_id"] or -1)
+        roll = accounts.get(row["rollover_account_id"] or -1)
+        out.append({
+            "id": row["id"], "name": row["name"],
+            "categories": categories,
+            "daily_target": daily,
+            "pot_account": pot["name"] if pot else None,
+            "pot_balance": pot["balance"] if pot else None,
+            "rollover_account": roll["name"] if roll else None,
+            "rollover_balance": roll["balance"] if roll else None,
+            "period_start": start.strftime("%Y-%m-%d"),
+            "period_end": end.strftime("%Y-%m-%d"),
+            "spent_today": round(spent_today, 2),
+            "spent_period": round(spent_period, 2),
+            "remaining_today": (round(daily - spent_today, 2)
+                                if daily is not None else None),
+            "days_left": (end - today).days,
+            "rollover_due": rollover_due,
+            "notes": row["notes"],
+        })
+    if out:
+        empty["period_start"] = out[0]["period_start"]
+        empty["period_end"] = out[0]["period_end"]
+    else:
+        start, end = anchor_period(today, anchor)
+        empty["period_start"] = start.strftime("%Y-%m-%d")
+        empty["period_end"] = end.strftime("%Y-%m-%d")
+    empty["budgets"] = out
+    return empty
+
+
+def deduct_from_account(db, account_id, amount):
+    """Deduct a transaction amount from an account's balance (spending
+    reduces it; a negative amount adds). No-op for a NULL account_id."""
+    if account_id is None:
+        return
+    db.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?",
+               (amount, account_id))
+
+
+def add_transaction(db, merchant, amount, tx_date, category, account,
+                    account_id, note, default_account="Revolut Metal",
+                    payment_method=None, payment_path=None,
+                    reward_rate=None):
+    """Insert a transaction, deducting from the named account when one
+    is given (and filling the text account label from the account's
+    name when none was supplied; default_account is the label when no
+    account is named at all). Returns the new row.
+    payment_method is the card tapped (e.g. "Zilch"), payment_path the
+    full route (e.g. "Zilch → PayPal+ → Revolut Savings"), and
+    reward_rate the cashback % that applied (e.g. 0.5 or 2.0) — all
+    optional, all recorded only so a later effective-price-after-rewards
+    calculation is possible. The funding account (account_id) is
+    separate and unchanged.
+    Raises ValueError on bad input."""
+    if not merchant or amount is None:
+        raise ValueError(copy.ERR_MERCHANT_AMOUNT_REQUIRED)
+    if reward_rate is not None and reward_rate < 0:
+        raise ValueError(copy.ERR_REWARD_RATE_NEGATIVE)
+    if account_id is not None:
+        account_row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                                 (account_id,)).fetchone()
+        if account_row is None:
+            raise ValueError(copy.ERR_ACCOUNT_NOT_FOUND)
+        if not account:
+            account = account_row["name"]
+    if not account:
+        account = default_account
+    cur = db.execute(
+        "INSERT INTO transactions (tx_date, merchant, amount, category, "
+        "account, account_id, payment_method, payment_path, reward_rate, "
+        "note) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (tx_date, merchant, amount, category, account, account_id,
+         payment_method, payment_path, reward_rate, note))
+    deduct_from_account(db, account_id, amount)
+    db.commit()
+    return db.execute("SELECT * FROM transactions WHERE id = ?",
+                      (cur.lastrowid,)).fetchone()
+
+
+def create_transfer(db, from_id, to_id, amount, transfer_date, note):
+    """Validate + apply a transfer atomically: the INSERT and both
+    balance updates commit together. Raises ValueError with a plain
+    message on any bad input. Returns the new transfer row."""
+    if from_id is None or to_id is None:
+        raise ValueError(copy.ERR_ACCOUNTS_REQUIRED)
+    if from_id == to_id:
+        raise ValueError(copy.ERR_ACCOUNTS_DIFFER)
+    if amount is None or amount <= 0:
+        raise ValueError(copy.ERR_AMOUNT_POSITIVE)
+    if not valid_date(transfer_date):
+        raise ValueError(copy.ERR_TRANSFER_DATE)
+    from_row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                          (from_id,)).fetchone()
+    to_row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                        (to_id,)).fetchone()
+    if from_row is None or to_row is None:
+        raise ValueError(copy.ERR_ACCOUNT_NOT_FOUND)
+    if from_row["balance"] < amount:
+        raise ValueError(
+            copy.ERR_INSUFFICIENT_BALANCE.format(name=from_row["name"],
+                                          balance=from_row["balance"]))
+    cur = db.execute(
+        "INSERT INTO transfers (from_account_id, to_account_id, amount, "
+        "transfer_date, note) VALUES (?,?,?,?,?)",
+        (from_id, to_id, amount, transfer_date, note))
+    db.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?",
+               (amount, from_id))
+    db.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?",
+               (amount, to_id))
+    db.commit()
+    return db.execute("SELECT * FROM transfers WHERE id = ?",
+                      (cur.lastrowid,)).fetchone()
+
+
+def update_transaction(db, tx_id, fields):
+    """Edit a transaction in place, keeping balances in step.
+
+    `fields` holds only the columns to change (absent = keep the old
+    value): merchant, amount, tx_date, category, account, account_id,
+    payment_method, payment_path, reward_rate, note. A None value
+    clears an optional column; merchant/amount must stay valid.
+    The old deduction is refunded to the old account and the new
+    amount deducted from the new account, in the same commit — so
+    editing the amount or the account never leaves a balance wrong.
+    Raises ValueError on bad input, LookupError when the transaction
+    does not exist. Returns the updated row.
+    """
+    row = db.execute("SELECT * FROM transactions WHERE id = ?",
+                     (tx_id,)).fetchone()
+    if row is None:
+        raise LookupError(copy.ERR_TRANSACTION_NOT_FOUND_API)
+    old = dict(row)
+    new = dict(old)
+    for key in ("merchant", "amount", "tx_date", "category", "account",
+                "account_id", "payment_method", "payment_path",
+                "reward_rate", "note"):
+        if key in fields:
+            new[key] = fields[key]
+    if "merchant" in fields:
+        merchant = str(new["merchant"] or "").strip()
+        if not merchant:
+            raise ValueError(copy.ERR_MERCHANT_REQUIRED)
+        new["merchant"] = merchant
+    if "amount" in fields:
+        if new["amount"] is None:
+            raise ValueError(copy.ERR_AMOUNT_REQUIRED)
+        new["amount"] = float(new["amount"])
+    if "reward_rate" in fields:
+        if (new["reward_rate"] is not None
+                and new["reward_rate"] < 0):
+            raise ValueError(copy.ERR_REWARD_RATE_NEGATIVE)
+    if "account_id" in fields and new["account_id"] is not None:
+        account_row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                                 (new["account_id"],)).fetchone()
+        if account_row is None:
+            raise ValueError(copy.ERR_ACCOUNT_NOT_FOUND)
+        if "account" not in fields:
+            # label follows the account unless one was given explicitly
+            new["account"] = account_row["name"]
+    for key in ("tx_date", "category", "account", "payment_method",
+                "payment_path", "note"):
+        if key in fields and new[key] is not None:
+            new[key] = str(new[key]).strip() or None
+    old_account = old.get("account_id")
+    old_amount = old["amount"]
+    new_account = new.get("account_id")
+    new_amount = new["amount"]
+    if old_account is not None:
+        db.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?",
+                   (old_amount, old_account))
+    if new_account is not None:
+        db.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?",
+                   (new_amount, new_account))
+    cols = ["merchant", "amount", "tx_date", "category", "account",
+            "account_id", "payment_method", "payment_path", "reward_rate",
+            "note"]
+    db.execute(
+        f"UPDATE transactions SET {', '.join(c + ' = ?' for c in cols)} "
+        f"WHERE id = ?",
+        [new[c] for c in cols] + [tx_id])
+    db.commit()
+    return db.execute("SELECT * FROM transactions WHERE id = ?",
+                      (tx_id,)).fetchone()
+
+
+def delete_transaction(db, tx_id):
+    """Delete a transaction, giving the money back to the account that
+    paid (the mirror of the deduction in add_transaction). Raises
+    LookupError when the transaction does not exist."""
+    row = db.execute("SELECT * FROM transactions WHERE id = ?",
+                     (tx_id,)).fetchone()
+    if row is None:
+        raise LookupError(copy.ERR_TRANSACTION_NOT_FOUND_API)
+    try:
+        if row["account_id"] is not None:
+            db.execute("UPDATE accounts SET balance = balance + ? "
+                       "WHERE id = ?", (row["amount"], row["account_id"]))
+    except sqlite3.Error:
+        pass  # pre-v6 DB: no account_id column — plain delete below
+    db.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+    db.commit()
+
+
+def delete_transfer(db, transfer_id):
+    """Delete a transfer, reversing the money movement: the from
+    account gets the amount back, the to account loses it. Balances
+    are tracked, never blocked, so a reversal may take an account
+    negative — that is the honest record of undoing the move.
+    Raises LookupError when the transfer does not exist."""
+    row = db.execute("SELECT * FROM transfers WHERE id = ?",
+                     (transfer_id,)).fetchone()
+    if row is None:
+        raise LookupError(copy.ERR_TRANSFER_NOT_FOUND_API)
+    db.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?",
+               (row["amount"], row["from_account_id"]))
+    db.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?",
+               (row["amount"], row["to_account_id"]))
+    db.execute("DELETE FROM transfers WHERE id = ?", (transfer_id,))
+    db.commit()
+
+
+def transfer_dict(row, accounts):
+    """A transfer row with the from/to account names attached."""
+    d = dict(row)
+    d["from_account"] = accounts.get(d["from_account_id"], {}).get("name")
+    d["to_account"] = accounts.get(d["to_account_id"], {}).get("name")
+    return d
+
+
+def budget_from_input(data, get):
+    """Build a budget dict from form data or a JSON dict. categories
+    accepts a comma-separated string or a list of strings."""
+    categories = get(data, "categories")
+    if isinstance(categories, list):
+        categories = ",".join(str(c).strip() for c in categories
+                              if str(c).strip())
+    elif categories is not None:
+        categories = ",".join(c.strip() for c in str(categories).split(",")
+                              if c.strip())
+    return {
+        "name": str(get(data, "name") or "").strip() or None,
+        "categories": categories or None,
+        "daily_target": num(get(data, "daily_target")),
+        "pot_account_id": as_int(get(data, "pot_account_id")),
+        "rollover_account_id": as_int(get(data, "rollover_account_id")),
+        "period_start": valid_date(get(data, "period_start")),
+        "period_end": valid_date(get(data, "period_end")),
+        "notes": str(get(data, "notes") or "").strip() or None,
+    }
+
+

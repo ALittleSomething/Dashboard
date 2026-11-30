@@ -1,0 +1,88 @@
+{# Settings: one pop-up, sub-panels grouped by page. Every page has a
+   gear shortcut that opens straight to its own panel. #}
+<div class="modal-overlay" id="modal-settings" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-label="Settings">
+    <div class="modal-head">
+      <div><h3>Settings</h3><p>{{ copy.settings_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form method="post" action="/settings">
+      <input type="hidden" name="tab" id="settings-tab" value="finance">
+      <div class="settings-layout">
+        <nav class="settings-nav" aria-label="Settings pages">
+          <button type="button" data-settings-panel="overview">{{ icon('grid', 15) }} Overview</button>
+          <button type="button" data-settings-panel="calories">{{ icon('flame', 15) }} Calories</button>
+          <button type="button" data-settings-panel="finance">{{ icon('wallet', 15) }} Finance</button>
+          <button type="button" data-settings-panel="groceries">{{ icon('basket', 15) }} Groceries</button>
+          <button type="button" data-settings-panel="work">{{ icon('clock', 15) }} Work</button>
+          <button type="button" data-settings-panel="agents">{{ icon('bot', 15) }} Agents</button>
+          <button type="button" data-settings-panel="uploads">{{ icon('upload', 15) }} Uploads</button>
+        </nav>
+        <div>
+          <div class="settings-panel" data-settings-panel="overview">
+            <h4>Overview</h4>
+            <p class="panel-sub">{{ copy.settings_overview_sub }}</p>
+            <div class="form-grid">
+              <div class="field"><label for="set-budget">Monthly budget (£)</label>
+                <input id="set-budget" name="monthly_budget" type="number" step="any" min="0"
+                       value="{{ budget if budget is not none else '' }}" placeholder="Not set"></div>
+            </div>
+          </div>
+          <div class="settings-panel" data-settings-panel="calories">
+            <h4>Calories</h4>
+            <p class="panel-sub">{{ copy.settings_calories_sub }}</p>
+            <div class="form-grid">
+              <div class="field"><label for="set-target">Daily calorie target (kcal)</label>
+                <input id="set-target" name="daily_calorie_target" type="number" step="any" min="0"
+                       value="{{ target if target is not none else '' }}" placeholder="Not set"></div>
+            </div>
+          </div>
+          <div class="settings-panel" data-settings-panel="finance">
+            <h4>Finance</h4>
+            <p class="panel-sub">{{ copy.settings_finance_sub }}</p>
+            <div class="form-grid">
+              <div class="field"><label for="set-anchor">Salary date (day of month)</label>
+                <input id="set-anchor" name="budget_anchor_day" type="number" step="1" min="1" max="28"
+                       value="{{ budgets_sum['anchor_day'] if budgets_sum.get('anchor_day') else 28 }}"></div>
+              {% for c in tx_categories %}
+              <div class="field"><label for="set-b-{{ loop.index }}">Budget — {{ c }} (£)</label>
+                <input id="set-b-{{ loop.index }}" name="budget_{{ c }}" type="number" step="any" min="0"
+                       value="{{ cat_budgets.get(c) if cat_budgets.get(c) is not none else '' }}" placeholder="—"></div>
+              {% endfor %}
+            </div>
+            <p class="panel-sub" style="margin-top:14px">{{ copy.settings_finance_note }}</p>
+          </div>
+          <div class="settings-panel" data-settings-panel="groceries">
+            <h4>Groceries</h4>
+            <p class="panel-sub">{{ copy.settings_groceries_sub }}</p>
+            <div class="settings-note">{{ copy.settings_groceries_note }}</div>
+          </div>
+          <div class="settings-panel" data-settings-panel="work">
+            <h4>Work</h4>
+            <p class="panel-sub">{{ copy.settings_work_sub }}</p>
+            <div class="form-grid">
+              <div class="field"><label for="set-contract">Contract hours per week</label>
+                <input id="set-contract" name="contract_hours_per_week" type="number" step="any" min="0"
+                       value="{{ contract_hours }}"></div>
+            </div>
+          </div>
+          <div class="settings-panel" data-settings-panel="agents">
+            <h4>Agents</h4>
+            <p class="panel-sub">{{ copy.settings_agents_sub }}</p>
+            <div class="settings-note">{{ copy.settings_agents_note }}</div>
+          </div>
+          <div class="settings-panel" data-settings-panel="uploads">
+            <h4>Uploads</h4>
+            <p class="panel-sub">{{ copy.settings_uploads_sub }}</p>
+            <div class="settings-note">{{ copy.settings_uploads_note }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" type="button" data-close-modal>Cancel</button>
+        <button class="btn primary" type="submit">Save settings</button>
+      </div>
+    </form>
+  </div>
+</div>
+

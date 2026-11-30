@@ -1,0 +1,14 @@
+{# Add payslip #}
+<div class="modal-overlay" id="modal-add-payslip" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add payslip">
+    <div class="modal-head">
+      <div><h3>Add payslip</h3><p>{{ copy.add_payslip_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    {% set action = '/payslips/add' %}
+    {% set slip = {} %}
+    {% set submit_label = 'Add payslip' %}
+    {% include 'payslip_form.html' with context %}
+  </div>
+</div>
+

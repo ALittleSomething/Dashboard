@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS bills (
     payee       TEXT,
     due_day     INTEGER,                    -- day of month (1-31)
     amount      REAL,                       -- NULL = not set yet
+    payment_method TEXT,                    -- how it is paid, e.g. "Zilch card"
     notes       TEXT,
     created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
 );

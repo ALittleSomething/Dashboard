@@ -10,7 +10,8 @@ Usage:
   migrations/004_agent_talk.sql (user_version 4) then
   migrations/005_work_tracking.sql (user_version 5) then
   migrations/006_budgets_balances.sql (user_version 6) then
-  migrations/007_payment_method.sql (user_version 7), in order.
+  migrations/007_payment_method.sql (user_version 7) then
+  migrations/008_bills_payment_method.sql (user_version 8), in order.
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, tables/indexes use
   IF NOT EXISTS, agent seed uses INSERT OR IGNORE, work-day seed uses
@@ -28,7 +29,7 @@ import sqlite3
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 7
+TARGET_VERSION = 8
 
 STATEMENTS_001 = [
     ("calorie_entries.purchase_id column",
@@ -72,7 +73,7 @@ AGENT_SEED = [
      "S25 Ultra", "off", "Not built yet"),
     ("FRIDAY", "VPS operations — maintenance, debugging, optimisation, "
      "keeping services up, queue watcher",
-     "arc-server", "off", "Not running yet — deploy the FRIDAY service"),
+     "arc-server", "off", "Not running"),
     ("DUM-E", "Hands / worker — processes upload-queue items into the DB",
      "arc-server", "off", "Not built yet"),
     ("U", "Role TBD — candidate: dedicated queue manager",
@@ -266,6 +267,18 @@ MIGRATIONS = [
          "ALTER TABLE transactions ADD COLUMN reward_rate REAL",
          lambda c: _column_exists(c, "transactions", "reward_rate")),
     ]),
+    (8, "008_bills_payment_method.sql", [
+        ("bills.payment_method column",
+         "ALTER TABLE bills ADD COLUMN payment_method TEXT",
+         lambda c: _column_exists(c, "bills", "payment_method")),
+        ("bills.payment_method backfill from notes",
+         "UPDATE bills SET payment_method = "
+         "substr(notes, instr(notes, 'charged on ') + 11) "
+         "WHERE payment_method IS NULL AND notes LIKE '%charged on %'",
+         lambda c: c.execute(
+             "SELECT COUNT(*) FROM bills WHERE payment_method IS NULL "
+             "AND notes LIKE '%charged on %'").fetchone()[0] == 0),
+    ]),
 ]
 
 
@@ -293,21 +306,20 @@ ACCOUNT_SEED = [
     ("Revolut Credit Budget", "savings", 0.00,
      "Money set aside to pay back the credit card"),
     ("Revolut Personal Budget", "savings", 0.00,
-     "Own food at work, £2.50/day"),
+     "Food at work"),
     ("Revolut Savings", "savings", 2195.71,
-     "Council tax, rent and leftover shopping money — everything "
-     "consolidated here 30 Nov 2026"),
+     "Council tax, rent and leftover shopping money"),
     ("Revolut Combined Budget", "savings", 0.00,
-     "Groceries, restaurants and online food orders, £5/day"),
+     "Groceries, restaurants and online food orders"),
     ("Revolut Combined Extra", "savings", 0.00,
-     "Rollover of unspent Combined daily budget — guilt-free extra spending"),
+     "Unspent daily budget rolls over here"),
     ("Revolut Joint", "main", 0.00,
-     "Shared joint account — emptied into Revolut Savings 30 Nov 2026"),
+     "Shared joint account"),
     ("Lloyds Bank", "linked", 0.00,
-     "Linked bank account — emptied into Revolut Savings 30 Nov 2026"),
+     "Linked bank account"),
     ("PayPal", "wallet", 1.54, "PayPal balance"),
     ("Aqua Credit Card", "credit", 0.00,
-     "Credit card — balance cleared 30 Nov 2026"),
+     "Credit card"),
 ]
 
 # (name, categories, daily_target, pot account name, rollover account
@@ -432,7 +444,7 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 7")
+    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 8")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -510,7 +522,7 @@ def main():
         _bt = before["transfers"] if isinstance(before["transfers"], int) else 0
         assert after["transfers"] == _bt, \
             f"transfers row count changed: {_bt} -> {after['transfers']}"
-        print("Migrations applied — user_version 7. Row counts preserved, "
+        print("Migrations applied — user_version 8. Row counts preserved, "
               "5 agents seeded, 10 work days seeded, 10 accounts + "
               "2 budgets seeded.")
     finally:

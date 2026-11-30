@@ -1,0 +1,94 @@
+{# Bills & subscriptions (Finance tab) — one card per bill, all fields
+   from the bills table: name, payee, amount, due day, how paid.
+   Nothing here is hardcoded: rows come from the DB, and Add / Edit /
+   Delete go through the web forms (same validation as the API —
+   POST /api/bills, PATCH /api/bills/<id>, DELETE /api/bills/<id>),
+   so no bill ever needs a database command again. #}
+<div class="sec-head"><h3>Bills &amp; subscriptions</h3>
+  <span class="sec-actions"><button class="btn primary sm" type="button" data-open-modal="modal-add-bill">{{ icon('plus', 14) }} Add bill</button></span></div>
+{% if bills %}
+<div class="kpi-grid">
+  {% for b in bills %}
+  {% set _d = b['due_day'] %}
+  {% set _suf = 'st' if _d in (1, 21, 31) else 'nd' if _d in (2, 22) else 'rd' if _d in (3, 23) else 'th' %}
+  <div class="card hoverable display-card">
+    <div class="label">{{ b['name'] }}</div>
+    <div class="big">{{ fmt_money(b['amount']) if b['amount'] is not none else 'Not set' }}</div>
+    <dl class="kv">
+      <div><dt>Payee</dt><dd>{{ b['payee'] or '—' }}</dd></div>
+      <div><dt>Due</dt><dd>{% if _d is not none %}{{ _d }}{{ _suf }} of month{% else %}—{% endif %}</dd></div>
+      <div><dt>How paid</dt><dd>{{ b['payment_method'] or '—' }}</dd></div>
+    </dl>
+    {% if b['notes'] %}<div class="sub muted">{{ b['notes'] }}</div>{% endif %}
+    <div class="row-actions">
+      <button class="edit-btn" type="button" data-edit-bill
+              data-bill-id="{{ b['id'] }}" data-name="{{ b['name'] }}"
+              data-payee="{{ b['payee'] or '' }}"
+              data-due-day="{{ b['due_day'] if b['due_day'] is not none else '' }}"
+              data-amount="{{ b['amount'] if b['amount'] is not none else '' }}"
+              data-payment-method="{{ b['payment_method'] or '' }}"
+              data-notes="{{ b['notes'] or '' }}">{{ icon('edit', 13) }} Edit</button>
+      <form style="display:inline" method="post" action="/bills/{{ b['id'] }}/delete?tab=finance"
+            onsubmit="return confirm('Delete {{ b['name'] }}?')">
+        <button class="btn danger sm" type="submit">{{ icon('trash', 13) }} Delete</button>
+      </form>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% else %}<p class="empty">{{ copy.bills_empty }}</p>{% endif %}
+
+{# Add bill — one shared modal. #}
+<div class="modal-overlay" id="modal-add-bill" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add bill">
+    <div class="modal-head">
+      <div><h3>Add bill</h3><p>{{ copy.add_bill_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form method="post" action="/bills/add?tab=finance" class="entry-form">
+      <div class="form-grid">
+        <div class="field wide"><label for="ab-name">Name *</label>
+          <input id="ab-name" name="name" type="text" required placeholder="e.g. Lebara"></div>
+        <div class="field"><label for="ab-payee">Payee</label>
+          <input id="ab-payee" name="payee" type="text" placeholder="Who it is paid to"></div>
+        <div class="field"><label for="ab-amount">Amount (£)</label>
+          <input id="ab-amount" name="amount" type="number" step="any" min="0" placeholder="Not set"></div>
+        <div class="field"><label for="ab-due-day">Due day (1–31)</label>
+          <input id="ab-due-day" name="due_day" type="number" min="1" max="31" placeholder="e.g. 27"></div>
+        <div class="field wide"><label for="ab-method">How paid</label>
+          <input id="ab-method" name="payment_method" type="text" placeholder="e.g. Zilch card"></div>
+        <div class="field wide"><label for="ab-notes">Notes</label>
+          <input id="ab-notes" name="notes" type="text"></div>
+      </div>
+      <button class="btn primary" type="submit">Add bill</button>
+    </form>
+  </div>
+</div>
+
+{# Edit bill — one shared modal, filled from the card's data-* attributes
+   by _scripts.html (same pattern as the transaction edit modal). #}
+<div class="modal-overlay" id="modal-edit-bill" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Edit bill">
+    <div class="modal-head">
+      <div><h3>Edit bill</h3><p>{{ copy.edit_bill_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form id="edit-bill-form" method="post" action="" class="entry-form">
+      <div class="form-grid">
+        <div class="field wide"><label for="eb-name">Name *</label>
+          <input id="eb-name" name="name" type="text" required></div>
+        <div class="field"><label for="eb-payee">Payee</label>
+          <input id="eb-payee" name="payee" type="text"></div>
+        <div class="field"><label for="eb-amount">Amount (£)</label>
+          <input id="eb-amount" name="amount" type="number" step="any" min="0"></div>
+        <div class="field"><label for="eb-due-day">Due day (1–31)</label>
+          <input id="eb-due-day" name="due_day" type="number" min="1" max="31"></div>
+        <div class="field wide"><label for="eb-method">How paid</label>
+          <input id="eb-method" name="payment_method" type="text"></div>
+        <div class="field wide"><label for="eb-notes">Notes</label>
+          <input id="eb-notes" name="notes" type="text"></div>
+      </div>
+      <button class="btn primary" type="submit">Save bill</button>
+    </form>
+  </div>
+</div>

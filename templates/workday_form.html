@@ -25,7 +25,7 @@
         {% endfor %}
       </select></div>
     <div class="field"><label for="w-ref">Ticket booking ref</label>
-      <input id="w-ref" name="ticket_ref" type="text" placeholder="e.g. CX5496LN"
+      <input id="w-ref" name="ticket_ref" type="text" placeholder="e.g. AB12CD34"
              value="{{ day.get('ticket_ref') or '' }}"></div>
     <div class="field"><label for="w-purchase">Linked finance transaction (ticket)</label>
       <select id="w-purchase" name="purchase_id">

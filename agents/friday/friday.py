@@ -72,7 +72,9 @@ SAFETY (hard rules — there is no code path for any of these):
 - Only restarts services/containers from the watch lists. Never deletes
   data.
 - Never writes the dashboard DB directly — queue results go through
-  the API only (POST /api/calories, /api/transactions, /api/groceries).
+  the API only (POST /api/calories, /api/transactions, /api/groceries,
+  /api/transfers). Transactions carry payment_method / payment_path /
+  reward_rate when the receipt shows them — never guessed.
   Never invents calories, prices or expiry dates: a value is only
   written when it is visible in the photo, printed on a label/menu, or
   stated by the user in the upload description.
@@ -185,6 +187,9 @@ Look at the photo(s) and reply with ONLY a JSON object, no other text, no markdo
   ],
   "total_price": 12.34,
   "receipt_date": "YYYY-MM-DD or null",
+  "payment_method": "card or account the receipt shows was used (e.g. Zilch), or null",
+  "payment_path": "full payment route if shown (e.g. Zilch -> PayPal+ -> Revolut), or null",
+  "reward_rate": "cashback % if shown on the receipt, or null",
   "dish": "name of the dish if this is a cooked meal, or null",
   "calories_visible": {{"item": "name", "kcal": 123}} or null,
   "summary": "one plain line describing what you see"
@@ -193,6 +198,7 @@ Look at the photo(s) and reply with ONLY a JSON object, no other text, no markdo
 Rules:
 - Only report what you can actually see or read in the photo. Never guess a price, expiry date or calorie number.
 - calories_visible: only fill in when a calorie number is printed on packaging, a menu or a receipt in the photo.
+- payment_method / payment_path / reward_rate: only fill in when the receipt or photo shows them — never guess which card was used.
 - expiry_date: only when printed on packaging and readable.
 - Numbers must be plain numbers, not strings.
 - If you cannot identify anything, return confidence 0 and an empty items list."""
@@ -325,6 +331,14 @@ class DashboardAPI:
 
     def add_transaction(self, tx):
         return self.call("POST", "/api/transactions", tx)
+
+    def add_transfer(self, transfer):
+        """Move money between accounts (POST /api/transfers).
+
+        transfer: {"from_account_id", "to_account_id", "amount"
+        [, "transfer_date", "note"]}. The API validates both accounts
+        exist, differ, and the from-account can cover the amount."""
+        return self.call("POST", "/api/transfers", transfer)
 
     def add_grocery(self, item):
         return self.call("POST", "/api/groceries", item)
@@ -575,6 +589,34 @@ def _clean_kcal(value):
     """A calorie figure, or None (must be a sane positive number)."""
     n = _clean_number(value)
     return int(n) if n is not None and n <= 5000 else None
+
+
+def _clean_reward_rate(value):
+    """A cashback % (0-100), or None. 0 is a real rate (no cashback),
+    so unlike _clean_number it is kept."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if 0 <= n <= 100 else None
+
+
+def _payment_fields(result):
+    """How a purchase was paid, from a vision result — only the keys
+    the photo/receipt actually showed. The vision prompt only fills
+    these in when they are visible, so an absent key means unknown,
+    never guessed: the API leaves those columns NULL."""
+    out = {}
+    method = _clean_str(result.get("payment_method"), limit=60)
+    if method:
+        out["payment_method"] = method
+    path = _clean_str(result.get("payment_path"), limit=200)
+    if path:
+        out["payment_path"] = path
+    rate = _clean_reward_rate(result.get("reward_rate"))
+    if rate is not None:
+        out["reward_rate"] = rate
+    return out
 
 
 def _clean_expiry(value):
@@ -1477,7 +1519,8 @@ class Friday:
             tx = self.api.add_transaction({
                 "merchant": store, "amount": total,
                 "category": "Groceries", "date": _today(),
-                "note": f"Shopping — upload #{item_id}"})
+                "note": f"Shopping — upload #{item_id}",
+                **_payment_fields(result)})
             if tx:
                 purchase_id = tx.get("id")
         written, skipped = [], 0
@@ -1521,7 +1564,8 @@ class Friday:
         tx = self.api.add_transaction({
             "merchant": store, "amount": total, "category": category,
             "date": _clean_past_date(result.get("receipt_date")) or _today(),
-            "note": f"Receipt — upload #{item_id}"})
+            "note": f"Receipt — upload #{item_id}",
+            **_payment_fields(result)})
         if not tx:
             return ("failed",
                     f"Upload #{item_id}: receipt read ({store} "
@@ -1596,7 +1640,8 @@ class Friday:
             tx = self.api.add_transaction({
                 "merchant": store, "amount": total,
                 "category": "Takeaway", "date": _today(),
-                "note": f"Food — upload #{item_id}"})
+                "note": f"Food — upload #{item_id}",
+                **_payment_fields(result)})
             if tx:
                 purchase_id = tx.get("id")
         entry = {

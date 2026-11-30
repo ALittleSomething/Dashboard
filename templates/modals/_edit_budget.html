@@ -1,0 +1,22 @@
+{# Edit a daily budget (Finance tab cards) #}
+{% for b in budgets_sum['budgets'] %}
+<div class="modal-overlay" id="modal-budget-{{ b['id'] }}" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Edit {{ b['name'] }}">
+    <div class="modal-head">
+      <div><h3>Edit {{ b['name'] }}</h3><p>{{ b['categories'] | join(', ') }} · {{ period_label }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form method="post" action="/budgets/{{ b['id'] }}" class="entry-form">
+      <div class="form-grid">
+        <div class="field"><label for="bd-target-{{ b['id'] }}">Daily target (£)</label>
+          <input id="bd-target-{{ b['id'] }}" name="daily_target" type="number" step="any" min="0"
+                 value="{{ b['daily_target'] if b['daily_target'] is not none else '' }}"></div>
+        <div class="field wide"><label for="bd-notes-{{ b['id'] }}">Notes</label>
+          <input id="bd-notes-{{ b['id'] }}" name="notes" type="text" value="{{ b['notes'] or '' }}"></div>
+      </div>
+      <button class="btn primary" type="submit">Save budget</button>
+    </form>
+  </div>
+</div>
+{% endfor %}
+

@@ -1,0 +1,93 @@
+    <h3>Balances</h3>
+    {% if accounts %}
+    {% set pos_total = accounts | selectattr('balance', 'gt', 0) | map(attribute='balance') | sum %}
+    {% set savings_total = accounts | selectattr('type', 'equalto', 'savings') | map(attribute='balance') | sum %}
+    {% set savings_count = accounts | selectattr('type', 'equalto', 'savings') | list | length %}
+    {% set everyday_total = (accounts | selectattr('type', 'equalto', 'main') | map(attribute='balance') | sum)
+                          + (accounts | selectattr('type', 'equalto', 'wallet') | map(attribute='balance') | sum) %}
+    {# Group totals, in first-seen (type) order — accounts arrive type-ordered. #}
+    {% set gtot = {} %}
+    {% set gorder = [] %}
+    {% for a in accounts %}
+      {% if a['type'] not in gorder %}{% set _ = gorder.append(a['type']) %}{% endif %}
+      {% set _ = gtot.update({a['type']: (gtot.get(a['type'], 0) + (a['balance'] or 0))}) %}
+    {% endfor %}
+
+    {# ---- Summary strip: total first, then where it sits ---- #}
+    <div class="kpi-grid bal-stats">
+      <div class="card">
+        <div class="label">Total</div>
+        <div class="big num">{{ fmt_money(accounts_total) }}</div>
+        <div class="sub">{{ accounts | length }} accounts</div>
+      </div>
+      <div class="card">
+        <div class="label">Savings pots</div>
+        <div class="big num">{{ fmt_money(savings_total) }}</div>
+        <div class="sub">{{ savings_count }} {{ 'pot' if savings_count == 1 else 'pots' }}</div>
+      </div>
+      <div class="card">
+        <div class="label">Main &amp; wallets</div>
+        <div class="big num">{{ fmt_money(everyday_total) }}</div>
+        <div class="sub">Outside pots</div>
+      </div>
+    </div>
+
+    {# ---- Allocation: one stacked bar + legend. A donut can't show this
+         data — one account holds ~90% of the money, so 12 slices would be
+         one big slice and 11 slivers. The bar shows the same split in a
+         single glanceable line and scales to phone width. ---- #}
+    <div class="card bal-alloc">
+      <div class="bal-alloc-label">{{ copy.balances_caption }}</div>
+      <div class="bal-bar" role="img" aria-label="Balance split by account group">
+        {% for t in gorder %}
+          {% set gt = gtot[t] %}
+          {% if gt > 0 %}
+          <span class="bal-seg" style="width: {{ (gt / pos_total * 100) | round(2) }}%; background: {{ donut_colors[account_types.index(t) % donut_colors | length] }};"></span>
+          {% endif %}
+        {% endfor %}
+      </div>
+      <div class="bal-legend">
+        {% for t in gorder %}
+          {% set gt = gtot[t] %}
+          {% if gt > 0 %}
+          <span class="bal-chip"><span class="legend-dot" style="background: {{ donut_colors[account_types.index(t) % donut_colors | length] }};"></span>{{ account_type_labels.get(t, t) }} <b class="num">{{ fmt_money(gt) }}</b> <span class="muted num">{{ (gt / pos_total * 100) | round(0) | int }}%</span></span>
+          {% endif %}
+        {% endfor %}
+      </div>
+    </div>
+
+    {# ---- Group cards: one per account type, total + share in the head ---- #}
+    <div class="bal-groups">
+      {% for t in gorder %}
+        {% set rows = accounts | selectattr('type', 'equalto', t) | list %}
+        {% set gt = gtot[t] %}
+        {% set gshare = (gt / pos_total * 100) if pos_total else 0 %}
+        <div class="card bal-group">
+          <div class="bal-group-head">
+            <span class="bal-group-ic {{ 'green' if t == 'savings' else 'amber' if t in ('credit', 'wallet') else '' }}">{{ icon('chart' if t == 'savings' else 'receipt' if t == 'credit' else 'wallet', 17) }}</span>
+            <div class="bal-group-title">
+              <div class="bal-group-name">{{ account_type_labels.get(t, t) }} <span class="pill">{{ rows | length }}</span></div>
+              <div class="bal-group-sub">{{ gshare | round(0) | int }}% of total</div>
+            </div>
+            <span class="bal-group-total num">{{ fmt_money(gt) }}</span>
+          </div>
+          <div class="bal-rows {{ 'scroll-list scroll-med' if rows | length > 5 else '' }}">
+            {% for a in rows %}
+              {% set share = (a['balance'] / pos_total * 100) if pos_total and a['balance'] > 0 else 0 %}
+              <div class="bal-row {{ 'zero' if not a['balance'] else '' }}">
+                <span class="bal-ic {{ 'green' if a['type'] == 'savings' else 'amber' if a['type'] in ('credit', 'wallet') else '' }}">{{ icon('chart' if a['type'] == 'savings' else 'receipt' if a['type'] == 'credit' else 'wallet', 17) }}</span>
+                <div class="bal-main">
+                  <div class="bal-name">{{ a['name'] }}</div>
+                  {% if a['notes'] %}<div class="bal-note">{{ a['notes'] }}</div>{% endif %}
+                  {% if share > 0 %}
+                  <div class="bal-share"><span class="bal-share-bar"><span style="width: {{ share | round(1) }}%"></span></span><span class="bal-pct num">{{ share | round(0) | int }}%</span></div>
+                  {% endif %}
+                </div>
+                <span class="bal-amount num">{{ fmt_money(a['balance']) }}</span>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+    {% else %}<p class="empty">{{ copy.accounts_empty }}</p>{% endif %}

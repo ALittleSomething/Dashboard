@@ -1,0 +1,15 @@
+{# Add work day #}
+<div class="modal-overlay" id="modal-add-workday" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add work day">
+    <div class="modal-head">
+      <div><h3>Add work day</h3><p>{{ copy.add_workday_sub }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    {% set action = '/work-days/add' %}
+    {% set day = {} %}
+    {% set submit_label = 'Add work day' %}
+    {% set date_editable = true %}
+    {% include 'workday_form.html' with context %}
+  </div>
+</div>
+

@@ -1,0 +1,381 @@
+<script>
+  // ---- Modals (Add record, Settings, edit panels, add forms) ----
+  function openModal(id) {
+    var m = document.getElementById(id);
+    if (!m) return;
+    m.hidden = false;
+    document.body.style.overflow = 'hidden';
+    var f = m.querySelector('input:not([type="hidden"]), select, textarea');
+    if (f) { try { f.focus({ preventScroll: true }); } catch (e) { f.focus(); } }
+  }
+  function closeModal(m) {
+    if (!m) return;
+    m.hidden = true;
+    if (!document.querySelector('.modal-overlay:not([hidden])')) {
+      document.body.style.overflow = '';
+    }
+  }
+  document.querySelectorAll('[data-open-modal]').forEach(function (btn) {
+    btn.addEventListener('click', function () { openModal(btn.dataset.openModal); });
+  });
+
+  // Edit transaction: fill the shared modal from the row's data-* attrs
+  document.querySelectorAll('[data-edit-tx]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var d = btn.dataset;
+      document.getElementById('edit-tx-form').action = '/transactions/' + d.txId;
+      document.getElementById('et-merchant').value = d.merchant || '';
+      document.getElementById('et-amount').value = d.amount || '';
+      document.getElementById('et-date').value = d.txDate || '';
+      document.getElementById('et-category').value = d.category || 'Other';
+      document.getElementById('et-account').value = d.accountId || '';
+      document.getElementById('et-method').value = d.paymentMethod || '';
+      document.getElementById('et-path').value = d.paymentPath || '';
+      document.getElementById('et-reward').value = d.rewardRate || '';
+      document.getElementById('et-note').value = d.note || '';
+      openModal('modal-edit-transaction');
+    });
+  });
+  // Edit bill: fill the shared modal from the card's data-* attrs
+  document.querySelectorAll('[data-edit-bill]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var d = btn.dataset;
+      document.getElementById('edit-bill-form').action = '/bills/' + d.billId + '?tab=finance';
+      document.getElementById('eb-name').value = d.name || '';
+      document.getElementById('eb-payee').value = d.payee || '';
+      document.getElementById('eb-amount').value = d.amount || '';
+      document.getElementById('eb-due-day').value = d.dueDay || '';
+      document.getElementById('eb-method').value = d.paymentMethod || '';
+      document.getElementById('eb-notes').value = d.notes || '';
+      openModal('modal-edit-bill');
+    });
+  });
+  document.querySelectorAll('[data-close-modal]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      closeModal(btn.closest('.modal-overlay'));
+    });
+  });
+  document.querySelectorAll('.modal-overlay').forEach(function (ov) {
+    ov.addEventListener('click', function (ev) {
+      if (ev.target === ov) closeModal(ov);
+    });
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      document.querySelectorAll('.modal-overlay:not([hidden])').forEach(closeModal);
+    }
+  });
+  // Add-record modal tabs: Payment | Transfer
+  document.querySelectorAll('[data-modal-tab]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var modal = btn.closest('.modal');
+      modal.querySelectorAll('[data-modal-tab]').forEach(function (b) {
+        b.classList.toggle('active', b === btn);
+      });
+      modal.querySelectorAll('[data-modal-panel]').forEach(function (p) {
+        p.classList.toggle('active', p.dataset.modalPanel === btn.dataset.modalTab);
+      });
+    });
+  });
+  // Settings pop-up: one modal, sub-panels grouped by page. Each page's
+  // gear button opens straight to its own panel.
+  var settingsModal = document.getElementById('modal-settings');
+  var settingsTabField = document.getElementById('settings-tab');
+  function showSettingsPanel(name) {
+    if (!settingsModal) return;
+    settingsModal.querySelectorAll('.settings-nav button').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.settingsPanel === name);
+    });
+    settingsModal.querySelectorAll('.settings-panel').forEach(function (p) {
+      p.classList.toggle('active', p.dataset.settingsPanel === name);
+    });
+    if (settingsTabField) settingsTabField.value = name;
+  }
+  document.querySelectorAll('[data-open-settings]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      showSettingsPanel(btn.dataset.openSettings || 'overview');
+      openModal('modal-settings');
+    });
+  });
+  settingsModal && settingsModal.querySelectorAll('.settings-nav button').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      showSettingsPanel(btn.dataset.settingsPanel);
+    });
+  });
+  showSettingsPanel('overview');
+
+  // Theme toggle (light / dark, remembered)
+  var themeBtn = document.getElementById('theme-toggle');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      var cur = document.documentElement.getAttribute('data-theme');
+      var dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      var next = (cur ? cur === 'dark' : dark) ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem('dash-theme', next); } catch (e) {}
+    });
+  }
+  // Tabs
+  document.querySelectorAll('nav.tabs button').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('nav.tabs button').forEach(function (b) { b.classList.remove('active'); });
+      document.querySelectorAll('.tab-panel').forEach(function (p) { p.classList.remove('active'); });
+      btn.classList.add('active');
+      document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+      history.replaceState(null, '', '/dashboard?tab=' + btn.dataset.tab);
+    });
+  });
+  // Live search (shared)
+  function bindSearch(inputId, rowSelector) {
+    var input = document.getElementById(inputId);
+    if (!input) return;
+    input.addEventListener('input', function () {
+      var q = input.value.trim().toLowerCase();
+      document.querySelectorAll(rowSelector).forEach(function (row) {
+        var matchesQ = !q || (row.dataset.search || '').indexOf(q) !== -1;
+        var matchesFilter = row.dataset.visible !== '0';
+        row.style.display = (matchesQ && matchesFilter) ? '' : 'none';
+      });
+    });
+  }
+  bindSearch('cal-search', '.entry-card');
+  bindSearch('groc-search', '.groc-row');
+  // Upload form — posts FormData to /api/uploads (session cookie auth)
+  var upForm = document.getElementById('upload-form');
+  if (upForm) {
+    upForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var errBox = document.getElementById('upload-error');
+      var btn = upForm.querySelector('button[type="submit"]');
+      var origHtml = btn.innerHTML;
+      errBox.style.display = 'none';
+      btn.disabled = true;
+      btn.textContent = 'Uploading…';
+      fetch('/api/uploads', { method: 'POST', body: new FormData(upForm) })
+        .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+        .then(function (res) {
+          if (!res.ok) throw new Error((res.j && res.j.error) || 'Upload failed');
+          window.location.href = '/dashboard?tab=uploads';
+        })
+        .catch(function (e) {
+          errBox.textContent = e.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.innerHTML = origHtml;
+        });
+    });
+  }
+  // Grocery status filter chips
+  var chips = document.querySelectorAll('#groc-chips .chip');
+  chips.forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      chips.forEach(function (c) { c.classList.remove('active'); });
+      chip.classList.add('active');
+      var f = chip.dataset.filter;
+      document.querySelectorAll('.groc-row').forEach(function (row) {
+        row.dataset.visible = (f === 'all' || row.dataset.status === f) ? '1' : '0';
+        row.style.display = row.dataset.visible === '1' ? '' : 'none';
+      });
+      var search = document.getElementById('groc-search');
+      if (search && search.value) search.dispatchEvent(new Event('input'));
+    });
+  });
+  // ---- Agents hub — live poller (phase 3) ----
+  // GET /api/hub (session auth, one bundle: roster, events, messages,
+  // tasks, gauges) every 10 s while the Agents tab is open; updates the
+  // tab in place, no reload. A new message lights up the edge between
+  // its two agents for a few seconds.
+  (function () {
+    var hub = document.getElementById('tab-agents');
+    if (!hub) return;
+    function el(tag, cls, text) {
+      var n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text != null) n.textContent = text;
+      return n;
+    }
+    function emptyMsg(text) {
+      var p = el('p', 'empty');
+      p.style.border = '0'; p.style.padding = '6px 0';
+      p.textContent = text;
+      return p;
+    }
+    function badgeFor(level) {
+      return 'badge ' + (level === 'alert' ? 'b-red' : level === 'warn' ? 'b-amber' : 'b-accent');
+    }
+    function statusLabel(st) {
+      return st === 'online' ? 'Online' : st === 'working' ? 'Working' :
+        st === 'standby' ? 'Standby' : st === 'warning' ? 'Warning' : 'Off';
+    }
+    function statusPill(st) {
+      return st === 'online' || st === 'working' ? 'b-green' :
+        st === 'standby' ? 'b-accent' : st === 'warning' ? 'b-amber' : 'b-neutral';
+    }
+    function statusDot(st) {
+      return st === 'online' || st === 'working' ? 'on' : st === 'warning' ? 'warn' : 'off';
+    }
+    var lastMsgId = 0;
+    var seeded = document.querySelector('#hub-messages .msg-row');
+    if (seeded && seeded.dataset.id) lastMsgId = parseInt(seeded.dataset.id, 10) || 0;
+
+    function renderMessages(list) {
+      var box = document.getElementById('hub-messages');
+      if (!box) return;
+      box.innerHTML = '';
+      if (!list.length) { box.appendChild(emptyMsg('{{ copy.messages_empty }}')); return; }
+      list.forEach(function (m) {
+        var row = el('div', 'msg-row');
+        row.dataset.id = m.id;
+        row.appendChild(el('span', 'msg-from', m.from_agent));
+        row.appendChild(el('span', 'msg-arrow', '→'));
+        row.appendChild(el('span', 'msg-to', m.to_agent));
+        row.appendChild(el('span', 'msg-text', m.message));
+        row.appendChild(el('span', 'msg-time', m.created_at));
+        box.appendChild(row);
+      });
+    }
+    function renderThoughts(list) {
+      var box = document.getElementById('hub-thoughts');
+      if (!box) return;
+      box.innerHTML = '';
+      if (!list.length) { box.appendChild(emptyMsg('{{ copy.thoughts_empty }}')); return; }
+      list.forEach(function (ev) {
+        var card = el('div', 'thought-card');
+        var head = el('div', 'thought-head');
+        head.appendChild(el('span', badgeFor(ev.level), ev.level));
+        head.appendChild(el('span', 'thought-title', ev.event));
+        head.appendChild(el('span', 'thought-time', ev.created_at));
+        card.appendChild(head);
+        if (ev.reason) {
+          var why = el('div', 'thought-line');
+          why.appendChild(el('span', 'thought-k', 'Why'));
+          why.appendChild(document.createTextNode(ev.reason));
+          card.appendChild(why);
+        }
+        if (ev.detail) {
+          var what = el('div', 'thought-line');
+          what.appendChild(el('span', 'thought-k', 'What happened'));
+          what.appendChild(document.createTextNode(ev.detail));
+          card.appendChild(what);
+        }
+        box.appendChild(card);
+      });
+    }
+    function renderTasks(list) {
+      var box = document.getElementById('hub-tasks');
+      if (!box) return;
+      box.innerHTML = '';
+      if (!list.length) { box.appendChild(emptyMsg('{{ copy.tasks_empty }}')); return; }
+      list.forEach(function (t) {
+        var row = el('div', 'task-row');
+        row.appendChild(el('span', 'badge ' + (t.status === 'done' ? 'b-green' : t.status === 'declined' ? 'b-red' : 'b-accent'), t.status));
+        row.appendChild(el('span', 'task-text', t.request));
+        if (t.reply) row.appendChild(el('span', 'task-reply', 'FRIDAY: ' + t.reply));
+        row.appendChild(el('span', 'task-meta', (t.requested_by || 'Wenura') + ' · ' + t.created_at));
+        box.appendChild(row);
+      });
+    }
+    function updateCards(agents) {
+      agents.forEach(function (a) {
+        var card = document.querySelector('#hub-agents [data-agent="' + a.name + '"]');
+        if (!card) return;
+        var pill = card.querySelector('[data-pill]');
+        if (pill) {
+          pill.className = 'badge ' + statusPill(a.status);
+          pill.innerHTML = '';
+          var dot = el('span', 'status-dot ' + statusDot(a.status));
+          pill.appendChild(dot);
+          pill.appendChild(document.createTextNode(statusLabel(a.status)));
+        }
+        var task = card.querySelector('[data-task]');
+        if (task) {
+          task.textContent = a.current_task || '—';
+          if (a.status === 'working') {
+            var dots = el('span', 'thinking-dots');
+            dots.appendChild(el('span')); dots.appendChild(el('span')); dots.appendChild(el('span'));
+            task.appendChild(dots);
+          }
+        }
+        var seen = card.querySelector('[data-lastseen]');
+        if (seen) seen.textContent = 'Last seen ' + (a.last_seen || 'never');
+        card.classList.toggle('off', a.status === 'off');
+      });
+    }
+    function updateGauges(stats) {
+      if (!stats) return;
+      var scale = { checks: 5, restarts: 20, queue_done: 5, warnings: 20 };
+      Object.keys(scale).forEach(function (key) {
+        var card = document.querySelector('#hub-gauges [data-gauge="' + key + '"]');
+        if (!card) return;
+        var num = card.querySelector('.gauge-num');
+        if (num) num.textContent = stats[key];
+        var bar = card.querySelector('.gauge-bar span');
+        if (bar) bar.style.width = Math.min(stats[key] * scale[key], 100) + '%';
+      });
+    }
+    function glowEdge(from, to) {
+      var key = [from, to].sort().join('|');
+      var edge = document.querySelector('#hub-graph [data-edge="' + key + '"]');
+      if (!edge) return;
+      edge.classList.add('lit');
+      setTimeout(function () { edge.classList.remove('lit'); }, 6000);
+    }
+    function updateGraph(agents, messages) {
+      agents.forEach(function (a) {
+        var node = document.querySelector('#hub-graph [data-agent="' + a.name + '"] circle');
+        if (!node) return;
+        node.setAttribute('class', 'hub-node-dot ' + (a.status === 'online' || a.status === 'working' ? 'on' : a.status === 'warning' ? 'warn' : 'off'));
+      });
+      if (messages.length && messages[0].id > lastMsgId) {
+        glowEdge(messages[0].from_agent, messages[0].to_agent);
+        lastMsgId = messages[0].id;
+      }
+    }
+    function refreshHub() {
+      if (!hub.classList.contains('active')) return;
+      fetch('/api/hub', { credentials: 'same-origin' })
+        .then(function (r) { if (!r.ok) throw new Error('hub ' + r.status); return r.json(); })
+        .then(function (d) {
+          updateCards(d.agents || []);
+          updateGauges(d.agent_stats);
+          renderMessages(d.agent_messages || []);
+          renderThoughts(d.agent_events || []);
+          renderTasks(d.agent_tasks || []);
+          updateGraph(d.agents || [], d.agent_messages || []);
+        })
+        .catch(function () { /* session gone or server down — retry next round */ });
+    }
+    setInterval(refreshHub, 10000);
+    document.querySelectorAll('nav.tabs button').forEach(function (btn) {
+      btn.addEventListener('click', function () { if (btn.dataset.tab === 'agents') refreshHub(); });
+    });
+    // Ask FRIDAY form — POST /api/agents/tasks (session auth)
+    var askForm = document.getElementById('ask-friday-form');
+    if (askForm) {
+      askForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var input = document.getElementById('ask-friday-input');
+        var errBox = document.getElementById('ask-friday-error');
+        var btn = askForm.querySelector('button[type="submit"]');
+        var text = input.value.trim();
+        if (!text) return;
+        errBox.style.display = 'none';
+        btn.disabled = true;
+        btn.textContent = 'Asking…';
+        fetch('/api/agents/tasks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ agent: 'FRIDAY', request: text })
+        })
+          .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+          .then(function (res) {
+            if (!res.ok) throw new Error((res.j && res.j.error) || 'Could not ask FRIDAY');
+            input.value = '';
+            refreshHub();
+          })
+          .catch(function (e) { errBox.textContent = e.message; errBox.style.display = 'block'; })
+          .finally(function () { btn.disabled = false; btn.textContent = 'Ask'; });
+      });
+    }
+  })();
+</script>

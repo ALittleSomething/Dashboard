@@ -6,7 +6,7 @@ Run: /tmp/dash-venv/bin/python tests/test_budgets.py
 (exits non-zero if any check fails; prints a summary at the end)
 
 Covers:
-- migration 5 -> 7 on a v5-shaped DB (rows kept, bills amounts kept,
+- migration 5 -> 8 on a v5-shaped DB (rows kept, bills amounts kept,
   10 accounts seeded with the consolidated balances — everything in
   the one Savings pot, £2,195.71 — 2 budgets seeded, 0 transfers,
   3 budget settings, second run is a no-op; the v7 payment columns
@@ -185,7 +185,7 @@ def start_server(handler_or_app, host="127.0.0.1", port=0):
 
 
 def main():
-    # -- 1. migration 5 -> 7 ----------------------------------------
+    # -- 1. migration 5 -> 8 ----------------------------------------
     build_v5_db(DB)
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
@@ -205,7 +205,7 @@ def main():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 7 after migration", v == 7, f"got {v}")
+    check("DB is user_version 8 after migration", v == 8, f"got {v}")
     after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
              for t in ("calorie_entries", "transactions",
                        "grocery_items", "agents", "work_days", "bills")}
@@ -689,8 +689,8 @@ def main():
           and 'action="/transfers/add"' in fin)
     check("Finance tab hero shows left-to-spend today",
           "left today" in fin)
-    check("Finance tab shows the balances donut",
-          'class="donut"' in fin and "Where the money sits" in fin)
+    check("Finance tab shows the balances allocation bar",
+          'class="bal-bar"' in fin and "Where the money sits" in fin)
     check("Finance tab has the Settings pop-up with a panel per page",
           'id="modal-settings"' in fin
           and all(f'data-settings-panel="{p}"' in fin for p in
@@ -699,7 +699,8 @@ def main():
     check("Finance tab has gear shortcuts to the settings pop-up",
           'data-open-settings="finance"' in fin)
     check("Finance tab has budget + bill edit panels",
-          'id="modal-budget-' in fin and 'id="modal-bill-' in fin)
+          'id="modal-budget-' in fin and 'id="modal-edit-bill"' in fin
+          and 'id="modal-add-bill"' in fin)
     check("Finance tab lists are scrollable",
           "scroll-list" in fin)
     # budget edit panel route: raise Combined 5.00 -> 6.00, then back

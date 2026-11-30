@@ -7,3 +7,5 @@
 uploads/
 __pycache__/
 *.pyc
+# Payment sync state (Gmail ids already processed) — local only.
+scripts/.gmail_payment_sync_state.json
