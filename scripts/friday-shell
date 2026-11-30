@@ -1,0 +1,198 @@
+#!/bin/bash
+# friday-shell — forced-command wrapper for the `friday` SSH user.
+#
+# Installed on the VPS at /usr/local/bin/friday-shell (root:root, 0755)
+# and set as the forced command for FRIDAY's SSH key in
+# ~friday/.ssh/authorized_keys:
+#
+#   command="/usr/local/bin/friday-shell",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... friday-agent
+#
+# FRIDAY never gets an open shell: every command it sends is checked
+# against the whitelist below. Anything else is rejected and logged.
+# The wrapper itself is the only thing that ever runs `sudo`, and only
+# for `systemctl restart <service>` — see the sudoers entry in
+# docs/agents-design.md. FRIDAY's own commands never contain sudo.
+#
+# Logging: every command (allowed or denied) goes to syslog
+# (tag `friday-shell`) so there is an audit trail outside the dashboard.
+
+set -u
+
+SERVICES="jellyfin nginx mysql tailscaled docker"
+CONTAINERS="dashboard portainer ollama open-webui"
+DOMAINS="jellyfin.mynetw0rk.com cockpit.mynetw0rk.com wenz.mynetw0rk.com"
+LOG_TAG="friday-shell"
+
+log()  { logger -t "$LOG_TAG" "$1" 2>/dev/null || true; }
+
+deny() {
+    log "DENY: ${SSH_ORIGINAL_COMMAND:-<empty>}"
+    echo "friday-shell: command not allowed: ${SSH_ORIGINAL_COMMAND:-<empty>}" >&2
+    exit 1
+}
+
+allow() { log "ALLOW: $SSH_ORIGINAL_COMMAND"; }
+
+# No command at all = interactive shell attempt. Rejected.
+if [ -z "${SSH_ORIGINAL_COMMAND:-}" ]; then
+    log "DENY: empty command (interactive shell attempt)"
+    echo "friday-shell: interactive shells are not allowed" >&2
+    exit 1
+fi
+
+# Reject any shell metacharacter anywhere in the command. The whitelist
+# commands never need ; & | $ ` < > ( ) { } * ? ~ ' " \ or a newline,
+# so anything containing one is an injection attempt, full stop.
+case "$SSH_ORIGINAL_COMMAND" in
+    *';'*|*'&'*|*'|'*|*'$'*|*'`'*|*'<'*|*'>'*|*'('*|*')'*|*'{'*|*'}'*|*'*'*|*'?'*|*'~'*|*"'"*|*'"'*|*'\'*)
+        deny ;;
+esac
+case "$SSH_ORIGINAL_COMMAND" in
+    *$'\n'*) deny ;;
+esac
+
+# Tokenize (quotes are not honoured — a quoted command simply will not
+# match the whitelist and gets rejected, which is the safe default).
+read -ra TOKENS <<< "$SSH_ORIGINAL_COMMAND"
+
+in_list() { # in_list <needle> <space-separated list>
+    local needle="$1" item
+    for item in $2; do [ "$item" = "$needle" ] && return 0; done
+    return 1
+}
+
+is_number() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+# Safe --since values for journalctl: "1h", "30min", "today", a date, or
+# an ISO datetime. Anything else (e.g. "1 hour ago" with spaces) is
+# rejected — FRIDAY sends the compact forms.
+valid_since() {
+    if [ "$1" = "today" ] || [ "$1" = "yesterday" ]; then return 0; fi
+    if [[ "$1" =~ ^[0-9]+(min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks)$ ]]; then return 0; fi
+    if [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then return 0; fi
+    if [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?$ ]]; then return 0; fi
+    return 1
+}
+
+CMD="${TOKENS[0]}"
+case "$CMD" in
+    systemctl)
+        # systemctl list-units --failed
+        if [ "${#TOKENS[@]}" -eq 3 ] && [ "${TOKENS[1]}" = "list-units" ] \
+           && [ "${TOKENS[2]}" = "--failed" ]; then
+            allow
+            exec /usr/bin/systemctl list-units --failed
+        fi
+        # systemctl restart|status|is-active <service>
+        if [ "${#TOKENS[@]}" -eq 3 ]; then
+            case "${TOKENS[1]}" in
+                restart|status|is-active)
+                    if in_list "${TOKENS[2]}" "$SERVICES"; then
+                        allow
+                        if [ "${TOKENS[1]}" = "restart" ]; then
+                            # Restart needs root. The sudoers entry allows
+                            # exactly these commands and nothing else;
+                            # FRIDAY itself never sends sudo.
+                            exec /usr/bin/sudo /usr/bin/systemctl restart "${TOKENS[2]}"
+                        else
+                            exec /usr/bin/systemctl "${TOKENS[1]}" "${TOKENS[2]}"
+                        fi
+                    fi
+                    ;;
+            esac
+        fi
+        deny
+        ;;
+    journalctl)
+        # journalctl -u <service> --since <when> [--lines <n>] --no-pager
+        # The wrapper always enforces --lines (max 200) and --no-pager,
+        # whatever FRIDAY asked for.
+        svc=""; since=""; lines=""
+        i=1
+        while [ "$i" -lt "${#TOKENS[@]}" ]; do
+            case "${TOKENS[$i]}" in
+                -u)      svc="${TOKENS[$((i+1))]:-}"; i=$((i+2)) ;;
+                --since) since="${TOKENS[$((i+1))]:-}"; i=$((i+2)) ;;
+                --lines) lines="${TOKENS[$((i+1))]:-}"; i=$((i+2)) ;;
+                --no-pager) i=$((i+1)) ;;
+                *) deny ;;
+            esac
+        done
+        in_list "$svc" "$SERVICES" || deny
+        [ -n "$since" ] && valid_since "$since" || deny
+        if [ -n "$lines" ]; then
+            is_number "$lines" || deny
+            [ "$lines" -ge 1 ] && [ "$lines" -le 200 ] || deny
+        fi
+        allow
+        exec /usr/bin/journalctl -u "$svc" --since "$since" \
+            --lines "${lines:-200}" --no-pager
+        ;;
+    docker)
+        # docker ps
+        if [ "${#TOKENS[@]}" -eq 2 ] && [ "${TOKENS[1]}" = "ps" ]; then
+            allow
+            exec /usr/bin/docker ps
+        fi
+        # docker restart <container>  (watch list only)
+        if [ "${#TOKENS[@]}" -eq 3 ] && [ "${TOKENS[1]}" = "restart" ] \
+           && in_list "${TOKENS[2]}" "$CONTAINERS"; then
+            allow
+            exec /usr/bin/docker restart "${TOKENS[2]}"
+        fi
+        # docker logs --tail <n<=500> <container>  (watch list only)
+        if [ "${#TOKENS[@]}" -eq 5 ] && [ "${TOKENS[1]}" = "logs" ] \
+           && [ "${TOKENS[2]}" = "--tail" ] && is_number "${TOKENS[3]}" \
+           && [ "${TOKENS[3]}" -ge 1 ] && [ "${TOKENS[3]}" -le 500 ] \
+           && in_list "${TOKENS[4]}" "$CONTAINERS"; then
+            allow
+            exec /usr/bin/docker logs --tail "${TOKENS[3]}" "${TOKENS[4]}"
+        fi
+        deny
+        ;;
+    df)
+        # df -h
+        if [ "${#TOKENS[@]}" -eq 2 ] && [ "${TOKENS[1]}" = "-h" ]; then
+            allow
+            exec /bin/df -h
+        fi
+        deny
+        ;;
+    free)
+        # free -m
+        if [ "${#TOKENS[@]}" -eq 2 ] && [ "${TOKENS[1]}" = "-m" ]; then
+            allow
+            exec /usr/bin/free -m
+        fi
+        deny
+        ;;
+    uptime)
+        # uptime
+        if [ "${#TOKENS[@]}" -eq 1 ]; then
+            allow
+            exec /usr/bin/uptime
+        fi
+        deny
+        ;;
+    openssl)
+        # openssl s_client -connect <domain>:443 -servername <domain>
+        # (domain must be one of the three subdomains, same in both spots).
+        # The wrapper runs the pipeline itself and prints only the expiry
+        # date — FRIDAY never gets to pipe anything.
+        if [ "${#TOKENS[@]}" -eq 6 ] && [ "${TOKENS[1]}" = "s_client" ] \
+           && [ "${TOKENS[2]}" = "-connect" ] && [ "${TOKENS[4]}" = "-servername" ]; then
+            domain="${TOKENS[5]}"
+            if in_list "$domain" "$DOMAINS" && [ "${TOKENS[3]}" = "$domain:443" ]; then
+                allow
+                /usr/bin/openssl s_client -connect "$domain:443" \
+                    -servername "$domain" </dev/null 2>/dev/null \
+                    | /usr/bin/openssl x509 -noout -enddate
+                exit $?
+            fi
+        fi
+        deny
+        ;;
+    *)
+        deny
+        ;;
+esac

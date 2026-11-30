@@ -4,5 +4,6 @@
 *.db-journal
 *.xlsx
 .env
+uploads/
 __pycache__/
 *.pyc

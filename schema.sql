@@ -1,18 +1,19 @@
--- Dashboard schema (SQLite) — v2
--- Tables: calorie_entries, transactions, settings, bills, grocery_items
+-- Dashboard schema (SQLite) — v3
+-- Tables: calorie_entries, transactions, settings, bills, grocery_items,
+-- agents, agent_events, upload_queue
 --
--- v2 changes vs v1:
---   * calorie_entries.purchase_id — nullable FK to transactions(id): the
---     purchase the food came from (e.g. buy a burger -> eat the burger).
---   * grocery_items — items from a grocery shop, each with an expiry date
---     and a status (fresh / used / expired), optionally linked to the
---     shopping-trip transaction that bought them.
+-- v3 changes vs v2:
+--   * agents — the personified-agent roster (JARVIS / EDITH / FRIDAY /
+--     DUM-E / U). Agents heartbeat their own row via POST /api/agents/heartbeat.
+--   * agent_events — the activity feed: every agent action is one line.
+--   * upload_queue — items waiting to be processed into the DB. FRIDAY
+--     only watches this table; it never processes items itself.
 --   * Indexes on the columns the UI/API filter on.
 --   * WAL mode is enabled by the app/seed/migrate connections (see
 --     app.py connect_db), not here — PRAGMA journal_mode is per-connection.
 --
 -- Fresh installs: run this file (app.py init_db / seed.py do it).
--- Existing v1 databases: run migrations/001_link_purchases_groceries.sql
+-- Existing v2 databases: run migrations/002_agents_queue.sql
 -- via migrate.py instead — it alters in place and keeps all rows.
 
 CREATE TABLE IF NOT EXISTS calorie_entries (
@@ -104,3 +105,51 @@ CREATE INDEX IF NOT EXISTS idx_calories_purchase ON calorie_entries(purchase_id)
 CREATE INDEX IF NOT EXISTS idx_tx_date          ON transactions(tx_date);
 CREATE INDEX IF NOT EXISTS idx_grocery_expiry   ON grocery_items(expiry_date);
 CREATE INDEX IF NOT EXISTS idx_grocery_status   ON grocery_items(status);
+
+-- Agents roster: one row per personified agent. status is one of
+-- online / working / standby / warning / off. Agents heartbeat their own
+-- row (status, current_task, last_seen) via POST /api/agents/heartbeat.
+CREATE TABLE IF NOT EXISTS agents (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT    NOT NULL UNIQUE,   -- JARVIS / EDITH / FRIDAY / DUM-E / U
+    role         TEXT    NOT NULL,
+    host         TEXT,                      -- Muse / S25 Ultra / arc-server / TBD
+    status       TEXT    NOT NULL DEFAULT 'off',
+    current_task TEXT,
+    last_action  TEXT,
+    last_seen    TEXT,                      -- YYYY-MM-DD HH:MM:SS, set by heartbeat
+    created_at   TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Activity feed: every agent action is one plain line.
+-- level is one of: info / warn / alert.
+CREATE TABLE IF NOT EXISTS agent_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent      TEXT    NOT NULL,
+    level      TEXT    NOT NULL DEFAULT 'info',
+    event      TEXT    NOT NULL,
+    created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Upload queue: items waiting to be processed into the DB. FRIDAY claims
+-- one pending item at a time, analyses its photos with the local vision
+-- model, writes the resulting rows through the API and resolves it.
+-- status is one of: pending / processing / done / needs_review / failed.
+-- payload is JSON text (extra metadata); files is a JSON array of
+-- relative paths (from the data dir) of the uploaded images, which live
+-- on disk under <data-dir>/uploads/<queue-id>/ and are never committed.
+CREATE TABLE IF NOT EXISTS upload_queue (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind           TEXT    NOT NULL,          -- food / groceries / receipt / other / auto
+    source         TEXT,                      -- site upload / chat / ...
+    payload        TEXT,
+    description    TEXT,                      -- uploader's own words
+    files          TEXT,                      -- JSON array of relative paths
+    result_summary TEXT,                      -- one line written by the resolving agent
+    status         TEXT    NOT NULL DEFAULT 'pending',
+    processed_by   TEXT,
+    created_at     TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_events_created ON agent_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_upload_queue_status  ON upload_queue(status);

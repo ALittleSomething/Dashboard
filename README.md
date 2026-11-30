@@ -1,7 +1,7 @@
 # Dashboard — self-hosted calories + finance + groceries tracker
 
-A single-container web app. One page, four tabs: **Overview**,
-**Calories**, **Finance**, **Groceries**. Data lives in a SQLite file on
+A single-container web app. One page, six tabs: **Overview**,
+**Calories**, **Finance**, **Groceries**, **Agents**, **Uploads**. Data lives in a SQLite file on
 the VPS only.
 
 ## Stack
@@ -14,7 +14,7 @@ the VPS only.
   with a small amount of vanilla JS (tab switching, live search, theme
   toggle). Inline SVG icons only, so it works offline on the VPS.
 
-## Data model (v2)
+## Data model (v3)
 
 - **calorie_entries** — food eaten. `purchase_id` (nullable FK to
   `transactions`) links the food to the purchase that bought it: buy a
@@ -31,6 +31,54 @@ the VPS only.
 - **settings** — `daily_calorie_target`, `monthly_budget`,
   `category_budgets` (JSON).
 - **bills** — recurring bills (Rent / Council Tax) with due day + amount.
+- **agents** — the personified-agent roster (JARVIS / EDITH / FRIDAY /
+  DUM-E / U): `role`, `host`, `status` (`online` / `working` / `standby` /
+  `warning` / `off`), `current_task`, `last_action`, `last_seen`. Agents
+  heartbeat their own row via `POST /api/agents/heartbeat`.
+- **agent_events** — the activity feed: `agent`, `level` (`info` / `warn` /
+  `alert`), `event` (one plain line), `created_at`. Latest 20 on the
+  Agents tab.
+- **upload_queue** — items waiting to be processed into the DB: `kind`
+  (`food` / `groceries` / `receipt` / `other` / `auto`), `description`,
+  `files` (JSON array of relative paths — photos live on disk under
+  `<data-dir>/uploads/<queue-id>/`), `result_summary`, `status`
+  (`pending` / `processing` / `done` / `needs_review` / `failed`),
+  `processed_by`. FRIDAY claims one pending item at a time, analyses
+  its photos with the local vision model (llava) and writes the results
+  through the API.
+
+## Agents
+
+Five personified agents share this app's DB + API as their brainboard
+(full design: `docs/agents-design.md`). JARVIS (orchestrator, in Muse
+chat), EDITH (phone — not built), **FRIDAY (VPS operations — built)**,
+DUM-E (worker — not built), U (role TBD, candidate queue manager — not
+built). The Agents tab shows each agent's live status from its own
+heartbeat, plus the activity feed. Agents that aren't built yet say so.
+
+FRIDAY (`agents/friday/`) is a separate container: it heartbeats every
+60 s and every 5 min checks the watched containers (`dashboard`,
+`portainer`, `ollama`, `open-webui` — restarts a down one, max 3/day),
+HTTP health of the dashboard / Jellyfin / Cockpit / CloudPanel, root
+disk usage, TLS cert expiry, and the upload queue. It never touches SSH,
+firewall, MySQL, CloudPanel or passwords, and never deletes data.
+Deploy from `~/stacks/dashboard/` on the VPS (after `git pull` and
+running migrations 002 + 003):
+
+```
+docker compose -f agents/friday/docker-compose.yml up -d --build
+```
+
+FRIDAY also processes the upload queue (every 2 min): it claims one
+pending item, reads its photos from the dashboard data volume, analyses
+them with the local vision model (**llava** on Ollama — pull it first:
+`docker exec ollama ollama pull llava`), writes the resulting rows
+through the API only, and resolves the item (`done` / `needs_review` /
+`failed`). Anything it cannot identify with reasonable confidence goes
+to `needs_review` — it never guesses calories, prices or expiry dates.
+FRIDAY joins Ollama's `ai-core_ai-core` network and mounts the
+dashboard data volume read-only; full flow + safety rules in
+`docs/agents-design.md` (Phase 2).
 
 ## Files
 
@@ -38,9 +86,13 @@ the VPS only.
 |---|---|
 | `app.py` | The whole web app + JSON API |
 | `seed.py` | Imports `calories-log.xlsx` into the DB (openpyxl) |
-| `schema.sql` | Table definitions, shared by app + seed (v2 schema) |
+| `schema.sql` | Table definitions, shared by app + seed (v3 schema) |
 | `migrations/001_link_purchases_groceries.sql` | v1 → v2 migration (idempotent) |
-| `migrations/migrate.py` | Runner for the migration (guards + verification) |
+| `migrations/002_agents_queue.sql` | v2 → v3 migration: agents, agent_events, upload_queue (idempotent) |
+| `migrations/003_upload_queue_files.sql` | v3 → v4 migration: upload_queue description/files/result_summary columns (idempotent) |
+| `migrations/migrate.py` | Runner for the migrations (guards + verification) |
+| `docs/agents-design.md` | The five-agent design: roster, brainboard, FRIDAY, safety rules |
+| `agents/friday/` | FRIDAY service: `friday.py`, `Dockerfile`, `docker-compose.yml`, `requirements.txt` |
 | `templates/` | `login.html`, `dashboard.html`, `edit_entry.html`, `entry_form.html`, `_styles.html` (design system), `_icons.html` (inline SVG icons) |
 | `requirements.txt` | Flask, Waitress, openpyxl |
 | `Dockerfile` | `python:3.12-slim` image, serves on 8080 |
@@ -159,6 +211,14 @@ python app.py                               # http://127.0.0.1:8080
   filterable by status (Fresh / Used / Expired) with a search box; each
   item shows a days-left badge (red = expired/today, amber = soon, green =
   comfortable) and one-click "Used" / "Expired" / delete.
+- **Agents** — five personified agents (JARVIS / EDITH / FRIDAY / DUM-E /
+  U) with live status from their own heartbeats, plus the activity feed.
+- **Uploads** — upload 1–10 photos + a description + a kind (food /
+  groceries / receipt / other / auto); FRIDAY analyses them with the
+  local vision model and logs the results into Calories / Finance /
+  Groceries. The queue list underneath shows each item's photos, status
+  and what FRIDAY found — items it couldn't identify say so instead of
+  being guessed.
 
 ## JSON API (for JARVIS)
 
@@ -178,6 +238,15 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `DELETE` | `/api/groceries/<id>` | Delete an item |
 | `GET` | `/api/groceries/expiring` | Fresh items grouped by urgency: `expired`, `today`, `tomorrow`, `this_week` (in 2–7 days), each item with `days_left`; plus `counts` |
 | `GET` | `/api/summary` | Day totals, latest day, spend this month, targets, bills, groceries (`fresh` count + `expiring` counts), grand totals |
+| `POST` | `/api/uploads` | Upload photos for the queue (session auth, multipart: `images` + `description` + `kind`; returns the created pending row) |
+| `GET` | `/api/queue[?status=]` | List queue items, newest first (with `files` + `file_urls`) |
+| `GET` | `/api/queue/pending` | `{"pending": N}` |
+| `POST` | `/api/queue/<id>/claim` | `{"agent": "FRIDAY"}` — `pending` → `processing` (atomic; second claim gets 409) |
+| `POST` | `/api/queue/<id>/resolve` | `{"status": "done" \| "needs_review" \| "failed", "result_summary": "..."}` — only from `processing` |
+| `GET` | `/api/agents` | The agent roster |
+| `GET` | `/api/agents/events` | Latest 20 agent events |
+| `POST` | `/api/agents/heartbeat` | `{"name", "status", "current_task"}` |
+| `POST` | `/api/agents/event` | `{"agent", "level", "event"}` |
 
 Example — a burger bought and eaten (purchase linked to food):
 
@@ -264,8 +333,9 @@ on the VPS (`docker compose up -d --build`) before first use.
 
 - No 2FA — single password + Tailscale-only access is the boundary.
   (Tailscale is the network-level gate; the password is the app-level gate.)
-- The upload queue (user uploads text/images on the site for JARVIS to
-  process) is a later enhancement, not in v2.
+- The upload queue (user uploads photos on the site for FRIDAY to
+  analyse) is live in phase 2 — see the Uploads tab and
+  `docs/agents-design.md` (Phase 2).
 - "Money this month" uses the server's current calendar month.
 - Weekday is auto-derived from the date when not supplied.
 - Expiry urgency uses the server's current date; items with no expiry date

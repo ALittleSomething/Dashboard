@@ -1,0 +1,66 @@
+# FRIDAY — VPS operations agent.
+# Deploy from ~/stacks/dashboard/ on the VPS (after git pull):
+#   docker compose -f agents/friday/docker-compose.yml up -d --build
+#
+# Notes:
+# - Build context is this directory (project dir = the compose file's dir).
+# - env_file ../../.env is the dashboard's own .env (two levels up) —
+#   it supplies DASHBOARD_API_KEY. DASHBOARD_URL defaults to the
+#   dashboard's Tailscale address inside friday.py.
+# - /var/run/docker.sock lets FRIDAY restart watched containers.
+# - /:/host:ro lets FRIDAY run `df /host` for the root-disk check.
+#   It is read-only: FRIDAY cannot write to the host filesystem.
+# - /home/ubuntu/friday_key:/keys/friday_key:ro is FRIDAY's own SSH
+#   private key (generated at deploy time — see docs/agents-design.md
+#   for the checklist). Read-only mount: the container can use the key
+#   but never change it. The file must exist on the host before the
+#   first `up`, or compose will fail to start the service.
+# - dashboard_data:/data:ro is the dashboard's data volume (read-only):
+#   FRIDAY reads upload photos from /data/uploads/<id>/. The volume's
+#   real Docker name is "<project>_dashboard_data" where <project> is
+#   the dashboard stack's directory name (~/stacks/dashboard/ ->
+#   dashboard_dashboard_data). Verify with `docker volume ls | grep
+#   dashboard` at deploy time and override DASHBOARD_DATA_VOLUME if
+#   it differs.
+# - ai-core_ai-core is the external network Ollama lives on: FRIDAY
+#   reaches the vision model at http://ollama:11434 inside it.
+#   (Ollama only listens on that network + localhost, so without this
+#   FRIDAY cannot call it.)
+# - FRIDAY never touches SSH, UFW, MySQL, CloudPanel or passwords
+#   (see docs/agents-design.md for the safety rules).
+services:
+  friday:
+    build: .
+    container_name: friday
+    restart: unless-stopped
+    environment:
+      # DASHBOARD_API_KEY is NOT set here on purpose: compose gives
+      # `environment:` precedence over `env_file:`, so setting it here
+      # (even empty) would override the real key from ../../.env.
+      DASHBOARD_URL: "${DASHBOARD_URL:-http://100.86.98.93:8080}"
+      FRIDAY_SSH_KEY: /keys/friday_key
+      FRIDAY_SSH_HOST: friday@100.86.98.93
+      FRIDAY_HEARTBEAT_SECONDS: "${FRIDAY_HEARTBEAT_SECONDS:-60}"
+      FRIDAY_CHECK_SECONDS: "${FRIDAY_CHECK_SECONDS:-300}"
+      FRIDAY_QUEUE_SECONDS: "${FRIDAY_QUEUE_SECONDS:-120}"
+      FRIDAY_DATA_DIR: /data
+      OLLAMA_URL: "${OLLAMA_URL:-http://ollama:11434}"
+      FRIDAY_VISION_MODEL: "${FRIDAY_VISION_MODEL:-llava}"
+    env_file:
+      - ../../.env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /:/host:ro
+      - /home/ubuntu/friday_key:/keys/friday_key:ro
+      - dashboard_data:/data:ro
+    networks:
+      - ai-core_ai-core
+
+volumes:
+  dashboard_data:
+    external: true
+    name: ${DASHBOARD_DATA_VOLUME:-dashboard_dashboard_data}
+
+networks:
+  ai-core_ai-core:
+    external: true

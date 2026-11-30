@@ -13,7 +13,7 @@
   <div class="topbar-in">
     <div class="brand">
       <span class="brand-mark">{{ icon('flame', 22) }}</span>
-      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries</p></div>
+      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries · Agents</p></div>
     </div>
     <div class="top-actions">
       <button id="theme-toggle" class="icon-btn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
@@ -32,6 +32,14 @@
     <button type="button" data-tab="groceries" class="{{ 'active' if tab == 'groceries' else '' }}">{{ icon('basket', 16) }} Groceries
       {% set fresh_n = groceries | selectattr('status', 'equalto', 'fresh') | list | length %}
       {% if fresh_n %}<span class="count">{{ fresh_n }}</span>{% endif %}
+    </button>
+    <button type="button" data-tab="agents" class="{{ 'active' if tab == 'agents' else '' }}">{{ icon('bot', 16) }} Agents
+      {% set online_n = agents | selectattr('status', 'in', ['online', 'working']) | list | length %}
+      {% if online_n %}<span class="count">{{ online_n }}</span>{% endif %}
+    </button>
+    <button type="button" data-tab="uploads" class="{{ 'active' if tab == 'uploads' else '' }}">{{ icon('upload', 16) }} Uploads
+      {% set pending_n = queue_items | selectattr('status', 'equalto', 'pending') | list | length %}
+      {% if pending_n %}<span class="count">{{ pending_n }}</span>{% endif %}
     </button>
   </nav>
 
@@ -439,6 +447,115 @@
       <p class="empty">{{ icon('basket', 26) }}No grocery items yet — add your first one above, or send JARVIS a photo of a shopping trip.</p>
     {% endif %}
   </section>
+
+  <!-- ================= AGENTS ================= -->
+  <section id="tab-agents" class="tab-panel {{ 'active' if tab == 'agents' else '' }}">
+    <div class="sec-head"><h2>{{ icon('bot', 17) }} Agents</h2><span class="hint">Live status — each agent heartbeats its own row; nothing here is faked</span></div>
+
+    {% if agents %}
+    <div class="agent-grid">
+      {% for a in agents %}
+      {% set st = a['status'] %}
+      {% if st == 'online' %}{% set pill = 'b-green' %}{% set label = 'Online' %}
+      {% elif st == 'working' %}{% set pill = 'b-green' %}{% set label = 'Working' %}
+      {% elif st == 'standby' %}{% set pill = 'b-accent' %}{% set label = 'Standby' %}
+      {% elif st == 'warning' %}{% set pill = 'b-amber' %}{% set label = 'Warning' %}
+      {% else %}{% set pill = 'b-neutral' %}{% set label = 'Off' %}{% endif %}
+      <div class="card hoverable agent-card {{ 'off' if st == 'off' else '' }}">
+        <div class="agent-top">
+          <div class="ic-chip {{ 'green' if st in ('online', 'working') else 'amber' if st == 'warning' else '' }}">{{ icon(agent_icons.get(a['name'], 'bot'), 19) }}</div>
+          <span class="badge {{ pill }}"><span class="status-dot {{ 'on' if st in ('online', 'working') else 'warn' if st == 'warning' else 'off' }}"></span>{{ label }}</span>
+        </div>
+        <div class="agent-name">{{ a['name'] }}</div>
+        <div class="agent-role">{{ a['role'] }}</div>
+        <div class="agent-task">{{ a['current_task'] or '—' }}{% if st == 'working' %}<span class="thinking-dots"><span></span><span></span><span></span></span>{% endif %}</div>
+        <div class="agent-meta">
+          <span>{{ icon('server', 13) }} {{ a['host'] or '—' }}</span>
+          <span>{{ icon('clock', 13) }} Last seen {{ a['last_seen'] or 'never' }}</span>
+        </div>
+        {% if a['last_action'] %}<div class="agent-meta"><span>Last action: {{ a['last_action'] }}</span></div>{% endif %}
+        {% if st == 'off' %}<div class="agent-off-note">Still off — not built yet.</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty">{{ icon('bot', 26) }}No agents in the roster yet — run migration 002 to seed them.</p>
+    {% endif %}
+
+    <div class="sec-head"><h2>{{ icon('clock', 17) }} Activity</h2><span class="hint">Latest 20 events, newest first</span></div>
+    <div class="card">
+    {% if agent_events %}
+      <div class="event-list">
+      {% for ev in agent_events %}
+        <div class="event-row">
+          <span class="badge {{ 'b-red' if ev['level'] == 'alert' else 'b-amber' if ev['level'] == 'warn' else 'b-accent' }}">{{ ev['level'] }}</span>
+          <span class="ev-agent">{{ ev['agent'] }}</span>
+          <span class="ev-text">{{ ev['event'] }}</span>
+          <span class="ev-time">{{ ev['created_at'] }}</span>
+        </div>
+      {% endfor %}
+      </div>
+    {% else %}
+      <p class="empty" style="border:0; padding: 6px 0;">{{ icon('check', 24) }}No activity yet — FRIDAY's first check will show up here.</p>
+    {% endif %}
+    </div>
+  </section>
+
+  <!-- ================= UPLOADS ================= -->
+  <section id="tab-uploads" class="tab-panel {{ 'active' if tab == 'uploads' else '' }}">
+    <div class="sec-head"><h2>{{ icon('upload', 17) }} Uploads</h2><span class="hint">Photos for FRIDAY to analyse — food, groceries or receipts</span></div>
+
+    <div class="card">
+      <h3 style="margin-top:0">Upload photos</h3>
+      <form id="upload-form" enctype="multipart/form-data">
+        <div class="form-grid">
+          <div class="field wide"><label for="up-images">Photos * (up to 10 images)</label>
+            <input id="up-images" name="images" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple required>
+            <div class="file-hint">JPG, PNG, WebP or GIF. Several photos of the same shop or meal are fine — FRIDAY reads them together.</div></div>
+          <div class="field wide"><label for="up-desc">Description</label>
+            <textarea id="up-desc" name="description" rows="2" placeholder="e.g. Weekly shop at Tesco — or: lunch, cheeseburger, 840 kcal"></textarea></div>
+          <div class="field"><label for="up-kind">What is it?</label>
+            <select id="up-kind" name="kind">
+              <option value="auto" selected>Auto — let FRIDAY decide</option>
+              {% for k in upload_kinds %}{% if k != 'auto' %}<option value="{{ k }}">{{ k }}</option>{% endif %}{% endfor %}
+            </select></div>
+        </div>
+        <button class="btn primary" type="submit" style="margin-top:14px">{{ icon('upload', 15) }} Upload for FRIDAY</button>
+        <div id="upload-error" class="error upload-error"></div>
+      </form>
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('inbox', 17) }} Queue</h2><span class="hint">Newest first — FRIDAY claims one pending item at a time</span></div>
+    {% if queue_items %}
+    <div class="queue-list">
+      {% for q in queue_items %}
+      {% set st = q['status'] %}
+      {% if st == 'done' %}{% set pill = 'b-green' %}{% set label = 'Done' %}
+      {% elif st == 'processing' %}{% set pill = 'b-accent' %}{% set label = 'Processing' %}
+      {% elif st == 'needs_review' %}{% set pill = 'b-amber' %}{% set label = 'Needs review' %}
+      {% elif st == 'failed' %}{% set pill = 'b-red' %}{% set label = 'Failed' %}
+      {% else %}{% set pill = 'b-amber' %}{% set label = 'Pending' %}{% endif %}
+      <div class="card queue-item">
+        <div class="queue-head">
+          <span class="badge {{ pill }}">{{ label }}</span>
+          <span class="q-kind">{{ q['kind'] }}</span>
+          <span class="q-time">#{{ q['id'] }} · {{ q['created_at'] }}</span>
+        </div>
+        {% if q['description'] %}<div class="queue-desc">{{ q['description'] }}</div>{% endif %}
+        {% if q['file_urls'] %}
+        <div class="upload-thumbs">
+          {% for u in q['file_urls'] %}<a href="{{ u }}" target="_blank" rel="noopener"><img src="{{ u }}" alt="Uploaded photo" loading="lazy"></a>{% endfor %}
+        </div>
+        {% endif %}
+        {% if q['result_summary'] %}<div class="queue-result">{{ q['result_summary'] }}</div>{% endif %}
+        <div class="queue-meta">{% if q['processed_by'] %}Processed by {{ q['processed_by'] }} · {% endif %}{{ q['files'] | length }} photo(s){% if q['source'] %} · via {{ q['source'] }}{% endif %}</div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty">{{ icon('upload', 26) }}Nothing uploaded yet — add photos above and FRIDAY will analyse them.</p>
+    {% endif %}
+  </section>
 </div>
 
 <script>
@@ -478,6 +595,31 @@
   }
   bindSearch('cal-search', '.entry-card');
   bindSearch('groc-search', '.groc-row');
+  // Upload form — posts FormData to /api/uploads (session cookie auth)
+  var upForm = document.getElementById('upload-form');
+  if (upForm) {
+    upForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var errBox = document.getElementById('upload-error');
+      var btn = upForm.querySelector('button[type="submit"]');
+      var origHtml = btn.innerHTML;
+      errBox.style.display = 'none';
+      btn.disabled = true;
+      btn.textContent = 'Uploading…';
+      fetch('/api/uploads', { method: 'POST', body: new FormData(upForm) })
+        .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+        .then(function (res) {
+          if (!res.ok) throw new Error((res.j && res.j.error) || 'Upload failed');
+          window.location.href = '/dashboard?tab=uploads';
+        })
+        .catch(function (e) {
+          errBox.textContent = e.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.innerHTML = origHtml;
+        });
+    });
+  }
   // Grocery status filter chips
   var chips = document.querySelectorAll('#groc-chips .chip');
   chips.forEach(function (chip) {

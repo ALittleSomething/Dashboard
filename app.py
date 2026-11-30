@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Dashboard — self-hosted calories + finance + groceries tracker.
 
-One page, four tabs (Overview / Calories / Finance / Groceries), SQLite.
+One page, six tabs (Overview / Calories / Finance / Groceries / Agents /
+Uploads), SQLite.
 - Web UI: single-user login, password from DASHBOARD_PASSWORD, session cookie.
-- JSON API for JARVIS: all /api/* routes need X-Api-Key == DASHBOARD_API_KEY.
+- JSON API for JARVIS: all /api/* routes need X-Api-Key == DASHBOARD_API_KEY,
+  except POST /api/uploads which uses the logged-in session (browser form).
 - No secrets in code: everything sensitive comes from env vars.
 
-Data model (v2):
+Data model (v4):
 - calorie_entries: food eaten, optionally linked to the purchase that
   bought it via purchase_id -> transactions(id) (buy a burger, eat it).
 - transactions: money out (purchases, bills...). A transaction can be
@@ -14,6 +16,14 @@ Data model (v2):
   (items bought on that shopping trip).
 - grocery_items: individual grocery items with expiry_date + status
   (fresh / used / expired), optionally linked to a shopping transaction.
+- agents: the personified-agent roster (JARVIS / EDITH / FRIDAY / DUM-E /
+  U). Agents heartbeat their own row (status, current_task, last_seen).
+- agent_events: the activity feed — every agent action is one plain line.
+- upload_queue: items waiting to be processed into the DB. FRIDAY claims
+  one pending item at a time, analyses its photos with the local vision
+  model (llava on Ollama), writes the resulting rows through the API and
+  resolves the item (done / needs_review / failed). Photos live on disk
+  under <data-dir>/uploads/<queue-id>/ — never in the git repo.
 
 Run:  python app.py   (listens on 0.0.0.0:$PORT, default 8080)
 """
@@ -25,17 +35,22 @@ import sys
 from datetime import datetime
 
 from flask import (
-    Flask, g, jsonify, redirect, render_template, request, session, url_for,
+    Flask, g, jsonify, redirect, render_template, request,
+    send_from_directory, session, url_for,
 )
+from werkzeug.utils import secure_filename
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DASHBOARD_DB", os.path.join(HERE, "data", "dashboard.db"))
+DATA_DIR = os.path.dirname(os.path.abspath(DB_PATH))
+UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
 API_KEY = os.environ.get("DASHBOARD_API_KEY", "")
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 PORT = int(os.environ.get("PORT", "8080"))
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("DASHBOARD_SECRET_KEY") or os.urandom(32).hex()
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB per upload batch
 if not os.environ.get("DASHBOARD_SECRET_KEY"):
     print("WARNING: DASHBOARD_SECRET_KEY not set — sessions reset on restart.",
           file=sys.stderr)
@@ -94,6 +109,12 @@ def init_db():
                            ("category_budgets", "{}")):
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                          (key, value))
+        # seed the agent roster if missing (never overwrites live rows —
+        # a heartbeat may already have changed FRIDAY to online).
+        for name, role, host, status, task in AGENT_SEED:
+            conn.execute(
+                "INSERT OR IGNORE INTO agents (name, role, host, status, current_task) "
+                "VALUES (?,?,?,?,?)", (name, role, host, status, task))
         conn.commit()
     finally:
         conn.close()
@@ -150,10 +171,38 @@ CAL_REQUIRED = ("entry_date", "item", "kcal")
 GROCERY_STATUSES = ("fresh", "used", "expired")
 GROCERY_STORAGE = ("fridge", "freezer", "cupboard", "pantry", "other")
 
+# Personified agents (see docs/agents-design.md). The roster is seeded by
+# schema.sql / migrations/002_agents_queue.sql; these constants are the
+# allowed values + the icon each agent gets on the Agents tab.
+AGENT_STATUSES = ("online", "working", "standby", "warning", "off")
+AGENT_LEVELS = ("info", "warn", "alert")
+AGENT_SEED = [
+    ("JARVIS", "Orchestrator — the one you talk to in Muse chat",
+     "Muse", "online", "Available — message me in chat"),
+    ("EDITH", "Phone agent — notifications, calls, location on the S25 Ultra",
+     "S25 Ultra", "off", "Not built yet"),
+    ("FRIDAY", "VPS operations — maintenance, debugging, optimisation, "
+     "keeping services up, queue watcher",
+     "arc-server", "off", "Not running yet — deploy the FRIDAY service"),
+    ("DUM-E", "Hands / worker — processes upload-queue items into the DB",
+     "arc-server", "off", "Not built yet"),
+    ("U", "Role TBD — candidate: dedicated queue manager",
+     "TBD", "off", "Not built yet"),
+]
+AGENT_ICONS = {"JARVIS": "bot", "EDITH": "phone", "FRIDAY": "server",
+               "DUM-E": "wrench", "U": "inbox"}
+
 TX_CATEGORIES = ["Food & Drink", "Takeaway", "Groceries", "Transport",
                  "Shopping", "Entertainment", "Bills", "Rent", "Council Tax",
                  "Other"]
 TX_ACCOUNTS = ["Revolut Metal", "Uber Money", "Other"]
+
+# Upload queue (see docs/agents-design.md — phase 2). kind is what the
+# uploader says the photos are; "auto" lets FRIDAY decide from the images.
+UPLOAD_KINDS = ("food", "groceries", "receipt", "other", "auto")
+UPLOAD_STATUSES = ("pending", "processing", "done", "needs_review", "failed")
+ALLOWED_UPLOAD_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+MAX_UPLOAD_FILES = 10
 
 
 def num(value):
@@ -345,6 +394,33 @@ def grocery_with_days(row, today=None):
     return d
 
 
+def queue_item_dict(row):
+    """A queue row as a dict, with files parsed and file URLs attached.
+
+    Tolerates a DB that hasn't had migration 003 applied yet (no
+    description / files / result_summary columns) — those keys just
+    come back as None / [] instead of breaking the page.
+    """
+    d = dict(row)
+    try:
+        files = json.loads(d.get("files") or "[]")
+        if not isinstance(files, list):
+            files = []
+    except (ValueError, TypeError):
+        files = []
+    d["files"] = [str(f) for f in files]
+    d["file_urls"] = ["/" + f.lstrip("/") for f in d["files"]]
+    d.setdefault("description", None)
+    d.setdefault("result_summary", None)
+    return d
+
+
+def valid_upload_kind(value):
+    """Return the kind if it is a known upload kind, else None."""
+    kind = str(value or "auto").strip().lower()
+    return kind if kind in UPLOAD_KINDS else None
+
+
 # ---------------------------------------------------------------- auth
 
 def login_required(view):
@@ -447,6 +523,25 @@ def dashboard():
         "ORDER BY spent DESC",
         (spend["month"],)).fetchall()
     bills = db.execute("SELECT * FROM bills ORDER BY due_day").fetchall()
+    # Agents roster + activity feed. A DB that hasn't had migration 002
+    # applied yet has no agents tables — degrade to empty lists instead
+    # of breaking the whole page (the API endpoints still need the tables).
+    try:
+        agents = [dict(r) for r in db.execute(
+            "SELECT * FROM agents ORDER BY id").fetchall()]
+        agent_events = [dict(r) for r in db.execute(
+            "SELECT * FROM agent_events ORDER BY created_at DESC, id DESC "
+            "LIMIT 20").fetchall()]
+    except sqlite3.Error:
+        agents, agent_events = [], []
+    # Upload queue (newest first, latest 50). Same degrade rule: a DB
+    # without the table (pre-migration-002) shows an empty queue.
+    try:
+        queue_items = [queue_item_dict(r) for r in db.execute(
+            "SELECT * FROM upload_queue ORDER BY created_at DESC, id DESC "
+            "LIMIT 50").fetchall()]
+    except sqlite3.Error:
+        queue_items = []
     return render_template(
         "dashboard.html",
         tab=request.args.get("tab", "overview"),
@@ -455,6 +550,9 @@ def dashboard():
         transactions=txs, tx_by_id=tx_by_id, linked=linked,
         groceries_by_purchase=groceries_by_purchase,
         groceries=groceries, expiring=expiring,
+        agents=agents, agent_events=agent_events, agent_icons=AGENT_ICONS,
+        queue_items=queue_items, upload_kinds=UPLOAD_KINDS,
+        queue_statuses=UPLOAD_STATUSES,
         today=datetime.now().strftime("%Y-%m-%d"),
         spend=spend, target=target, budget=budget,
         cat_budgets=cat_budgets, cat_spend=cat_spend, bills=bills,
@@ -630,6 +728,19 @@ def bills_save(bill_id):
     db.execute("UPDATE bills SET amount = ? WHERE id = ?", (amount, bill_id))
     db.commit()
     return redirect(url_for("dashboard", tab=request.args.get("tab", "finance")))
+
+
+@app.route("/uploads/<int:queue_id>/<path:filename>")
+@login_required
+def serve_upload(queue_id, filename):
+    """Serve one uploaded photo (thumbnails on the Uploads tab).
+
+    Only files inside this queue item's own directory are served —
+    send_from_directory refuses anything outside it, so a crafted
+    filename cannot escape to the rest of the data dir.
+    """
+    return send_from_directory(os.path.join(UPLOAD_DIR, str(queue_id)),
+                               filename)
 
 
 # ---------------------------------------------------------------- JSON API
@@ -857,6 +968,264 @@ def api_groceries_delete(item_id):
         return api_error(404, {"error": "item not found"})
     db.commit()
     return jsonify({"deleted": item_id})
+
+
+# ---------------------------------------------------------------- agents API
+
+@app.route("/api/agents", methods=["GET"])
+def api_agents_list():
+    """The agent roster, seed order (JARVIS / EDITH / FRIDAY / DUM-E / U)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    return jsonify([dict(r) for r in db.execute(
+        "SELECT * FROM agents ORDER BY id").fetchall()])
+
+
+@app.route("/api/agents/events", methods=["GET"])
+def api_agents_events():
+    """Latest 20 agent events, newest first."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    return jsonify([dict(r) for r in db.execute(
+        "SELECT * FROM agent_events ORDER BY created_at DESC, id DESC "
+        "LIMIT 20").fetchall()])
+
+
+@app.route("/api/agents/heartbeat", methods=["POST"])
+def api_agents_heartbeat():
+    """An agent checks in: {"name", "status", "current_task"[, "last_action"]}.
+
+    Updates that agent's row + last_seen. The agent must already exist in
+    the roster — unknown names get 404, so nobody can invent an agent.
+    """
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    status = str(data.get("status") or "").strip().lower()
+    task = str(data.get("current_task") or "").strip() or None
+    action = str(data.get("last_action") or "").strip() or None
+    if not name:
+        return api_error(400, {"error": "name is required"})
+    if status not in AGENT_STATUSES:
+        return api_error(400, {"error": f"invalid status (one of: {', '.join(AGENT_STATUSES)})"})
+    db = get_db()
+    row = db.execute("SELECT id FROM agents WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": "unknown agent"})
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if action is not None:
+        db.execute(
+            "UPDATE agents SET status = ?, current_task = ?, last_action = ?, "
+            "last_seen = ? WHERE name = ?", (status, task, action, now, name))
+    else:
+        db.execute(
+            "UPDATE agents SET status = ?, current_task = ?, last_seen = ? "
+            "WHERE name = ?", (status, task, now, name))
+    db.commit()
+    row = db.execute("SELECT * FROM agents WHERE name = ?", (name,)).fetchone()
+    return jsonify(dict(row))
+
+
+@app.route("/api/agents/event", methods=["POST"])
+def api_agents_event():
+    """Log one activity line: {"agent", "level", "event"}.
+
+    Also updates that agent's last_action so the Agents tab card shows it.
+    """
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    agent = str(data.get("agent") or "").strip()
+    level = str(data.get("level") or "info").strip().lower()
+    event = str(data.get("event") or "").strip()
+    if not agent or not event:
+        return api_error(400, {"error": "agent and event are required"})
+    if level not in AGENT_LEVELS:
+        return api_error(400, {"error": f"invalid level (one of: {', '.join(AGENT_LEVELS)})"})
+    db = get_db()
+    row = db.execute("SELECT id FROM agents WHERE name = ?", (agent,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": "unknown agent"})
+    cur = db.execute(
+        "INSERT INTO agent_events (agent, level, event) VALUES (?,?,?)",
+        (agent, level, event))
+    db.execute("UPDATE agents SET last_action = ? WHERE name = ?",
+               (event, agent))
+    db.commit()
+    row = db.execute("SELECT * FROM agent_events WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify(dict(row)), 201
+
+
+@app.route("/api/queue/pending", methods=["GET"])
+def api_queue_pending():
+    """How many upload-queue items are waiting: {"pending": N}."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    n = db.execute(
+        "SELECT COUNT(*) c FROM upload_queue WHERE status = 'pending'"
+    ).fetchone()["c"]
+    return jsonify({"pending": n})
+
+
+@app.route("/api/uploads", methods=["POST"])
+@login_required
+def api_uploads_add():
+    """Upload photos for the queue (browser form — session auth, not key).
+
+    Multipart: images (multiple files), description (text), kind
+    (food / groceries / receipt / other / auto, default auto).
+    Creates a pending upload_queue row and stores the files under
+    <data-dir>/uploads/<queue-id>/. Returns the created row (201).
+    """
+    kind = valid_upload_kind(request.form.get("kind"))
+    if kind is None:
+        return api_error(400, {"error": f"invalid kind (one of: {', '.join(UPLOAD_KINDS)})"})
+    description = (request.form.get("description") or "").strip() or None
+    files = [f for f in request.files.getlist("images") if f and f.filename]
+    if not files:
+        return api_error(400, {"error": "at least one image is required"})
+    if len(files) > MAX_UPLOAD_FILES:
+        return api_error(400, {"error": f"at most {MAX_UPLOAD_FILES} images per upload"})
+    for f in files:
+        _root, ext = os.path.splitext(f.filename or "")
+        if ext.lower() not in ALLOWED_UPLOAD_EXTS:
+            return api_error(400, {"error": f"unsupported file type: {f.filename} "
+                             f"(images only: {', '.join(sorted(ALLOWED_UPLOAD_EXTS))})"})
+    db = get_db()
+    try:
+        cur = db.execute(
+            "INSERT INTO upload_queue (kind, source, payload, description, "
+            "files, status) VALUES (?,?,?,?,?, 'pending')",
+            (kind, "site upload",
+             json.dumps({"filenames": [f.filename for f in files]}),
+             description, json.dumps([])),
+        )
+    except sqlite3.Error:
+        return api_error(503, {"error": "upload queue needs migration 003 — "
+                          "run migrations/migrate.py"})
+    queue_id = cur.lastrowid
+    item_dir = os.path.join(UPLOAD_DIR, str(queue_id))
+    os.makedirs(item_dir, exist_ok=True)
+    saved = []
+    try:
+        for i, f in enumerate(files):
+            _root, ext = os.path.splitext(f.filename or "")
+            stem = secure_filename(os.path.splitext(f.filename)[0]) or "photo"
+            name = f"{i + 1:02d}-{stem}{ext.lower()}"
+            f.save(os.path.join(item_dir, name))
+            saved.append(f"uploads/{queue_id}/{name}")
+    except Exception:  # noqa: BLE001 — don't leave a half-saved item behind
+        for p in saved:
+            try:
+                os.unlink(os.path.join(DATA_DIR, p))
+            except OSError:
+                pass
+        db.execute("DELETE FROM upload_queue WHERE id = ?", (queue_id,))
+        db.commit()
+        return api_error(500, {"error": "could not save uploaded files"})
+    db.execute("UPDATE upload_queue SET files = ? WHERE id = ?",
+               (json.dumps(saved), queue_id))
+    db.commit()
+    row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
+                     (queue_id,)).fetchone()
+    return jsonify(queue_item_dict(row)), 201
+
+
+@app.route("/api/queue", methods=["GET"])
+def api_queue_list():
+    """List upload-queue items, newest first (optional ?status= filter)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    status = (request.args.get("status") or "").strip().lower()
+    q = "SELECT * FROM upload_queue"
+    params = []
+    if status:
+        if status not in UPLOAD_STATUSES:
+            return api_error(400, {"error": f"invalid status (one of: {', '.join(UPLOAD_STATUSES)})"})
+        q += " WHERE status = ?"
+        params.append(status)
+    q += " ORDER BY created_at DESC, id DESC"
+    return jsonify([queue_item_dict(r)
+                    for r in db.execute(q, params).fetchall()])
+
+
+@app.route("/api/queue/<int:item_id>/claim", methods=["POST"])
+def api_queue_claim(item_id):
+    """Claim one pending item: pending -> processing (atomic).
+
+    Body: {"agent": "FRIDAY"}. The agent must exist in the roster.
+    A second claim on the same item gets 409 — two agents can never
+    process the same item.
+    """
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    agent = str(data.get("agent") or "").strip() or None
+    db = get_db()
+    if agent:
+        row = db.execute("SELECT id FROM agents WHERE name = ?",
+                         (agent,)).fetchone()
+        if row is None:
+            return api_error(400, {"error": "unknown agent"})
+    cur = db.execute(
+        "UPDATE upload_queue SET status = 'processing', processed_by = ? "
+        "WHERE id = ? AND status = 'pending'", (agent, item_id))
+    if cur.rowcount == 0:
+        row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
+                         (item_id,)).fetchone()
+        if row is None:
+            return api_error(404, {"error": "queue item not found"})
+        return api_error(409, {"error": f"queue item is {row['status']}, not pending"})
+    db.commit()
+    row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
+                     (item_id,)).fetchone()
+    return jsonify(queue_item_dict(row))
+
+
+@app.route("/api/queue/<int:item_id>/resolve", methods=["POST"])
+def api_queue_resolve(item_id):
+    """Resolve a claimed item: processing -> done | needs_review | failed.
+
+    Body: {"status": "done", "result_summary": "..."}. Only an item in
+    'processing' can be resolved — anything else gets 409, so a result
+    can never be recorded twice or for an item nobody claimed.
+    """
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    status = str(data.get("status") or "").strip().lower()
+    summary = str(data.get("result_summary") or "").strip() or None
+    if status not in ("done", "needs_review", "failed"):
+        return api_error(400, {"error": "status must be one of: done, needs_review, failed"})
+    db = get_db()
+    cur = db.execute(
+        "UPDATE upload_queue SET status = ?, result_summary = ? "
+        "WHERE id = ? AND status = 'processing'",
+        (status, summary, item_id))
+    if cur.rowcount == 0:
+        row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
+                         (item_id,)).fetchone()
+        if row is None:
+            return api_error(404, {"error": "queue item not found"})
+        return api_error(409, {"error": f"queue item is {row['status']}, not processing"})
+    db.commit()
+    row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
+                     (item_id,)).fetchone()
+    return jsonify(queue_item_dict(row))
 
 
 @app.route("/api/summary", methods=["GET"])
