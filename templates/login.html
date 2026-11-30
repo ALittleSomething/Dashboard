@@ -1,36 +1,26 @@
+{% from '_icons.html' import icon %}
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dashboard — Sign in</title>
-<style>
-  :root { color-scheme: light dark; }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-         background: Canvas; color: CanvasText;
-         display: flex; min-height: 100vh; align-items: center; justify-content: center; }
-  .card { width: min(92vw, 380px); padding: 2rem; border: 1px solid ButtonBorder;
-          border-radius: 14px; background: Field; box-shadow: 0 8px 30px rgb(0 0 0 / .12); }
-  h1 { margin: 0 0 .25rem; font-size: 1.4rem; }
-  p { margin: 0 0 1.25rem; color: GrayText; font-size: .9rem; }
-  label { display: block; font-size: .85rem; margin-bottom: .35rem; }
-  input { width: 100%; padding: .65rem .75rem; font-size: 1rem; border: 1px solid ButtonBorder;
-          border-radius: 8px; background: Canvas; color: CanvasText; }
-  button { width: 100%; margin-top: 1rem; padding: .7rem; font-size: 1rem; border: 0;
-           border-radius: 8px; background: AccentColor; color: AccentColorText; cursor: pointer; }
-  .error { background: #b3261e22; border: 1px solid #b3261e66; color: #d93025;
-           padding: .6rem .8rem; border-radius: 8px; margin-bottom: 1rem; font-size: .9rem; }
-</style>
+<script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+<style>{% include '_styles.html' %}</style>
 </head>
 <body>
-  <form class="card" method="post" action="/login">
-    <h1>Dashboard</h1>
-    <p>Sign in to view your calories and finance.</p>
-    {% if error %}<div class="error">{{ error }}</div>{% endif %}
-    <label for="password">Password</label>
-    <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
-    <button type="submit">Sign in</button>
-  </form>
+  <div class="login-page">
+    <form class="login-card" method="post" action="/login">
+      <span class="brand-mark">{{ icon('flame', 28) }}</span>
+      <h1>Dashboard</h1>
+      <p>Sign in to view your calories, finance and groceries.</p>
+      {% if error %}<div class="error">{{ error }}</div>{% endif %}
+      <div class="field">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
+      </div>
+      <button class="btn primary" type="submit">Sign in</button>
+    </form>
+  </div>
 </body>
 </html>

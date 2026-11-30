@@ -177,6 +177,8 @@ def main():
     db_dir = os.path.dirname(os.path.abspath(args.db))
     os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(args.db)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
     try:
         init_db(conn)
         existing = conn.execute("SELECT COUNT(*) FROM calorie_entries").fetchone()[0]

@@ -1,35 +1,26 @@
+{% from '_icons.html' import icon %}
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Edit entry — Dashboard</title>
-<style>
-  :root { color-scheme: light dark; --accent: #2f6fed; --accent-ink: #fff;
-          --card: #ffffff; --muted: #666; --line: #e3e3e3; --chip: #f0f0f0; }
-  @media (prefers-color-scheme: dark) {
-    :root { --card: #1c1c1e; --muted: #a1a1a6; --line: #38383a; --chip: #2c2c2e; }
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: Canvas; color: CanvasText; }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 1rem 1rem 3rem; }
-  a { color: var(--accent); text-decoration: none; }
-  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: .6rem .75rem; }
-  .field label { display: block; font-size: .82rem; color: var(--muted); margin-bottom: .25rem; }
-  .field input, .field textarea { width: 100%; padding: .5rem .6rem; font-size: .95rem;
-         border: 1px solid var(--line); border-radius: 8px; background: Canvas; color: CanvasText; }
-  .field.wide { grid-column: 1 / -1; }
-  .entry-form { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin: .75rem 0; }
-  .btn { display: inline-block; padding: .45rem .8rem; border-radius: 8px; border: 1px solid var(--line);
-         background: var(--chip); color: CanvasText; font-size: .88rem; cursor: pointer; text-decoration: none; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-  .entry-form .btn { margin-top: .9rem; }
-</style>
+<script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+<style>{% include '_styles.html' %}</style>
 </head>
 <body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <span class="brand-mark">{{ icon('flame', 22) }}</span>
+      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries</p></div>
+    </div>
+  </div>
+</header>
 <div class="wrap">
-  <p><a href="/dashboard?tab=calories">&larr; Back to Calories</a></p>
-  <h1>Edit entry — {{ entry['brand'] or '' }} {{ entry['item'] }}</h1>
+  <a class="back-link" href="/dashboard?tab=calories">&larr; Back to Calories</a>
+  <h1 class="page-title">Edit entry — {{ entry['brand'] or '' }} {{ entry['item'] }}</h1>
+  <p class="page-sub">{{ entry['entry_date'] }}{% if entry['time_eaten'] %} · {{ entry['time_eaten'] }}{% endif %}</p>
   {% set action = '/calories/' ~ entry['id'] ~ '/edit' %}
   {% set submit_label = 'Save changes' %}
   {% include 'entry_form.html' with context %}

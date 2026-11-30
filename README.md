@@ -1,16 +1,36 @@
-# Dashboard — self-hosted calories + finance tracker
+# Dashboard — self-hosted calories + finance + groceries tracker
 
-A single-container web app that replaces the Muse-hosted 3-page dashboard with
-a standalone app + real database. One page, three tabs: **Overview**,
-**Calories**, **Finance**. Data lives in a SQLite file on the VPS only.
+A single-container web app. One page, four tabs: **Overview**,
+**Calories**, **Finance**, **Groceries**. Data lives in a SQLite file on
+the VPS only.
 
 ## Stack
 
 - Python 3.12 + Flask, served by Waitress (single container, no build step)
 - SQLite (`sqlite3` stdlib) — tables: `calorie_entries`, `transactions`,
-  `settings`, `bills` (see `schema.sql`)
+  `grocery_items`, `settings`, `bills` (see `schema.sql`); WAL mode enabled
+  on every connection; indexes on the filtered columns
 - No JavaScript framework, no external assets — plain server-rendered pages
-  with a small amount of vanilla JS (tab switching, live search)
+  with a small amount of vanilla JS (tab switching, live search, theme
+  toggle). Inline SVG icons only, so it works offline on the VPS.
+
+## Data model (v2)
+
+- **calorie_entries** — food eaten. `purchase_id` (nullable FK to
+  `transactions`) links the food to the purchase that bought it: buy a
+  burger (transaction) → eat it (calorie entry linked to that purchase).
+  Shown both ways in the UI: the food entry shows its purchase, and the
+  transaction shows the food eaten from it.
+- **transactions** — money out. Category `Groceries` marks a shopping trip;
+  grocery items and calorie entries link back to it via `purchase_id`.
+- **grocery_items** — individual grocery items: `name`, `quantity`, `unit`,
+  `purchase_id` (the shopping trip), `store`, `price`, `expiry_date`,
+  `storage` (fridge / freezer / cupboard / pantry / other), `status`
+  (`fresh` / `used` / `expired`), `notes`. Groceries start empty; JARVIS
+  adds them from photos the user sends in chat.
+- **settings** — `daily_calorie_target`, `monthly_budget`,
+  `category_budgets` (JSON).
+- **bills** — recurring bills (Rent / Council Tax) with due day + amount.
 
 ## Files
 
@@ -18,8 +38,10 @@ a standalone app + real database. One page, three tabs: **Overview**,
 |---|---|
 | `app.py` | The whole web app + JSON API |
 | `seed.py` | Imports `calories-log.xlsx` into the DB (openpyxl) |
-| `schema.sql` | Table definitions, shared by app + seed |
-| `templates/` | `login.html`, `dashboard.html`, `edit_entry.html`, `entry_form.html` |
+| `schema.sql` | Table definitions, shared by app + seed (v2 schema) |
+| `migrations/001_link_purchases_groceries.sql` | v1 → v2 migration (idempotent) |
+| `migrations/migrate.py` | Runner for the migration (guards + verification) |
+| `templates/` | `login.html`, `dashboard.html`, `edit_entry.html`, `entry_form.html`, `_styles.html` (design system), `_icons.html` (inline SVG icons) |
 | `requirements.txt` | Flask, Waitress, openpyxl |
 | `Dockerfile` | `python:3.12-slim` image, serves on 8080 |
 | `docker-compose.yml` | Deploy copy for `~/stacks/dashboard/` on the VPS |
@@ -45,14 +67,15 @@ Generate values with: `openssl rand -hex 32`
 ## Deploy on the VPS
 
 ```bash
-# on the VPS, in ~/stacks/dashboard/ (copy this repo's files there)
-cp .env.example .env        # then edit .env with real values
+# on the VPS, in ~/stacks/dashboard/
+git pull                # or copy this repo's files there
+cp .env.example .env    # first time only, then edit .env with real values
 docker compose up -d --build
 ```
 
-The app is reachable **only over Tailscale**: https://100.86.98.93:8080
-(the port is bound to the Tailscale IP, never to the public interface).
-Sign in with `DASHBOARD_PASSWORD`.
+The app is reachable **only over Tailscale**: http://100.86.98.93:8080
+(plain HTTP over the private tailnet; the port is bound to the Tailscale
+IP, never to the public interface). Sign in with `DASHBOARD_PASSWORD`.
 
 ### Seed the calorie log (one-off)
 
@@ -66,7 +89,41 @@ docker compose exec dashboard python seed.py /tmp/calories-log.xlsx
 This imports the 3 entries from 29 Nov 2026 (1,599 kcal total) with all
 their detail, and seeds the Rent (YPP Lettings, due 1st) and Council Tax
 (due 17th) bills with amounts unset. Re-running the seed is safe — it skips
-the import if entries already exist (`--force` to re-import).
+the import if entries already exist (`--force` to re-import). Groceries
+start empty.
+
+### Upgrade a live v1 database to v2 (migration)
+
+The live DB (created by v1) needs migration 001. **Back up first** —
+the new image contains the migration files, so build first, then migrate
+against the running container:
+
+```bash
+cd ~/stacks/dashboard
+git pull
+docker cp dashboard:/data/dashboard.db ./dashboard.db.bak-20261130
+docker compose up -d --build      # new image (contains migrations/)
+docker compose exec dashboard python migrations/migrate.py
+docker compose exec dashboard python -c "
+import sqlite3; c = sqlite3.connect('/data/dashboard.db')
+print('entries:', c.execute('SELECT COUNT(*) FROM calorie_entries').fetchone()[0])
+print('groceries:', c.execute('SELECT COUNT(*) FROM grocery_items').fetchone()[0])
+print('version:', c.execute('PRAGMA user_version').fetchone()[0])"
+```
+
+No restart is needed after the migration (the app opens a fresh DB
+connection per request). If anything looks wrong, restore the backup:
+
+```bash
+docker compose stop dashboard
+docker cp ./dashboard.db.bak-20261130 dashboard:/data/dashboard.db
+docker compose up -d
+```
+
+`migrate.py` is idempotent and verifies itself: it skips steps already
+applied, stamps `PRAGMA user_version = 1`, and asserts the row counts of
+`calorie_entries`, `transactions`, `bills` and `settings` are unchanged.
+Re-running it after a successful migration prints "Already at v2".
 
 ## Run locally (development / testing)
 
@@ -83,16 +140,25 @@ python app.py                               # http://127.0.0.1:8080
 - **Login** — single user, `DASHBOARD_PASSWORD`, session cookie.
   Unauthenticated requests to `/dashboard` redirect to `/login`.
 - **Overview** — latest day (kcal, macros, £ listed / £ paid, vs target),
-  recent-days kcal chart, money spent this month vs monthly budget,
-  recent transactions, recurring bills.
+  groceries in stock, **Expiring soon** panel (expired / today / tomorrow /
+  this week), recent-days kcal chart, money spent this month vs monthly
+  budget, recent transactions, recurring bills. Light/dark theme toggle
+  (top right, remembered per browser).
 - **Calories** — log grouped by day with day totals; each entry expands to
-  full detail (macros, extras, allergens, source notes); search box filters
-  entries; add / edit / delete. Time eaten only — no order number, no order
-  time (per the user's rule).
+  full detail (macros, extras, allergens, source notes) plus the linked
+  purchase when set; search box filters entries; add / edit / delete, with
+  a "Linked purchase" dropdown on the form. Time eaten only — no order
+  number, no order time (per the user's rule).
 - **Finance** — add payments (merchant, amount, date, category, account:
-  Revolut Metal / Uber Money / Other), transaction list with delete,
-  budgets by category, settings (daily calorie target, monthly budget,
+  Revolut Metal / Uber Money / Other), transaction list with delete; each
+  transaction shows the food eaten from it and the grocery items bought on
+  it; budgets by category, settings (daily calorie target, monthly budget,
   per-category budgets), bills with editable amounts.
+- **Groceries** — add items (name, quantity, unit, store, price, expiry
+  date, storage, linked shopping trip); list sorted soonest-expiry first,
+  filterable by status (Fresh / Used / Expired) with a search box; each
+  item shows a days-left badge (red = expired/today, amber = soon, green =
+  comfortable) and one-click "Used" / "Expired" / delete.
 
 ## JSON API (for JARVIS)
 
@@ -101,42 +167,92 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 
 | Method | Route | Purpose |
 |---|---|---|
-| `GET` | `/api/calories[?date=YYYY-MM-DD]` | List calorie entries |
-| `POST` | `/api/calories` | Add an entry (JSON; requires `entry_date`, `item`, `kcal`; any other column accepted) |
+| `GET` | `/api/calories[?date=YYYY-MM-DD]` | List calorie entries (incl. `purchase_id`) |
+| `POST` | `/api/calories` | Add an entry (JSON; requires `entry_date`, `item`, `kcal`; any other column accepted, incl. `purchase_id` — rejected with 400 if the purchase does not exist) |
 | `GET` | `/api/transactions[?month=YYYY-MM]` | List transactions |
 | `POST` | `/api/transactions` | Add a transaction (JSON; requires `merchant`, `amount`; `date`, `category`, `account`, `note` optional) |
-| `GET` | `/api/summary` | Day totals, latest day, spend this month, targets, bills, grand totals |
+| `GET` | `/api/groceries[?status=fresh\|used\|expired]` | List grocery items (each with `days_left`) |
+| `POST` | `/api/groceries` | Add a grocery item (JSON; requires `name`; `quantity`, `unit`, `purchase_id`, `store`, `price`, `expiry_date`, `storage`, `status`, `notes` optional) |
+| `PATCH` | `/api/groceries/<id>` | Partial update (incl. `status`) |
+| `POST` | `/api/groceries/<id>/status` | Shortcut: `{"status": "used"}` |
+| `DELETE` | `/api/groceries/<id>` | Delete an item |
+| `GET` | `/api/groceries/expiring` | Fresh items grouped by urgency: `expired`, `today`, `tomorrow`, `this_week` (in 2–7 days), each item with `days_left`; plus `counts` |
+| `GET` | `/api/summary` | Day totals, latest day, spend this month, targets, bills, groceries (`fresh` count + `expiring` counts), grand totals |
 
-Example (adding a meal from chat):
+Example — a burger bought and eaten (purchase linked to food):
 
 ```bash
-curl -X POST https://100.86.98.93:8080/api/calories \
+# 1. log the purchase (returns the transaction, note its id)
+curl -X POST http://100.86.98.93:8080/api/transactions \
   -H "X-Api-Key: $DASHBOARD_API_KEY" -H "Content-Type: application/json" \
-  -d '{"entry_date":"2026-11-30","time_eaten":"13:15","brand":"Costa",
-       "item":"Latte","kcal":190,"price_listed":3.4,"amount_paid":3.4}'
+  -d '{"merchant":"Five Guys","amount":9.95,"category":"Takeaway","account":"Revolut Metal"}'
+# 2. log the food, linked to that purchase id
+curl -X POST http://100.86.98.93:8080/api/calories \
+  -H "X-Api-Key: $DASHBOARD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"entry_date":"2026-11-30","item":"Cheeseburger","kcal":840,"purchase_id":1}'
 ```
 
-## Verified locally (2026-11-30, this VM)
+Example — add a grocery item from a shopping photo:
 
-Tested by running the app directly (no Docker on this VM — see below):
+```bash
+curl -X POST http://100.86.98.93:8080/api/groceries \
+  -H "X-Api-Key: $DASHBOARD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"name":"Chicken breasts","quantity":1,"unit":"pack","store":"Tesco",
+       "price":4.50,"expiry_date":"2026-12-03","storage":"fridge","purchase_id":2}'
+```
 
-- Seed imports exactly 3 entries / 1,599 kcal (595 + 268 + 736), macros
-  55g protein / 212g carbs / 56g fat, £9.64 listed / £0.00 paid, with all
-  ~37 columns preserved (incl. blank sub-nutrients on the Popeyes entry
-  kept as NULL, not zero). Re-running the seed skips; `--force` re-imports.
-- Login: wrong password rejected, correct password sets a session cookie;
-  `/dashboard` without a cookie redirects to `/login`.
-- Dashboard renders all 3 tabs; Overview shows 29 Nov 1,599 kcal, bills
-  (Rent / Council Tax, amounts unset), and the seeded entries appear in
-  the Calories tab with full expandable detail.
-- API: 401 without key and with a wrong key; with the key, list/add work
-  (`POST /api/calories` → 201, weekday auto-derived; `POST
-  /api/transactions` → 201); `/api/summary` matches the spreadsheet.
-- UI CRUD: add / edit (450 → 500 kcal verified) / delete a calorie entry,
-  add / delete a transaction, save settings (target 2,000 kcal, budget
-  £400), save a bill amount — all verified via the API afterwards.
-- Fresh empty DB: the app creates all 4 tables on first start and seeds
-  the 2 bills + 3 default settings; summary returns a clean empty state.
+Example — what is expiring (for the scheduled daily reminder):
+
+```bash
+curl -s http://100.86.98.93:8080/api/groceries/expiring \
+  -H "X-Api-Key: $DASHBOARD_API_KEY"
+# {"today": "2026-11-30", "groups": {"expired": [...], "today": [...],
+#  "tomorrow": [...], "this_week": [...]}, "counts": {...}}
+```
+
+## Verified locally (2026-11-30, this VM — v2)
+
+Tested by running the app directly (no Docker on this VM — see below).
+Full suite: **67 checks, all passing** (`/tmp/migtest/test_app.py`,
+test DBs only in `/tmp`, nothing left running).
+
+- **Migration (v1 → v2):** built a v1 DB from the real spreadsheet
+  (3 entries / 1,599 kcal, 2 bills, 3 settings, 0 transactions),
+  ran `migrations/migrate.py` — all 5 steps applied, second run is a
+  clean no-op ("Already at v2", `user_version = 1`). After migration:
+  all 3 entries intact with all columns (595 / 268 / 736 kcal, Popeyes
+  NULL sub-nutrients preserved), `purchase_id` column present (NULL on
+  old rows), `grocery_items` table present and empty, all 5 indexes
+  present, bills/settings/transactions counts unchanged, WAL mode on.
+- **Seed** still imports exactly 3 entries / 1,599 kcal, macros 55g
+  protein / 212g carbs / 56g fat, £9.64 listed / £0.00 paid, with all
+  ~37 columns preserved. Re-running the seed skips; `--force` re-imports.
+- **Login/UI:** wrong password rejected, correct password sets a session
+  cookie; `/dashboard` without a cookie redirects to `/login`. Dashboard
+  renders all 4 tabs; Overview shows 29 Nov 1,599 kcal, bills (Rent /
+  Council Tax, amounts unset), the Expiring soon panel, and the seeded
+  entries appear in the Calories tab with full expandable detail.
+- **Purchase linking:** `POST /api/transactions` (Five Guys burger,
+  £9.95) → 201; `POST /api/calories` with `purchase_id` → 201 and the
+  entry stores it; unknown `purchase_id` → 400. The calorie detail shows
+  "Bought as Five Guys · £9.95", and the Finance transaction shows
+  "Eaten from this: Cheeseburger (840 kcal)".
+- **Groceries:** 7 items added via the API (expiry yesterday / today /
+  tomorrow / +5 days / +30 days / none / used-today). `GET
+  /api/groceries/expiring` grouped them exactly right — expired [Milk],
+  today [Chicken breasts], tomorrow [Yogurt], this week [Cheddar cheese]
+  — with correct `days_left` (-1 / 0 / 1 / 5); the +30-day, no-expiry and
+  used items were correctly excluded. `PATCH` status, `POST
+  /api/groceries/<id>/status`, `DELETE`, `?status=` filter, and the
+  UI form posts (add item, mark used) all verified; the Overview panel
+  and Groceries tab update accordingly. `/api/summary` carries the new
+  `groceries` block (fresh count + expiring counts).
+- **API auth:** 401 without key and with a wrong key on every endpoint.
+- **Fresh empty DB:** the app creates all 5 tables on first start and
+  seeds the 2 bills + 3 default settings; summary returns a clean empty
+  state; WAL mode confirmed.
+- **Edit page** renders with the "Linked purchase" dropdown populated
+  from transactions.
 
 **Not tested here:** `docker build` / `docker compose up` — Docker is not
 installed on this VM. The Dockerfile and compose file are provided and the
@@ -144,11 +260,15 @@ compose file parses as valid YAML (service `dashboard`, port published
 only as `100.86.98.93:8080:8080`, named volume `dashboard_data`). Build it
 on the VPS (`docker compose up -d --build`) before first use.
 
-## Notes / known limits (v1)
+## Notes / known limits (v2)
 
-- No 2FA — single password + Tailscale-only access is the v1 boundary.
+- No 2FA — single password + Tailscale-only access is the boundary.
   (Tailscale is the network-level gate; the password is the app-level gate.)
 - The upload queue (user uploads text/images on the site for JARVIS to
-  process) is a later enhancement, not in v1.
+  process) is a later enhancement, not in v2.
 - "Money this month" uses the server's current calendar month.
 - Weekday is auto-derived from the date when not supplied.
+- Expiry urgency uses the server's current date; items with no expiry date
+  never appear in the expiring groups.
+- Deleting a transaction unlinks (sets NULL) its food and grocery items —
+  the items themselves are kept.

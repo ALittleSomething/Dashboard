@@ -8,6 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py schema.sql seed.py ./
 COPY templates ./templates
+COPY migrations ./migrations
 
 # SQLite lives in /data (a named volume in compose); never baked into the image.
 ENV DASHBOARD_DB=/data/dashboard.db

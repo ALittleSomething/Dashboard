@@ -1,133 +1,146 @@
+{% from '_icons.html' import icon %}
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dashboard</title>
-<style>
-  :root { color-scheme: light dark; --accent: #2f6fed; --accent-ink: #fff;
-          --card: #ffffff; --muted: #666; --line: #e3e3e3; --chip: #f0f0f0; }
-  @media (prefers-color-scheme: dark) {
-    :root { --card: #1c1c1e; --muted: #a1a1a6; --line: #38383a; --chip: #2c2c2e; }
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-         background: Canvas; color: CanvasText; }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 1rem 1rem 3rem; }
-  header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
-  header h1 { margin: .25rem 0; font-size: 1.6rem; }
-  header a { color: var(--accent); text-decoration: none; font-size: .9rem; }
-  nav.tabs { display: flex; gap: .5rem; margin: 1rem 0 1.5rem; flex-wrap: wrap; }
-  nav.tabs button { padding: .55rem 1.1rem; border: 1px solid var(--line); border-radius: 999px;
-                    background: var(--card); color: CanvasText; font-size: .95rem; cursor: pointer; }
-  nav.tabs button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-  .tab-panel { display: none; }
-  .tab-panel.active { display: block; }
-  h2 { font-size: 1.15rem; margin: 1.5rem 0 .75rem; }
-  h3 { font-size: 1rem; margin: 1.25rem 0 .5rem; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .75rem; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; }
-  .card .big { font-size: 1.7rem; font-weight: 700; line-height: 1.2; }
-  .card .label { color: var(--muted); font-size: .85rem; }
-  .card .sub { color: var(--muted); font-size: .85rem; margin-top: .35rem; }
-  .muted { color: var(--muted); }
-  .chart { display: flex; align-items: flex-end; gap: .5rem; height: 140px;
-           padding: .75rem; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
-  .chart .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 0; }
-  .chart .bar { width: 100%; max-width: 56px; background: var(--accent); border-radius: 6px 6px 0 0; min-height: 4px; }
-  .chart .bar-val { font-size: .75rem; font-weight: 600; margin-bottom: .2rem; white-space: nowrap; }
-  .chart .bar-date { font-size: .72rem; color: var(--muted); margin-top: .3rem; white-space: nowrap; }
-  table { width: 100%; border-collapse: collapse; font-size: .92rem; }
-  th, td { text-align: left; padding: .5rem .4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: .82rem; }
-  .day-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;
-              border-bottom: 2px solid var(--line); padding-bottom: .3rem; margin: 1.5rem 0 .5rem; }
-  .day-head h3 { margin: 0; }
-  .entry-card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-                padding: .75rem 1rem; margin-bottom: .6rem; }
-  .entry-head { display: flex; justify-content: space-between; gap: .75rem; flex-wrap: wrap; align-items: baseline; }
-  .entry-head .title { font-weight: 650; }
-  .entry-head .kcal { font-weight: 700; }
-  .entry-head .meta { color: var(--muted); font-size: .85rem; }
-  details { margin-top: .4rem; }
-  details summary { cursor: pointer; color: var(--accent); font-size: .88rem; }
-  .detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: .25rem .1.25rem; margin-top: .6rem; font-size: .88rem; }
-  .detail-grid div b { color: var(--muted); font-weight: 600; }
-  .actions { display: flex; gap: .4rem; margin-top: .5rem; }
-  .btn { display: inline-block; padding: .45rem .8rem; border-radius: 8px; border: 1px solid var(--line);
-         background: var(--chip); color: CanvasText; font-size: .88rem; cursor: pointer; text-decoration: none; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-  .btn.danger { background: transparent; color: #d93025; border-color: #d9302555; }
-  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: .6rem .75rem; }
-  .field label { display: block; font-size: .82rem; color: var(--muted); margin-bottom: .25rem; }
-  .field input, .field textarea, .field select { width: 100%; padding: .5rem .6rem; font-size: .95rem;
-         border: 1px solid var(--line); border-radius: 8px; background: Canvas; color: CanvasText; }
-  .field.wide { grid-column: 1 / -1; }
-  .entry-form { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin: .75rem 0; }
-  .entry-form .btn { margin-top: .9rem; }
-  .inline-form { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
-  .inline-form input, .inline-form select { padding: .5rem .6rem; font-size: .95rem;
-         border: 1px solid var(--line); border-radius: 8px; background: Canvas; color: CanvasText; }
-  .search { width: 100%; padding: .6rem .8rem; font-size: 1rem; border: 1px solid var(--line);
-            border-radius: 10px; background: var(--card); color: CanvasText; margin-bottom: .75rem; }
-  .empty { color: var(--muted); padding: 1rem 0; }
-  .pill { display: inline-block; padding: .1rem .55rem; border-radius: 999px; background: var(--chip);
-          font-size: .8rem; color: var(--muted); }
-</style>
+<script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+<style>{% include '_styles.html' %}</style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <h1>Dashboard</h1>
-    <a href="/logout">Sign out</a>
-  </header>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <span class="brand-mark">{{ icon('flame', 22) }}</span>
+      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries</p></div>
+    </div>
+    <div class="top-actions">
+      <button id="theme-toggle" class="icon-btn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
+        <span class="theme-ic-moon">{{ icon('moon', 18) }}</span><span class="theme-ic-sun">{{ icon('sun', 18) }}</span>
+      </button>
+      <a class="icon-btn" href="/logout" title="Sign out" aria-label="Sign out">{{ icon('logout', 18) }}</a>
+    </div>
+  </div>
+</header>
 
-  <nav class="tabs">
-    <button type="button" data-tab="overview" class="{{ 'active' if tab == 'overview' else '' }}">Overview</button>
-    <button type="button" data-tab="calories" class="{{ 'active' if tab == 'calories' else '' }}">Calories</button>
-    <button type="button" data-tab="finance" class="{{ 'active' if tab == 'finance' else '' }}">Finance</button>
+<div class="wrap">
+  <nav class="tabs" aria-label="Sections">
+    <button type="button" data-tab="overview" class="{{ 'active' if tab == 'overview' else '' }}">{{ icon('grid', 16) }} Overview</button>
+    <button type="button" data-tab="calories" class="{{ 'active' if tab == 'calories' else '' }}">{{ icon('flame', 16) }} Calories</button>
+    <button type="button" data-tab="finance" class="{{ 'active' if tab == 'finance' else '' }}">{{ icon('wallet', 16) }} Finance</button>
+    <button type="button" data-tab="groceries" class="{{ 'active' if tab == 'groceries' else '' }}">{{ icon('basket', 16) }} Groceries
+      {% set fresh_n = groceries | selectattr('status', 'equalto', 'fresh') | list | length %}
+      {% if fresh_n %}<span class="count">{{ fresh_n }}</span>{% endif %}
+    </button>
   </nav>
 
   <!-- ================= OVERVIEW ================= -->
   <section id="tab-overview" class="tab-panel {{ 'active' if tab == 'overview' else '' }}">
     {% if latest %}
-    <h2>Latest day — {{ latest['entry_date'] }}</h2>
-    <div class="cards">
-      <div class="card"><div class="big">{{ fmt_num(latest['kcal']) }} kcal</div>
+    <div class="sec-head"><h2>{{ icon('grid', 17) }} Latest day — {{ latest['entry_date'] }}</h2></div>
+    <div class="kpi-grid">
+      <div class="card hoverable">
+        <div class="ic-chip">{{ icon('flame', 19) }}</div>
+        <div class="big num">{{ fmt_num(latest['kcal']) }} kcal</div>
         <div class="label">{{ latest['entries'] }} {{ 'entry' if latest['entries'] == 1 else 'entries' }}</div>
-        {% if target %}<div class="sub">Target {{ fmt_num(target) }} kcal — {{ fmt_num(latest['kcal'] - target) }} vs target</div>
+        {% if target %}
+        <div class="sub">Target {{ fmt_num(target) }} kcal —
+          <span class="badge {{ 'b-green' if latest['kcal'] <= target else 'b-amber' }}">{{ fmt_num(latest['kcal'] - target) }} vs target</span></div>
         {% else %}<div class="sub">Daily target not set</div>{% endif %}
       </div>
-      <div class="card"><div class="big">{{ fmt_num(latest['protein']) }}g / {{ fmt_num(latest['carbs']) }}g / {{ fmt_num(latest['fat']) }}g</div>
+      <div class="card hoverable">
+        <div class="ic-chip green">{{ icon('box', 19) }}</div>
+        <div class="big num">{{ fmt_num(latest['protein']) }}g / {{ fmt_num(latest['carbs']) }}g / {{ fmt_num(latest['fat']) }}g</div>
         <div class="label">Protein / Carbs / Fat</div>
         <div class="sub">Sugars {{ fmt_num(latest['sugars']) }}g · Sodium {{ fmt_num(latest['sodium']) }}mg</div>
       </div>
-      <div class="card"><div class="big">{{ fmt_money(latest['listed']) }}</div>
+      <div class="card hoverable">
+        <div class="ic-chip amber">{{ icon('wallet', 19) }}</div>
+        <div class="big num">{{ fmt_money(latest['listed']) }}</div>
         <div class="label">Listed price</div>
         <div class="sub">Paid {{ fmt_money(latest['paid']) }}</div>
       </div>
+      <div class="card hoverable">
+        <div class="ic-chip {{ 'red' if (expiring['expired']|length + expiring['today']|length) else 'green' }}">{{ icon('basket', 19) }}</div>
+        <div class="big num">{{ fresh_n }} fresh</div>
+        <div class="label">Groceries in stock</div>
+        <div class="sub">
+          {% set exp_n = expiring['expired']|length + expiring['today']|length + expiring['tomorrow']|length + expiring['this_week']|length %}
+          {% if exp_n %}<span class="badge {{ 'b-red' if expiring['expired']|length or expiring['today']|length else 'b-amber' }}">{{ exp_n }} expiring within 7 days</span>
+          {% else %}Nothing expiring this week{% endif %}
+        </div>
+      </div>
     </div>
     {% else %}
-    <p class="empty">No calorie entries yet.</p>
+    <div class="sec-head"><h2>{{ icon('grid', 17) }} Overview</h2></div>
+    <p class="empty">{{ icon('flame', 26) }}No calorie entries yet — add your first one in the Calories tab.</p>
     {% endif %}
 
-    <h2>Recent days</h2>
+    {# ---- Expiring soon ---- #}
+    <div class="sec-head">
+      <h2>{{ icon('alert', 17) }} Expiring soon</h2>
+      <span class="hint">Today is {{ today }} · fresh items only</span>
+    </div>
+    {% set exp_total = expiring['expired']|length + expiring['today']|length + expiring['tomorrow']|length + expiring['this_week']|length %}
+    <div class="card">
+    {% if exp_total == 0 %}
+      <p class="empty" style="border:0; padding: 6px 0;">{{ icon('check', 24) }}Nothing expiring in the next 7 days. Your fridge is safe.</p>
+    {% else %}
+      <div class="exp-list">
+      {% for group_key, group_label, dot in [
+          ('expired', 'Expired', 'red'),
+          ('today', 'Expires today', 'red'),
+          ('tomorrow', 'Expires tomorrow', 'amber'),
+          ('this_week', 'This week — in 2 to 7 days', 'amber')] %}
+        {% if expiring[group_key] %}
+        <div class="exp-group">
+          <h4><span class="exp-dot {{ dot }}" style="width:8px;height:8px;border-radius:50%;background:var(--{{ 'red' if dot == 'red' else 'amber' }});display:inline-block"></span>{{ group_label }} · {{ expiring[group_key]|length }}</h4>
+          {% for g in expiring[group_key] %}
+          <div class="exp-row">
+            <span class="exp-dot {{ dot }}"></span>
+            <div class="exp-main">
+              <div class="exp-name">{{ g['name'] }}{% if g['quantity'] %} · {{ fmt_num(g['quantity']) }} {{ g['unit'] or '' }}{% endif %}</div>
+              <div class="exp-sub">{% if g['store'] %}{{ g['store'] }} · {% endif %}{{ g['expiry_date'] }}{% if g['storage'] %} · {{ g['storage'] }}{% endif %}</div>
+            </div>
+            <div class="exp-when">
+              {% if g['days_left'] < 0 %}<span class="badge b-red">Expired {{ -g['days_left'] }}d ago</span>
+              {% elif g['days_left'] == 0 %}<span class="badge b-red">Today</span>
+              {% elif g['days_left'] == 1 %}<span class="badge b-amber">Tomorrow</span>
+              {% else %}<span class="badge b-amber">in {{ g['days_left'] }} days</span>{% endif %}
+            </div>
+            <form method="post" action="/groceries/{{ g['id'] }}/status">
+              <input type="hidden" name="status" value="used">
+              <button class="btn sm" type="submit" title="Mark as used">{{ icon('check', 14) }} Used</button>
+            </form>
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+      {% endfor %}
+      </div>
+    {% endif %}
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('calendar', 17) }} Recent days</h2></div>
     {% if days %}
     {% set maxkcal = days | map(attribute='kcal') | max %}
     <div class="chart">
       {% for d in days[:14] | reverse %}
       <div class="bar-col">
-        <div class="bar-val">{{ fmt_num(d['kcal']) }}</div>
-        <div class="bar" style="height: {{ (d['kcal'] / maxkcal * 100) | round(0) if maxkcal else 0 }}%"></div>
+        <div class="bar-val num">{{ fmt_num(d['kcal']) }}</div>
+        <div class="bar" style="height: {{ (d['kcal'] / maxkcal * 100) | round(0) if maxkcal else 0 }}%; --d: {{ loop.index0 * 0.05 }}s"></div>
         <div class="bar-date">{{ d['entry_date'][5:] }}</div>
       </div>
       {% endfor %}
     </div>
     {% else %}<p class="empty">Nothing to chart yet.</p>{% endif %}
 
-    <h2>Money this month — {{ spend['month'] }}</h2>
-    <div class="cards">
-      <div class="card"><div class="big">{{ fmt_money(spend['total']) }}</div>
+    <div class="sec-head"><h2>{{ icon('wallet', 17) }} Money this month — {{ spend['month'] }}</h2></div>
+    <div class="kpi-grid">
+      <div class="card hoverable">
+        <div class="ic-chip amber">{{ icon('wallet', 19) }}</div>
+        <div class="big num">{{ fmt_money(spend['total']) }}</div>
         <div class="label">Spent ({{ spend['count'] }} {{ 'transaction' if spend['count'] == 1 else 'transactions' }})</div>
         {% if budget %}<div class="sub">Monthly budget {{ fmt_money(budget) }} — {{ fmt_money(budget - spend['total']) }} left</div>
         {% else %}<div class="sub">Monthly budget not set</div>{% endif %}
@@ -135,32 +148,32 @@
     </div>
     {% if transactions %}
     <h3>Recent transactions</h3>
-    <table>
-      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Account</th><th>Amount</th></tr>
+    <div class="tbl-wrap"><table>
+      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Account</th><th class="num">Amount</th></tr>
       {% for t in transactions[:5] %}
-      <tr><td>{{ t['tx_date'] }}</td><td>{{ t['merchant'] }}</td><td>{{ t['category'] or '—' }}</td><td>{{ t['account'] or '—' }}</td><td>{{ fmt_money(t['amount']) }}</td></tr>
+      <tr><td class="num">{{ t['tx_date'] }}</td><td>{{ t['merchant'] }}</td><td>{{ t['category'] or '—' }}</td><td>{{ t['account'] or '—' }}</td><td class="num">{{ fmt_money(t['amount']) }}</td></tr>
       {% endfor %}
-    </table>
+    </table></div>
     {% endif %}
 
-    <h2>Recurring bills</h2>
+    <div class="sec-head"><h2>{{ icon('receipt', 17) }} Recurring bills</h2></div>
     {% if bills %}
-    <table>
-      <tr><th>Bill</th><th>Payee</th><th>Due</th><th>Amount</th></tr>
+    <div class="tbl-wrap"><table>
+      <tr><th>Bill</th><th>Payee</th><th>Due</th><th class="num">Amount</th></tr>
       {% for b in bills %}
       <tr><td>{{ b['name'] }}</td><td>{{ b['payee'] or '—' }}</td><td>{{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }} of month</td>
-          <td>{{ fmt_money(b['amount']) if b['amount'] is not none else 'Not set' }}</td></tr>
+          <td class="num">{{ fmt_money(b['amount']) if b['amount'] is not none else 'Not set' }}</td></tr>
       {% endfor %}
-    </table>
+    </table></div>
     {% else %}<p class="empty">No bills set up.</p>{% endif %}
   </section>
 
   <!-- ================= CALORIES ================= -->
   <section id="tab-calories" class="tab-panel {{ 'active' if tab == 'calories' else '' }}">
-    <h2>Calories</h2>
-    <input class="search" id="cal-search" type="search" placeholder="Search brand, item, place, notes…">
+    <div class="sec-head"><h2>{{ icon('flame', 17) }} Calories</h2><span class="hint">Time eaten only — no order numbers</span></div>
+    <div class="search-wrap">{{ icon('search', 17) }}<input class="search" id="cal-search" type="search" placeholder="Search brand, item, place, notes…"></div>
     <details>
-      <summary><span class="btn primary">+ Add entry</span></summary>
+      <summary><span class="btn primary">{{ icon('plus', 15) }} Add entry</span></summary>
       {% set entry = {} %}
       {% set action = '/calories/add' %}
       {% set submit_label = 'Add entry' %}
@@ -175,42 +188,48 @@
         {% if totals %}<span class="muted">P {{ fmt_num(totals['protein']) }}g · C {{ fmt_num(totals['carbs']) }}g · F {{ fmt_num(totals['fat']) }}g · Listed {{ fmt_money(totals['listed']) }} · Paid {{ fmt_money(totals['paid']) }}</span>{% endif %}
       </div>
       {% for e in group %}
-      <div class="entry-card" data-search="{{ ((e['brand'] or '') ~ ' ' ~ (e['item'] or '') ~ ' ' ~ (e['outlet'] or '') ~ ' ' ~ (e['notes'] or '') ~ ' ' ~ (e['category'] or '')) | lower }}">
+      <div class="entry-card" style="--d: {{ loop.index0 * 0.04 }}s" data-search="{{ ((e['brand'] or '') ~ ' ' ~ (e['item'] or '') ~ ' ' ~ (e['outlet'] or '') ~ ' ' ~ (e['notes'] or '') ~ ' ' ~ (e['category'] or '')) | lower }}">
         <div class="entry-head">
           <span class="title">{{ e['time_eaten'] or '' }} {{ e['brand'] or '' }} — {{ e['item'] }}</span>
-          <span class="kcal">{{ fmt_num(e['kcal']) }} kcal</span>
+          <span class="kcal num">{{ fmt_num(e['kcal']) }} kcal</span>
         </div>
         <div class="meta">{{ e['meal'] or '' }}{% if e['outlet'] %} · {{ e['outlet'] }}{% endif %}{% if e['size_portion'] %} · {{ e['size_portion'] }}{% endif %}{% if e['amount_paid'] is not none %} · Paid {{ fmt_money(e['amount_paid']) }}{% endif %}</div>
         <details>
-          <summary>Details</summary>
+          <summary>Details <span class="chev">{{ icon('chevron', 14) }}</span></summary>
+          <div class="detail-body">
           <div class="detail-grid">
             {% for key, label, kind in cal_fields %}
-              {% if e[key] is not none and (e[key] | string) != '' and key not in ('entry_date','time_eaten','brand','item','kcal') %}
-              <div><b>{{ label }}:</b>
+              {% if e[key] is not none and (e[key] | string) != '' and key not in ('entry_date','time_eaten','brand','item','kcal','purchase_id') %}
+              <div><b>{{ label }}</b>
                 {% if key in ('price_listed','discount','amount_paid') %}{{ fmt_money(e[key]) }}
                 {% else %}{{ e[key] }}{% endif %}
               </div>
               {% endif %}
             {% endfor %}
           </div>
+          {% if e['purchase_id'] and e['purchase_id'] in tx_by_id %}
+            {% set p = tx_by_id[e['purchase_id']] %}
+            <div class="linked-line">{{ icon('link', 14) }}<span>Bought as <b>{{ p['merchant'] }}</b> · {{ fmt_money(p['amount']) }} · {{ p['tx_date'] }}{% if p['account'] %} · {{ p['account'] }}{% endif %}</span></div>
+          {% endif %}
           <div class="actions">
-            <a class="btn" href="/calories/{{ e['id'] }}/edit">Edit</a>
+            <a class="btn" href="/calories/{{ e['id'] }}/edit">{{ icon('edit', 14) }} Edit</a>
             <form method="post" action="/calories/{{ e['id'] }}/delete" onsubmit="return confirm('Delete this entry?')">
-              <button class="btn danger" type="submit">Delete</button>
+              <button class="btn danger" type="submit">{{ icon('trash', 14) }} Delete</button>
             </form>
+          </div>
           </div>
         </details>
       </div>
       {% endfor %}
       {% endfor %}
     {% else %}
-      <p class="empty">No calorie entries yet — add your first one above.</p>
+      <p class="empty">{{ icon('flame', 26) }}No calorie entries yet — add your first one above.</p>
     {% endif %}
   </section>
 
   <!-- ================= FINANCE ================= -->
   <section id="tab-finance" class="tab-panel {{ 'active' if tab == 'finance' else '' }}">
-    <h2>Finance</h2>
+    <div class="sec-head"><h2>{{ icon('wallet', 17) }} Finance</h2></div>
     <h3>Add payment</h3>
     <form method="post" action="/transactions/add" class="inline-form">
       <input name="merchant" type="text" placeholder="Merchant" required>
@@ -223,36 +242,45 @@
         {% for a in tx_accounts %}<option>{{ a }}</option>{% endfor %}
       </select>
       <input name="note" type="text" placeholder="Note (optional)">
-      <button class="btn primary" type="submit">Add</button>
+      <button class="btn primary" type="submit">{{ icon('plus', 15) }} Add</button>
     </form>
 
     <h3>Transactions</h3>
     {% if transactions %}
-    <table>
-      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Account</th><th>Note</th><th>Amount</th><th></th></tr>
+    <div class="tbl-wrap"><table>
+      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Account</th><th>Note</th><th class="num">Amount</th><th></th></tr>
       {% for t in transactions %}
-      <tr><td>{{ t['tx_date'] }}</td><td>{{ t['merchant'] }}</td><td>{{ t['category'] or '—' }}</td>
-          <td>{{ t['account'] or '—' }}</td><td>{{ t['note'] or '' }}</td><td>{{ fmt_money(t['amount']) }}</td>
-          <td><form method="post" action="/transactions/{{ t['id'] }}/delete" onsubmit="return confirm('Delete this transaction?')">
-            <button class="btn danger" type="submit">Delete</button></form></td></tr>
+      <tr><td class="num">{{ t['tx_date'] }}</td>
+          <td>{{ t['merchant'] }}
+            {% if linked.get(t['id']) %}
+            <div class="sub-line">{{ icon('link', 13) }} Eaten from this: {% for e in linked[t['id']] %}{{ e['item'] }} ({{ fmt_num(e['kcal']) }} kcal){% if not loop.last %}, {% endif %}{% endfor %}</div>
+            {% endif %}
+            {% if groceries_by_purchase.get(t['id']) %}
+            <div class="sub-line">{{ icon('basket', 13) }} Groceries: {{ groceries_by_purchase[t['id']]|length }} {{ 'item' if groceries_by_purchase[t['id']]|length == 1 else 'items' }}</div>
+            {% endif %}
+          </td>
+          <td>{{ t['category'] or '—' }}</td>
+          <td>{{ t['account'] or '—' }}</td><td>{{ t['note'] or '' }}</td><td class="num">{{ fmt_money(t['amount']) }}</td>
+          <td><form method="post" action="/transactions/{{ t['id'] }}/delete" onsubmit="return confirm('Delete this transaction? Linked food and grocery items will be unlinked, not deleted.')">
+            <button class="btn danger sm" type="submit">{{ icon('trash', 13) }}</button></form></td></tr>
       {% endfor %}
-    </table>
+    </table></div>
     {% else %}<p class="empty">No transactions yet.</p>{% endif %}
 
     <h3>Budgets by category — {{ spend['month'] }}</h3>
-    <table>
-      <tr><th>Category</th><th>Spent</th><th>Budget</th><th>Left</th></tr>
+    <div class="tbl-wrap"><table>
+      <tr><th>Category</th><th class="num">Spent</th><th class="num">Budget</th><th class="num">Left</th></tr>
       {% for row in cat_spend %}
-      <tr><td>{{ row['category'] }}</td><td>{{ fmt_money(row['spent']) }}</td>
-          <td>{{ fmt_money(cat_budgets.get(row['category'])) if cat_budgets.get(row['category']) is not none else '—' }}</td>
-          <td>{{ fmt_money(cat_budgets[row['category']] - row['spent']) if row['category'] in cat_budgets else '—' }}</td></tr>
+      <tr><td>{{ row['category'] }}</td><td class="num">{{ fmt_money(row['spent']) }}</td>
+          <td class="num">{{ fmt_money(cat_budgets.get(row['category'])) if cat_budgets.get(row['category']) is not none else '—' }}</td>
+          <td class="num">{{ fmt_money(cat_budgets[row['category']] - row['spent']) if row['category'] in cat_budgets else '—' }}</td></tr>
       {% endfor %}
       {% for c in tx_categories %}
         {% if c not in (cat_spend | map(attribute='category') | list) and c in cat_budgets %}
-        <tr><td>{{ c }}</td><td>{{ fmt_money(0) }}</td><td>{{ fmt_money(cat_budgets[c]) }}</td><td>{{ fmt_money(cat_budgets[c]) }}</td></tr>
+        <tr><td>{{ c }}</td><td class="num">{{ fmt_money(0) }}</td><td class="num">{{ fmt_money(cat_budgets[c]) }}</td><td class="num">{{ fmt_money(cat_budgets[c]) }}</td></tr>
         {% endif %}
       {% endfor %}
-    </table>
+    </table></div>
 
     <h3>Settings</h3>
     <form method="post" action="/settings" class="entry-form">
@@ -273,21 +301,158 @@
     </form>
 
     <h3>Bills</h3>
-    <table>
-      <tr><th>Bill</th><th>Payee</th><th>Due</th><th>Amount</th><th></th></tr>
+    <div class="tbl-wrap"><table>
+      <tr><th>Bill</th><th>Payee</th><th>Due</th><th class="num">Amount</th><th></th></tr>
       {% for b in bills %}
       <tr><td>{{ b['name'] }}</td><td>{{ b['payee'] or '—' }}</td><td>{{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }}</td>
         <td><form method="post" action="/bills/{{ b['id'] }}?tab=finance" class="inline-form">
           <input name="amount" type="number" step="any" min="0" placeholder="Not set"
                  value="{{ b['amount'] if b['amount'] is not none else '' }}" style="width: 7rem">
-          <button class="btn" type="submit">Save</button></form></td>
+          <button class="btn sm" type="submit">Save</button></form></td>
         <td class="muted">{{ b['notes'] or '' }}</td></tr>
       {% endfor %}
-    </table>
+    </table></div>
+  </section>
+
+  <!-- ================= GROCERIES ================= -->
+  <section id="tab-groceries" class="tab-panel {{ 'active' if tab == 'groceries' else '' }}">
+    <div class="sec-head"><h2>{{ icon('basket', 17) }} Groceries</h2><span class="hint">Track what you bought, when it expires, and use it before it goes off</span></div>
+
+    <div class="card">
+      <h3 style="margin-top:0">Add grocery item</h3>
+      <form method="post" action="/groceries/add">
+        <div class="form-grid">
+          <div class="field"><label for="g-name">Item *</label>
+            <input id="g-name" name="name" type="text" placeholder="e.g. Chicken breasts" required></div>
+          <div class="field"><label for="g-qty">Quantity</label>
+            <input id="g-qty" name="quantity" type="number" step="any" min="0" placeholder="1"></div>
+          <div class="field"><label for="g-unit">Unit</label>
+            <input id="g-unit" name="unit" type="text" placeholder="pack, g, kg, bottle…"></div>
+          <div class="field"><label for="g-store">Store / place</label>
+            <input id="g-store" name="store" type="text" placeholder="e.g. Tesco, Aldi"></div>
+          <div class="field"><label for="g-price">Price (£)</label>
+            <input id="g-price" name="price" type="number" step="any" min="0" placeholder="—"></div>
+          <div class="field"><label for="g-expiry">Expiry date</label>
+            <input id="g-expiry" name="expiry_date" type="date"></div>
+          <div class="field"><label for="g-storage">Storage</label>
+            <select id="g-storage" name="storage">
+              <option value="">—</option>
+              {% for s in grocery_storage %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="g-purchase">Linked purchase (shopping trip)</label>
+            <select id="g-purchase" name="purchase_id">
+              <option value="">No linked purchase</option>
+              {% for t in transactions %}
+              <option value="{{ t['id'] }}">{{ t['tx_date'] }} — {{ t['merchant'] }} · {{ fmt_money(t['amount']) }}</option>
+              {% endfor %}
+            </select></div>
+          <div class="field wide"><label for="g-notes">Notes</label>
+            <input id="g-notes" name="notes" type="text" placeholder="Optional"></div>
+        </div>
+        <button class="btn primary" type="submit" style="margin-top:16px">{{ icon('plus', 15) }} Add item</button>
+      </form>
+    </div>
+
+    <div class="sec-head"><h2>Your items</h2></div>
+    <div class="search-wrap">{{ icon('search', 17) }}<input class="search" id="groc-search" type="search" placeholder="Search items, stores…"></div>
+    <div class="filter-chips" id="groc-chips">
+      <button type="button" class="chip active" data-filter="all">All <span class="count">{{ groceries|length }}</span></button>
+      <button type="button" class="chip" data-filter="fresh">Fresh <span class="count">{{ groceries | selectattr('status', 'equalto', 'fresh') | list | length }}</span></button>
+      <button type="button" class="chip" data-filter="used">Used <span class="count">{{ groceries | selectattr('status', 'equalto', 'used') | list | length }}</span></button>
+      <button type="button" class="chip" data-filter="expired">Expired <span class="count">{{ groceries | selectattr('status', 'equalto', 'expired') | list | length }}</span></button>
+    </div>
+
+    {% if groceries %}
+      {% set fresh_items = groceries | selectattr('status', 'equalto', 'fresh') | list %}
+      {% set done_items = groceries | rejectattr('status', 'equalto', 'fresh') | list %}
+      {% if fresh_items %}
+      <div class="groc-section">Fresh — soonest expiry first</div>
+      {% for g in fresh_items %}
+      <div class="groc-row" style="--d: {{ loop.index0 * 0.03 }}s" data-status="fresh"
+           data-search="{{ ((g['name'] or '') ~ ' ' ~ (g['store'] or '') ~ ' ' ~ (g['notes'] or '')) | lower }}">
+        <span class="groc-ic">{{ icon('basket', 19) }}</span>
+        <div class="groc-main">
+          <div class="groc-name">{{ g['name'] }}{% if g['quantity'] is not none %} · {{ fmt_num(g['quantity']) }} {{ g['unit'] or '' }}{% endif %}</div>
+          <div class="groc-sub">
+            {% if g['store'] %}<span>{{ icon('store', 13) }} {{ g['store'] }}</span>{% endif %}
+            {% if g['storage'] %}<span class="pill">{{ g['storage'] }}</span>{% endif %}
+            {% if g['price'] is not none %}<span>{{ fmt_money(g['price']) }}</span>{% endif %}
+            {% if g['purchase_id'] and g['purchase_id'] in tx_by_id %}<span>{{ icon('link', 13) }} {{ tx_by_id[g['purchase_id']]['merchant'] }}</span>{% endif %}
+            {% if g['notes'] %}<span>· {{ g['notes'] }}</span>{% endif %}
+          </div>
+        </div>
+        <div class="groc-side">
+          {% if g['expiry_date'] %}
+            <div style="font-size:13px">{{ g['expiry_date'] }}</div>
+            {% if g['days_left'] is not none and g['days_left'] < 0 %}<span class="badge b-red">Expired {{ -g['days_left'] }}d ago</span>
+            {% elif g['days_left'] == 0 %}<span class="badge b-red">Expires today</span>
+            {% elif g['days_left'] == 1 %}<span class="badge b-amber">Tomorrow</span>
+            {% elif g['days_left'] <= 3 %}<span class="badge b-amber">in {{ g['days_left'] }} days</span>
+            {% elif g['days_left'] <= 7 %}<span class="badge b-amber">in {{ g['days_left'] }} days</span>
+            {% else %}<span class="badge b-green">in {{ g['days_left'] }} days</span>{% endif %}
+          {% else %}<span class="badge b-neutral">No expiry date</span>{% endif %}
+        </div>
+        <div class="groc-actions">
+          <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="status" value="used">
+            <button class="btn sm" type="submit">{{ icon('check', 13) }} Used</button>
+          </form>
+          <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="status" value="expired">
+            <button class="btn sm danger" type="submit">Expired</button>
+          </form>
+          <form method="post" action="/groceries/{{ g['id'] }}/delete" onsubmit="return confirm('Delete this item?')">
+            <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
+          </form>
+        </div>
+      </div>
+      {% endfor %}
+      {% endif %}
+      {% if done_items %}
+      <div class="groc-section">Used &amp; expired</div>
+      {% for g in done_items %}
+      <div class="groc-row done" style="--d: {{ loop.index0 * 0.03 }}s" data-status="{{ g['status'] }}"
+           data-search="{{ ((g['name'] or '') ~ ' ' ~ (g['store'] or '') ~ ' ' ~ (g['notes'] or '')) | lower }}">
+        <span class="groc-ic">{{ icon('check', 19) }}</span>
+        <div class="groc-main">
+          <div class="groc-name">{{ g['name'] }}{% if g['quantity'] is not none %} · {{ fmt_num(g['quantity']) }} {{ g['unit'] or '' }}{% endif %}</div>
+          <div class="groc-sub">
+            {% if g['store'] %}<span>{{ g['store'] }}</span>{% endif %}
+            {% if g['expiry_date'] %}<span>Expired {{ g['expiry_date'] }}</span>{% endif %}
+            {% if g['price'] is not none %}<span>{{ fmt_money(g['price']) }}</span>{% endif %}
+          </div>
+        </div>
+        <div class="groc-side"><span class="badge {{ 'b-green' if g['status'] == 'used' else 'b-red' }}">{{ g['status'] }}</span></div>
+        <div class="groc-actions">
+          <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="status" value="fresh">
+            <button class="btn sm" type="submit">Back to fresh</button>
+          </form>
+          <form method="post" action="/groceries/{{ g['id'] }}/delete" onsubmit="return confirm('Delete this item?')">
+            <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
+          </form>
+        </div>
+      </div>
+      {% endfor %}
+      {% endif %}
+    {% else %}
+      <p class="empty">{{ icon('basket', 26) }}No grocery items yet — add your first one above, or send JARVIS a photo of a shopping trip.</p>
+    {% endif %}
   </section>
 </div>
 
 <script>
+  // Theme toggle (light / dark, remembered)
+  var themeBtn = document.getElementById('theme-toggle');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      var cur = document.documentElement.getAttribute('data-theme');
+      var dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      var next = (cur ? cur === 'dark' : dark) ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem('dash-theme', next); } catch (e) {}
+    });
+  }
   // Tabs
   document.querySelectorAll('nav.tabs button').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -298,16 +463,36 @@
       history.replaceState(null, '', '/dashboard?tab=' + btn.dataset.tab);
     });
   });
-  // Calories search
-  var search = document.getElementById('cal-search');
-  if (search) {
-    search.addEventListener('input', function () {
-      var q = search.value.trim().toLowerCase();
-      document.querySelectorAll('.entry-card').forEach(function (card) {
-        card.style.display = (!q || (card.dataset.search || '').indexOf(q) !== -1) ? '' : 'none';
+  // Live search (shared)
+  function bindSearch(inputId, rowSelector) {
+    var input = document.getElementById(inputId);
+    if (!input) return;
+    input.addEventListener('input', function () {
+      var q = input.value.trim().toLowerCase();
+      document.querySelectorAll(rowSelector).forEach(function (row) {
+        var matchesQ = !q || (row.dataset.search || '').indexOf(q) !== -1;
+        var matchesFilter = row.dataset.visible !== '0';
+        row.style.display = (matchesQ && matchesFilter) ? '' : 'none';
       });
     });
   }
+  bindSearch('cal-search', '.entry-card');
+  bindSearch('groc-search', '.groc-row');
+  // Grocery status filter chips
+  var chips = document.querySelectorAll('#groc-chips .chip');
+  chips.forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      chips.forEach(function (c) { c.classList.remove('active'); });
+      chip.classList.add('active');
+      var f = chip.dataset.filter;
+      document.querySelectorAll('.groc-row').forEach(function (row) {
+        row.dataset.visible = (f === 'all' || row.dataset.status === f) ? '1' : '0';
+        row.style.display = row.dataset.visible === '1' ? '' : 'none';
+      });
+      var search = document.getElementById('groc-search');
+      if (search && search.value) search.dispatchEvent(new Event('input'));
+    });
+  });
 </script>
 </body>
 </html>

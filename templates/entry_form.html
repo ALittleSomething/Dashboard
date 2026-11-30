@@ -5,7 +5,14 @@
     {% for key, label, kind in cal_fields %}
     <div class="field{% if kind == 'textarea' %} wide{% endif %}">
       <label for="f-{{ key }}">{{ label }}{% if key in ('entry_date','item','kcal') %} *{% endif %}</label>
-      {% if kind == 'textarea' %}
+      {% if kind == 'purchase' %}
+      <select id="f-{{ key }}" name="{{ key }}">
+        <option value="">No linked purchase</option>
+        {% for t in (purchase_options if purchase_options is defined else transactions) %}
+        <option value="{{ t['id'] }}" {% if entry.get(key) == t['id'] %}selected{% endif %}>{{ t['tx_date'] }} — {{ t['merchant'] }} · {{ fmt_money(t['amount']) }}</option>
+        {% endfor %}
+      </select>
+      {% elif kind == 'textarea' %}
       <textarea id="f-{{ key }}" name="{{ key }}" rows="2">{{ entry.get(key) or '' }}</textarea>
       {% elif kind == 'date' %}
       <input id="f-{{ key }}" name="{{ key }}" type="date" value="{{ entry.get(key) or '' }}" {% if key == 'entry_date' %}required{% endif %}>
