@@ -501,11 +501,15 @@ def main():
         assert after["accounts"] >= 10, \
             f"expected at least the 10 seeded accounts, got {after['accounts']}"
         # (>= 10, not == 10: accounts can be added later via the API —
-        # HSBC Advance was added on 30 Nov 2026, so the live DB has 11.)
+        # HSBC Advance and Monzo were added on 30 Nov 2026, so the
+        # live DB has 12.)
         assert after["budgets"] == 2, \
             f"expected 2 budgets after seeding, got {after['budgets']}"
-        assert after["transfers"] == 0, \
-            f"expected 0 transfers after migration, got {after['transfers']}"
+        # Transfers are never created by a migration; the count must be
+        # preserved (a missing table in a pre-v6 DB counts as 0).
+        _bt = before["transfers"] if isinstance(before["transfers"], int) else 0
+        assert after["transfers"] == _bt, \
+            f"transfers row count changed: {_bt} -> {after['transfers']}"
         print("Migrations applied — user_version 7. Row counts preserved, "
               "5 agents seeded, 10 work days seeded, 10 accounts + "
               "2 budgets seeded.")
