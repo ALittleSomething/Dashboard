@@ -57,9 +57,9 @@
       </div>
       <div class="card hoverable">
         <div class="ic-chip amber">{{ icon('wallet', 19) }}</div>
-        <div class="big num">{{ fmt_money(latest['listed']) }}</div>
-        <div class="label">Listed price</div>
-        <div class="sub">Paid {{ fmt_money(latest['paid']) }}</div>
+        <div class="big num">{{ fmt_money(latest['paid']) }}</div>
+        <div class="label">Paid</div>
+        <div class="sub">Listed {{ fmt_money(latest['listed']) }}</div>
       </div>
       <div class="card hoverable">
         <div class="ic-chip {{ 'red' if (expiring['expired']|length + expiring['today']|length) else 'green' }}">{{ icon('basket', 19) }}</div>
