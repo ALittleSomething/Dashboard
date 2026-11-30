@@ -1,22 +1,29 @@
--- Dashboard schema (SQLite) — v4
+-- Dashboard schema (SQLite) — v5
 -- Tables: calorie_entries, transactions, settings, bills, grocery_items,
--- agents, agent_events, upload_queue, agent_messages, agent_tasks
+-- agents, agent_events, upload_queue, agent_messages, agent_tasks,
+-- work_days, payslips
 --
--- v4 changes vs v3:
---   * agent_messages — the crew's conversation: one row per message
---     between agents (FRIDAY -> JARVIS handoffs, queue work for
---     DUM-E/U). Only real messages are ever stored — nothing is seeded.
---   * agent_tasks — the Ask FRIDAY inbox: requests from the Agents tab
---     (or JARVIS), claimed and resolved by FRIDAY with a reply.
---   * agent_events.reason + agent_events.detail — FRIDAY's thought
---     triple: event is the short headline, reason says WHY she did it,
---     detail holds the evidence / what happened.
+-- v5 changes vs v4:
+--   * work_days — one row per day worked: work_date (unique), weekday,
+--     start_time / end_time, break_minutes, work_minutes (end minus
+--     start minus break), transport_status (covered / not_covered /
+--     unknown), ticket_ref (train booking reference), purchase_id
+--     (nullable FK to transactions — the finance row for that ticket),
+--     notes. Wenura's Boots shifts: 09:00-17:30, 60 min break,
+--     450 work minutes/day; contract 37.5 h/week (settings key
+--     contract_hours_per_week). 25 Nov 2026 is 'unknown' — first day,
+--     no ticket record exists for it.
+--   * payslips — one row per monthly payslip: pay_month (unique),
+--     pay_date, gross_pay, tax, national_insurance, pension,
+--     other_deductions, net_pay, hours_paid, notes. All money fields
+--     nullable — the structure exists now, figures arrive with the
+--     payslip on the 28th of each month (first due 28 Dec 2026).
 --   * Indexes on the columns the UI/API filter on.
 --   * WAL mode is enabled by the app/seed/migrate connections (see
 --     app.py connect_db), not here — PRAGMA journal_mode is per-connection.
 --
 -- Fresh installs: run this file (app.py init_db / seed.py do it).
--- Existing v3 databases: run migrations/004_agent_talk.sql
+-- Existing v4 databases: run migrations/005_work_tracking.sql
 -- via migrate.py instead — it alters in place and keeps all rows.
 
 CREATE TABLE IF NOT EXISTS calorie_entries (
@@ -189,3 +196,45 @@ CREATE INDEX IF NOT EXISTS idx_agent_events_created ON agent_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_upload_queue_status  ON upload_queue(status);
 CREATE INDEX IF NOT EXISTS idx_agent_messages_created ON agent_messages(created_at);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status);
+
+-- Work tracking (v5): one row per day worked. work_minutes is computed
+-- server-side (end minus start minus break) and stored, so the UI/API
+-- never re-derive it from the times. transport_status is one of
+-- covered / not_covered / unknown. 25 Nov 2026 is 'unknown': first
+-- day, no ticket record exists for it — never invented as covered.
+CREATE TABLE IF NOT EXISTS work_days (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_date        TEXT    NOT NULL UNIQUE,
+    weekday          TEXT,
+    start_time       TEXT    NOT NULL DEFAULT '09:00',
+    end_time         TEXT    NOT NULL DEFAULT '17:30',
+    break_minutes    INTEGER NOT NULL DEFAULT 60,
+    work_minutes     INTEGER NOT NULL DEFAULT 450,
+    transport_status TEXT    NOT NULL DEFAULT 'unknown',
+    ticket_ref       TEXT,
+    purchase_id      INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    notes            TEXT,
+    created_at       TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Payslips (v5): one row per monthly payslip. All money fields are
+-- nullable — the structure exists now, figures arrive with the payslip
+-- on the 28th of each month (first one due 28 Dec 2026). Starts empty;
+-- no payslip figure is ever invented.
+CREATE TABLE IF NOT EXISTS payslips (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    pay_month          TEXT    NOT NULL UNIQUE,
+    pay_date           TEXT,
+    gross_pay          REAL,
+    tax                REAL,
+    national_insurance REAL,
+    pension            REAL,
+    other_deductions   REAL,
+    net_pay            REAL,
+    hours_paid         REAL,
+    notes              TEXT,
+    created_at         TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_work_days_date ON work_days(work_date);
+CREATE INDEX IF NOT EXISTS idx_payslips_month ON payslips(pay_month);

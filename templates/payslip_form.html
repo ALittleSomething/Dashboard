@@ -1,0 +1,38 @@
+{# Shared payslip form. Expects: action (url), slip (dict, may be empty),
+   submit_label. All money fields are optional — the structure exists
+   now, the figures arrive with the payslip on the 28th. #}
+<form method="post" action="{{ action }}" class="entry-form">
+  <div class="form-grid">
+    <div class="field"><label for="p-month">Pay month *</label>
+      <input id="p-month" name="pay_month" type="month"
+             value="{{ slip.get('pay_month') or '' }}" required></div>
+    <div class="field"><label for="p-date">Pay date</label>
+      <input id="p-date" name="pay_date" type="date"
+             value="{{ slip.get('pay_date') or '' }}"></div>
+    <div class="field"><label for="p-gross">Gross pay (£)</label>
+      <input id="p-gross" name="gross_pay" type="number" step="any" min="0"
+             value="{{ slip.get('gross_pay') if slip.get('gross_pay') is not none else '' }}"></div>
+    <div class="field"><label for="p-tax">Tax (£)</label>
+      <input id="p-tax" name="tax" type="number" step="any" min="0"
+             value="{{ slip.get('tax') if slip.get('tax') is not none else '' }}"></div>
+    <div class="field"><label for="p-ni">National Insurance (£)</label>
+      <input id="p-ni" name="national_insurance" type="number" step="any" min="0"
+             value="{{ slip.get('national_insurance') if slip.get('national_insurance') is not none else '' }}"></div>
+    <div class="field"><label for="p-pension">Pension (£)</label>
+      <input id="p-pension" name="pension" type="number" step="any" min="0"
+             value="{{ slip.get('pension') if slip.get('pension') is not none else '' }}"></div>
+    <div class="field"><label for="p-other">Other deductions (£)</label>
+      <input id="p-other" name="other_deductions" type="number" step="any" min="0"
+             value="{{ slip.get('other_deductions') if slip.get('other_deductions') is not none else '' }}"></div>
+    <div class="field"><label for="p-net">Net pay (£)</label>
+      <input id="p-net" name="net_pay" type="number" step="any" min="0"
+             value="{{ slip.get('net_pay') if slip.get('net_pay') is not none else '' }}"></div>
+    <div class="field"><label for="p-hours">Hours paid</label>
+      <input id="p-hours" name="hours_paid" type="number" step="any" min="0"
+             value="{{ slip.get('hours_paid') if slip.get('hours_paid') is not none else '' }}"></div>
+    <div class="field wide"><label for="p-notes">Notes</label>
+      <input id="p-notes" name="notes" type="text" placeholder="Optional"
+             value="{{ slip.get('notes') or '' }}"></div>
+  </div>
+  <button type="submit" class="btn primary">{{ submit_label }}</button>
+</form>

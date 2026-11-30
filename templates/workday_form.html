@@ -1,0 +1,42 @@
+{# Shared work-day form. Expects: action (url), day (dict, may be empty),
+   submit_label, work_statuses, transactions. The date is the day's
+   identity: on the edit page it is shown disabled (date_editable false)
+   and never changes; on the add form it is required. #}
+<form method="post" action="{{ action }}" class="entry-form">
+  <div class="form-grid">
+    <div class="field"><label for="w-date">Date *</label>
+      <input id="w-date" name="work_date" type="date"
+             value="{{ day.get('work_date') or '' }}"
+             {% if date_editable is defined and not date_editable %}disabled{% else %}required{% endif %}></div>
+    <div class="field"><label for="w-start">Start</label>
+      <input id="w-start" name="start_time" type="time"
+             value="{{ day.get('start_time') or '09:00' }}"></div>
+    <div class="field"><label for="w-end">End</label>
+      <input id="w-end" name="end_time" type="time"
+             value="{{ day.get('end_time') or '17:30' }}"></div>
+    <div class="field"><label for="w-break">Break (minutes)</label>
+      <input id="w-break" name="break_minutes" type="number" min="0" step="1"
+             value="{{ day.get('break_minutes') if day.get('break_minutes') is not none else 60 }}"></div>
+    <div class="field"><label for="w-status">Transport</label>
+      <select id="w-status" name="transport_status">
+        <option value="">Auto (not covered if today/future, unknown if past)</option>
+        {% for s in work_statuses %}
+        <option value="{{ s }}" {% if day.get('transport_status') == s %}selected{% endif %}>{{ s }}</option>
+        {% endfor %}
+      </select></div>
+    <div class="field"><label for="w-ref">Ticket booking ref</label>
+      <input id="w-ref" name="ticket_ref" type="text" placeholder="e.g. CX5496LN"
+             value="{{ day.get('ticket_ref') or '' }}"></div>
+    <div class="field"><label for="w-purchase">Linked finance transaction (ticket)</label>
+      <select id="w-purchase" name="purchase_id">
+        <option value="">No linked transaction</option>
+        {% for t in transactions %}
+        <option value="{{ t['id'] }}" {% if day.get('purchase_id') == t['id'] %}selected{% endif %}>{{ t['tx_date'] }} — {{ t['merchant'] }} · {{ fmt_money(t['amount']) }}</option>
+        {% endfor %}
+      </select></div>
+    <div class="field wide"><label for="w-notes">Notes</label>
+      <input id="w-notes" name="notes" type="text" placeholder="Optional"
+             value="{{ day.get('notes') or '' }}"></div>
+  </div>
+  <button type="submit" class="btn primary">{{ submit_label }}</button>
+</form>

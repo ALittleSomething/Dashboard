@@ -1,4 +1,4 @@
-# Dashboard — self-hosted calories + finance + groceries tracker
+# Dashboard — self-hosted calories + finance + groceries + work tracker
 
 A single-container web app. One page, six tabs: **Overview**,
 **Calories**, **Finance**, **Groceries**, **Agents**, **Uploads**. Data lives in a SQLite file on
@@ -14,7 +14,7 @@ the VPS only.
   with a small amount of vanilla JS (tab switching, live search, theme
   toggle). Inline SVG icons only, so it works offline on the VPS.
 
-## Data model (v4)
+## Data model (v5)
 
 - **calorie_entries** — food eaten. `purchase_id` (nullable FK to
   `transactions`) links the food to the purchase that bought it: buy a
@@ -28,8 +28,21 @@ the VPS only.
   `storage` (fridge / freezer / cupboard / pantry / other), `status`
   (`fresh` / `used` / `expired`), `notes`. Groceries start empty; JARVIS
   adds them from photos the user sends in chat.
+- **work_days** — one row per shift: `work_date` (UNIQUE), `weekday`,
+  `start_time`, `end_time`, `break_minutes`, `work_minutes` (computed
+  server-side: end − start − break), `transport_status` (`covered` /
+  `not_covered` / `unknown`), `ticket_ref` (train booking ref),
+  `purchase_id` (nullable FK to `transactions` — the finance row for
+  that ticket), `notes`. Seeded with the 10 real shifts so far
+  (25–28 Nov + 1–5, 7 Dec 2026, all 09:00–17:30, 60 min break).
+- **payslips** — one row per pay month: `pay_month` (UNIQUE, `YYYY-MM`),
+  `pay_date`, `gross_pay`, `tax`, `national_insurance`, `pension`,
+  `other_deductions`, `net_pay`, `hours_paid`, `notes`. All money fields
+  nullable — the structure exists now, figures arrive with the payslip
+  (first one due 28 Dec 2026).
 - **settings** — `daily_calorie_target`, `monthly_budget`,
-  `category_budgets` (JSON).
+  `category_budgets` (JSON), `contract_hours_per_week` (37.5 — the
+  hours target the Work tab measures weeks against).
 - **bills** — recurring bills (Rent / Council Tax) with due day + amount.
 - **agents** — the personified-agent roster (JARVIS / EDITH / FRIDAY /
   DUM-E / U): `role`, `host`, `status` (`online` / `working` / `standby` /
@@ -55,6 +68,47 @@ the VPS only.
   `processed_by`. FRIDAY claims one pending item at a time, analyses
   its photos with the local vision model (llava) and writes the results
   through the API.
+
+## Work tracking (v5)
+
+The **Work** tab (after Groceries, before Agents) tracks shifts, hours
+against the contract, train-ticket cover, and payslips.
+
+**Hours math.** Every work day is 09:00–17:30 with a 60-minute break:
+on site 8.5 h, break 1.0 h, work 7.5 h (`work_minutes` = end − start −
+break, computed server-side, never stored from the client). The contract
+is 37.5 h/week (5 × 7.5), stored as the `contract_hours_per_week`
+setting so it can change without a migration. The summary
+(`GET /api/work-days/summary?month=YYYY-MM`) returns days worked,
+total on-site / break / work-only hours for the month, plus a per-ISO-
+week breakdown, each week with the 37.5 h target and the short/over
+difference. Seeded weeks check out exactly: 25–28 Nov (week 48) is
+30.0 h work / 4.0 h break / 34.0 h on site (−7.5 h vs contract — a
+4-day first week); 1–5 Dec (week 49) is 37.5 h work, exactly the
+contract (0.0 difference); 7 Dec (week 50) is 7.5 h (−30.0 h, a
+1-day week).
+
+**Transport coverage.** Each work day has a `transport_status`:
+`covered` (ticket bought), `not_covered` (still needs one), `unknown`
+(no record). New days default by date: today or later → `not_covered`
+(so they show up in **Needs a ticket**), past → `unknown`. The tab
+shows a "Needs a ticket" panel listing upcoming uncovered work days,
+and a transport card (upcoming days covered x/y). Covered days link to
+their finance transaction (`purchase_id`, matched by booking ref in
+the transaction note) — the six December tickets are linked to their
+£0.00 Uber (Merseyrail) transactions; the three November tickets have
+no finance rows, so they stay unlinked.
+
+**The 25 Nov caveat.** The first day (Wed 25 Nov 2026) has **no ticket
+record at all** — its transport is `unknown`, with the note "First day
+— no ticket record found". It is never shown or counted as covered,
+and no ticket was invented for it. If a record for that day ever turns
+up, set the status and ref on the day itself.
+
+**Payslips.** Payslips arrive on the 28th of every month; the first is
+due 28 Dec 2026. The tab shows the empty state "No payslip yet — first
+one due 28 Dec. Add it when it arrives." until one is added. One
+payslip per month (`pay_month` UNIQUE — a duplicate gets 400).
 
 ## Agents
 
@@ -111,14 +165,16 @@ updates in place. Full design + deploy steps in
 |---|---|
 | `app.py` | The whole web app + JSON API |
 | `seed.py` | Imports `calories-log.xlsx` into the DB (openpyxl) |
-| `schema.sql` | Table definitions, shared by app + seed (v3 schema) |
+| `schema.sql` | Table definitions, shared by app + seed (v5 schema) |
 | `migrations/001_link_purchases_groceries.sql` | v1 → v2 migration (idempotent) |
 | `migrations/002_agents_queue.sql` | v2 → v3 migration: agents, agent_events, upload_queue (idempotent) |
 | `migrations/003_upload_queue_files.sql` | v3 → v4 migration: upload_queue description/files/result_summary columns (idempotent) |
+| `migrations/004_agent_talk.sql` | v3 → v4 migration: agent_messages + agent_tasks, agent_events reason/detail (idempotent) |
+| `migrations/005_work_tracking.sql` | v4 → v5 migration: work_days + payslips (idempotent) |
 | `migrations/migrate.py` | Runner for the migrations (guards + verification) |
 | `docs/agents-design.md` | The five-agent design: roster, brainboard, FRIDAY, safety rules |
 | `agents/friday/` | FRIDAY service: `friday.py`, `Dockerfile`, `docker-compose.yml`, `requirements.txt` |
-| `templates/` | `login.html`, `dashboard.html`, `edit_entry.html`, `entry_form.html`, `_styles.html` (design system), `_icons.html` (inline SVG icons) |
+| `templates/` | `login.html`, `dashboard.html`, `edit_entry.html`, `entry_form.html`, `workday_form.html`, `edit_workday.html`, `payslip_form.html`, `edit_payslip.html`, `_styles.html` (design system), `_icons.html` (inline SVG icons) |
 | `requirements.txt` | Flask, Waitress, openpyxl |
 | `Dockerfile` | `python:3.12-slim` image, serves on 8080 |
 | `docker-compose.yml` | Deploy copy for `~/stacks/dashboard/` on the VPS |
@@ -236,6 +292,15 @@ python app.py                               # http://127.0.0.1:8080
   filterable by status (Fresh / Used / Expired) with a search box; each
   item shows a days-left badge (red = expired/today, amber = soon, green =
   comfortable) and one-click "Used" / "Expired" / delete.
+- **Work** — summary cards (this week work-only hours vs the 37.5 h
+  contract with short/over, this month days + work/break hours,
+  upcoming transport cover x/y), a **Needs a ticket** panel listing
+  upcoming work days without a ticket, a week-by-week table for the
+  selected month (work hours vs contract per ISO week), the work-days
+  table (date, weekday, shift, break, work hours, transport badge +
+  booking ref + linked finance transaction, notes) with add / edit /
+  delete, and the payslip section (empty state until the first payslip
+  arrives 28 Dec 2026) with an add form for all payslip fields.
 - **Agents** — mission-control hub (phase 3): five personified agents
   (JARVIS / EDITH / FRIDAY / DUM-E / U) with live status from their own
   heartbeats, connector chips, FRIDAY health gauges, a node graph whose
@@ -266,6 +331,13 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `POST` | `/api/groceries/<id>/status` | Shortcut: `{"status": "used"}` |
 | `DELETE` | `/api/groceries/<id>` | Delete an item |
 | `GET` | `/api/groceries/expiring` | Fresh items grouped by urgency: `expired`, `today`, `tomorrow`, `this_week` (in 2–7 days), each item with `days_left`; plus `counts` |
+| `GET` | `/api/work-days[?month=YYYY-MM]` | List work days (each with `work_hours`, `onsite_hours`) |
+| `POST` | `/api/work-days` | Add a work day (JSON; requires `work_date`; defaults 09:00/17:30/break 60; future dates default `not_covered`, past `unknown`; duplicate date → 400) |
+| `PATCH` | `/api/work-days/<id>` | Edit times/break/status/ref/notes; recomputes `work_minutes`; end ≤ start or break ≥ span → 400 |
+| `GET` | `/api/work-days/summary?month=YYYY-MM` | Days, on-site/break/work hours for the month, per-ISO-week breakdown vs the 37.5 h contract (short/over), plus `needs_ticket` (today-or-later days not covered) |
+| `GET` | `/api/payslips` | List payslips, newest month first |
+| `POST` | `/api/payslips` | Add a payslip (JSON; requires `pay_month`; all money fields optional; duplicate month → 400) |
+| `PATCH` | `/api/payslips/<id>` | Partial update (duplicate month → 400) |
 | `GET` | `/api/summary` | Day totals, latest day, spend this month, targets, bills, groceries (`fresh` count + `expiring` counts), grand totals |
 | `POST` | `/api/uploads` | Upload photos for the queue (session auth, multipart: `images` + `description` + `kind`; returns the created pending row) |
 | `GET` | `/api/queue[?status=]` | List queue items, newest first (with `files` + `file_urls`) |
@@ -428,7 +500,50 @@ the VPS at deploy time. Host-service/container restarts were exercised
 only as far as their guard paths here (declined / unavailable); the
 live restart paths were hand-tested on the VPS in phases 1–2.
 
-## Notes / known limits (v4)
+## Verified locally (2026-11-30, this VM — v5 / work tracking)
+
+Full suite: **58 checks, all passing** (`tests/test_work.py`, test DBs
+only in `/tmp`, nothing left running). Phase 2 suite re-run as
+regression: **84/84 passing**; phase 3 suite: **94/94 passing**.
+
+- **Migration (v4 → v5):** built a v4-shaped DB (v5 schema minus the
+  work tables, user_version 4, 2 calorie entries, 7 transactions incl.
+  the 6 December tickets, 1 grocery item, 5 agents), ran
+  `migrations/migrate.py` — user_version 5, all existing counts
+  preserved, 10 work days seeded (all 09:00–17:30 / break 60 / work
+  450), 25 Nov unknown with the first-day note, 26–28 Nov covered
+  with refs and unlinked, December days linked to their matching
+  transactions by booking ref; second run is a clean no-op
+  ("Already at user_version 5").
+- **Hours math:** Nov 4 days / 30.0 h work / 4.0 h break / 34.0 h on
+  site, week 48 −7.5 h vs the 37.5 h contract; Dec 6 days / 45.0 h /
+  6.0 h / 51.0 h, week 49 exactly 37.5 h (0.0 difference), week 50
+  7.5 h (−30.0 h).
+- **Work-days API:** no key → 401; duplicate date → 400; end ≤ start
+  → 400; break ≥ span → 400; future date defaults `not_covered`,
+  past date defaults `unknown`; PATCH break 60 → 30 recomputes
+  work_minutes 480; PATCH bad times → 400; PATCH missing id → 404;
+  summary endpoint matches the pure-function math and `needs_ticket`
+  holds the future uncovered day but no covered day.
+- **Payslips API:** starts empty; POST → 201 with figures stored;
+  duplicate month → 400; missing `pay_month` → 400; PATCH updates
+  net_pay; PATCH missing id → 404.
+- **Work tab render:** `/dashboard?tab=work` 200 with summary cards,
+  the Needs a ticket panel, the seeded CX5496LN ref, the 25 Nov
+  Unknown row, the Dec week table (W49 at 37.5 h), the payslip
+  section, and both edit pages; the web add-day form posts and the day
+  appears via the API with the future default.
+
+The phase-2 and phase-3 suites' migration assertions still expected
+user_version 4 (and 3 settings) — updated to 5 (and 4 settings: the
+new `contract_hours_per_week`), plus a 10-work-days check in each.
+
+**Not tested here:** the Docker build — Docker is not installed on
+this VM and there is no GPU. Build the image on the VPS at deploy
+time (rebuild the container before running the migration — the code
+is baked into the image).
+
+## Notes / known limits (v5)
 
 - No 2FA — single password + Tailscale-only access is the boundary.
   (Tailscale is the network-level gate; the password is the app-level gate.)
@@ -447,3 +562,8 @@ live restart paths were hand-tested on the VPS in phases 1–2.
   never appear in the expiring groups.
 - Deleting a transaction unlinks (sets NULL) its food and grocery items —
   the items themselves are kept.
+- Work days: the date is the day's identity — the edit form never
+  changes it (a day is deleted and re-added if the date was wrong).
+  Transport defaults are by date (future → `not_covered`, past →
+  `unknown`); 25 Nov 2026 stays `unknown` because no ticket record
+  exists for it — never invent one.

@@ -13,7 +13,7 @@
   <div class="topbar-in">
     <div class="brand">
       <span class="brand-mark">{{ icon('flame', 22) }}</span>
-      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries · Agents</p></div>
+      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries · Work · Agents</p></div>
     </div>
     <div class="top-actions">
       <button id="theme-toggle" class="icon-btn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
@@ -32,6 +32,10 @@
     <button type="button" data-tab="groceries" class="{{ 'active' if tab == 'groceries' else '' }}">{{ icon('basket', 16) }} Groceries
       {% set fresh_n = groceries | selectattr('status', 'equalto', 'fresh') | list | length %}
       {% if fresh_n %}<span class="count">{{ fresh_n }}</span>{% endif %}
+    </button>
+    <button type="button" data-tab="work" class="{{ 'active' if tab == 'work' else '' }}">{{ icon('clock', 16) }} Work
+      {% set needs_n = work_summary['needs_ticket'] | length %}
+      {% if needs_n %}<span class="count">{{ needs_n }}</span>{% endif %}
     </button>
     <button type="button" data-tab="agents" class="{{ 'active' if tab == 'agents' else '' }}">{{ icon('bot', 16) }} Agents
       {% set online_n = agents | selectattr('status', 'in', ['online', 'working']) | list | length %}
@@ -446,6 +450,160 @@
     {% else %}
       <p class="empty">{{ icon('basket', 26) }}No grocery items yet — add your first one above, or send JARVIS a photo of a shopping trip.</p>
     {% endif %}
+  </section>
+
+  <!-- ================= WORK ================= -->
+  <section id="tab-work" class="tab-panel {{ 'active' if tab == 'work' else '' }}">
+    <div class="sec-head"><h2>{{ icon('clock', 17) }} Work</h2><span class="hint">Shifts, hours vs your {{ fmt_num(contract_hours) }}-hour contract, and which days still need a train ticket</span></div>
+
+    <form method="get" action="/dashboard" class="inline-form" style="margin-bottom:14px">
+      <input type="hidden" name="tab" value="work">
+      <label for="w-month" style="font-size:13px;color:var(--muted)">Month</label>
+      <input id="w-month" type="month" name="month" value="{{ work_month }}">
+      <button class="btn sm" type="submit">Show month</button>
+    </form>
+
+    <div class="kpi-grid">
+      <div class="card hoverable">
+        <div class="ic-chip">{{ icon('clock', 19) }}</div>
+        <div class="big num">{{ fmt_num(this_week['work_hours']) }}h work</div>
+        <div class="label">This week · {{ this_week['days'] }} {{ 'day' if this_week['days'] == 1 else 'days' }}</div>
+        <div class="sub">Contract {{ fmt_num(this_week['target_hours']) }}h —
+          {% if this_week['difference'] >= 0 %}<span class="badge b-green">{{ fmt_num(this_week['difference']) }}h over</span>
+          {% else %}<span class="badge b-amber">{{ fmt_num(-this_week['difference']) }}h short</span>{% endif %}</div>
+      </div>
+      <div class="card hoverable">
+        <div class="ic-chip green">{{ icon('calendar', 19) }}</div>
+        <div class="big num">{{ fmt_num(work_summary['work_hours']) }}h work</div>
+        <div class="label">{{ work_summary['month'] }} · {{ work_summary['days'] }} {{ 'day' if work_summary['days'] == 1 else 'days' }}</div>
+        <div class="sub">On site {{ fmt_num(work_summary['onsite_hours']) }}h · Break {{ fmt_num(work_summary['break_hours']) }}h</div>
+      </div>
+      <div class="card hoverable">
+        <div class="ic-chip {{ 'amber' if work_summary['needs_ticket'] else 'green' }}">{{ icon('receipt', 19) }}</div>
+        <div class="big num">{{ upcoming_covered|length }}/{{ upcoming_days|length }} covered</div>
+        <div class="label">Upcoming work days with a ticket</div>
+        <div class="sub">
+          {% if work_summary['needs_ticket'] %}<span class="badge b-amber">{{ work_summary['needs_ticket']|length }} {{ 'day' if work_summary['needs_ticket']|length == 1 else 'days' }} still need a ticket</span>
+          {% else %}All upcoming days covered{% endif %}
+        </div>
+      </div>
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('alert', 17) }} Needs a ticket</h2></div>
+    <div class="card">
+      {% if work_summary['needs_ticket'] %}
+      <div class="exp-list">
+        {% for d in work_summary['needs_ticket'] %}
+        <div class="exp-row">
+          <span class="exp-dot amber"></span>
+          <div class="exp-main">
+            <div class="exp-name">{{ d['work_date'] }} · {{ d['weekday'] }}</div>
+            <div class="exp-sub">{{ d['start_time'] }}–{{ d['end_time'] }} · {{ fmt_num(d['work_hours']) }}h work</div>
+          </div>
+          <div class="exp-when"><span class="badge b-amber">No ticket yet</span></div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p class="empty" style="border:0; padding: 6px 0;">{{ icon('check', 24) }}All upcoming work days have a ticket.</p>
+      {% endif %}
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('calendar', 17) }} Week by week — {{ work_summary['month'] }}</h2></div>
+    {% if work_summary['weeks'] %}
+    <div class="tbl-wrap"><table>
+      <tr><th>Week</th><th>Days</th><th class="num">On site</th><th class="num">Break</th><th class="num">Work</th><th class="num">Contract</th><th class="num">Difference</th></tr>
+      {% for w in work_summary['weeks'] %}
+      <tr>
+        <td>{{ w['week_key'] }} <span class="muted">({{ w['week_start'] }})</span></td>
+        <td>{{ w['days'] }}</td>
+        <td class="num">{{ fmt_num(w['onsite_hours']) }}h</td>
+        <td class="num">{{ fmt_num(w['break_hours']) }}h</td>
+        <td class="num"><strong>{{ fmt_num(w['work_hours']) }}h</strong></td>
+        <td class="num">{{ fmt_num(w['target_hours']) }}h</td>
+        <td class="num">{% if w['difference'] >= 0 %}<span class="badge b-green">+{{ fmt_num(w['difference']) }}h</span>{% else %}<span class="badge b-amber">{{ fmt_num(w['difference']) }}h</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </table></div>
+    {% else %}
+    <p class="empty">{{ icon('calendar', 26) }}No work days in {{ work_summary['month'] }} yet.</p>
+    {% endif %}
+
+    <div class="sec-head"><h2>Add work day</h2></div>
+    <div class="card">
+      <h3 style="margin-top:0">Add work day</h3>
+      {% set action = '/work-days/add' %}
+      {% set day = {} %}
+      {% set submit_label = 'Add work day' %}
+      {% set date_editable = true %}
+      {% include 'workday_form.html' with context %}
+    </div>
+
+    <div class="sec-head"><h2>Work days</h2></div>
+    {% if work_days %}
+    <div class="tbl-wrap"><table>
+      <tr><th>Date</th><th>Day</th><th>Shift</th><th class="num">Break</th><th class="num">Work</th><th>Transport</th><th>Notes</th><th></th></tr>
+      {% for d in work_days %}
+      <tr>
+        <td>{{ d['work_date'] }}</td>
+        <td>{{ d['weekday'] or '—' }}</td>
+        <td>{{ d['start_time'] }}–{{ d['end_time'] }}</td>
+        <td class="num">{{ d['break_minutes'] }} min</td>
+        <td class="num"><strong>{{ fmt_num(d['work_hours']) }}h</strong></td>
+        <td>
+          {% if d['transport_status'] == 'covered' %}<span class="badge b-green">Covered</span>
+          {% elif d['transport_status'] == 'not_covered' %}<span class="badge b-amber">Needs ticket</span>
+          {% else %}<span class="badge b-neutral">Unknown</span>{% endif %}
+          {% if d['ticket_ref'] %}<div class="sub-line">{{ d['ticket_ref'] }}</div>{% endif %}
+          {% if d['purchase_id'] and d['purchase_id'] in tx_by_id %}<div class="sub-line">{{ icon('link', 13) }} {{ tx_by_id[d['purchase_id']]['merchant'] }}</div>{% endif %}
+        </td>
+        <td class="muted">{{ d['notes'] or '' }}</td>
+        <td style="white-space:nowrap">
+          <a class="btn sm" href="/work-days/{{ d['id'] }}/edit">{{ icon('edit', 13) }} Edit</a>
+          <form method="post" action="/work-days/{{ d['id'] }}/delete" style="display:inline" onsubmit="return confirm('Delete this work day?')">
+            <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </table></div>
+    {% else %}
+    <p class="empty">{{ icon('clock', 26) }}No work days yet — add your first one above.</p>
+    {% endif %}
+
+    <div class="sec-head"><h2>{{ icon('receipt', 17) }} Payslips</h2><span class="hint">Payslips arrive on the 28th of every month — first one due 28 Dec 2026</span></div>
+    {% if payslips %}
+    <div class="tbl-wrap"><table>
+      <tr><th>Month</th><th>Pay date</th><th class="num">Gross</th><th class="num">Tax</th><th class="num">NI</th><th class="num">Pension</th><th class="num">Net</th><th class="num">Hours paid</th><th></th></tr>
+      {% for p in payslips %}
+      <tr>
+        <td>{{ p['pay_month'] }}</td>
+        <td>{{ p['pay_date'] or '—' }}</td>
+        <td class="num">{{ fmt_money(p['gross_pay']) }}</td>
+        <td class="num">{{ fmt_money(p['tax']) }}</td>
+        <td class="num">{{ fmt_money(p['national_insurance']) }}</td>
+        <td class="num">{{ fmt_money(p['pension']) }}</td>
+        <td class="num"><strong>{{ fmt_money(p['net_pay']) }}</strong></td>
+        <td class="num">{{ fmt_num(p['hours_paid']) if p['hours_paid'] is not none else '—' }}</td>
+        <td style="white-space:nowrap">
+          <a class="btn sm" href="/payslips/{{ p['id'] }}/edit">{{ icon('edit', 13) }} Edit</a>
+          <form method="post" action="/payslips/{{ p['id'] }}/delete" style="display:inline" onsubmit="return confirm('Delete this payslip?')">
+            <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </table></div>
+    {% else %}
+    <p class="empty">{{ icon('receipt', 26) }}No payslip yet — first one due 28 Dec. Add it when it arrives.</p>
+    {% endif %}
+    <div class="card">
+      <h3 style="margin-top:0">Add payslip</h3>
+      {% set action = '/payslips/add' %}
+      {% set slip = {} %}
+      {% set submit_label = 'Add payslip' %}
+      {% include 'payslip_form.html' with context %}
+    </div>
   </section>
 
   <!-- ================= AGENTS ================= -->

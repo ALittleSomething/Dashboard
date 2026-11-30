@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Dashboard — self-hosted calories + finance + groceries tracker.
 
-One page, six tabs (Overview / Calories / Finance / Groceries / Agents /
-Uploads), SQLite.
+One page, seven tabs (Overview / Calories / Finance / Groceries / Work /
+Agents / Uploads), SQLite.
 - Web UI: single-user login, password from DASHBOARD_PASSWORD, session cookie.
 - JSON API for JARVIS: all /api/* routes need X-Api-Key == DASHBOARD_API_KEY,
   except POST /api/uploads, POST /api/agents/tasks and GET /api/hub,
   which use the logged-in session (browser forms / live poller).
 - No secrets in code: everything sensitive comes from env vars.
 
-Data model (v4):
+Data model (v5):
 - calorie_entries: food eaten, optionally linked to the purchase that
   bought it via purchase_id -> transactions(id) (buy a burger, eat it).
 - transactions: money out (purchases, bills...). A transaction can be
@@ -17,6 +17,15 @@ Data model (v4):
   (items bought on that shopping trip).
 - grocery_items: individual grocery items with expiry_date + status
   (fresh / used / expired), optionally linked to a shopping transaction.
+- work_days: one row per day worked — date, start/end, break minutes,
+  work minutes (end minus start minus break), transport status
+  (covered / not_covered / unknown), ticket_ref, purchase_id (the
+  finance row for that ticket). Contract 37.5 h/week lives in settings
+  (contract_hours_per_week). 25 Nov 2026 is 'unknown': first day, no
+  ticket record exists for it.
+- payslips: one row per monthly payslip (pay_month, pay_date, gross,
+  tax, NI, pension, other deductions, net, hours paid). Empty until
+  the payslip arrives on the 28th of each month.
 - agents: the personified-agent roster (JARVIS / EDITH / FRIDAY / DUM-E /
   U). Agents heartbeat their own row (status, current_task, last_seen).
 - agent_events: the activity feed — every agent action is one plain line,
@@ -111,9 +120,32 @@ def init_db():
             )
         for key, value in (("daily_calorie_target", ""),
                            ("monthly_budget", ""),
-                           ("category_budgets", "{}")):
+                           ("category_budgets", "{}"),
+                           ("contract_hours_per_week", "37.5")):
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                          (key, value))
+        # seed the work days if missing (never overwrites live rows) and
+        # link covered days to their finance rows by booking ref.
+        # A DB without the v5 tables (pre-migration) just skips this.
+        try:
+            for work_date, weekday, status, ref, notes in WORK_SEED:
+                conn.execute(
+                    "INSERT OR IGNORE INTO work_days "
+                    "(work_date, weekday, start_time, end_time, break_minutes, "
+                    " work_minutes, transport_status, ticket_ref, notes) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (work_date, weekday, "09:00", "17:30", 60, 450,
+                     status, ref, notes))
+            conn.execute(
+                "UPDATE work_days SET purchase_id = ("
+                "  SELECT id FROM transactions"
+                "  WHERE note LIKE '%' || ticket_ref || '%' LIMIT 1)"
+                " WHERE transport_status = 'covered' AND ticket_ref IS NOT NULL"
+                " AND purchase_id IS NULL"
+                " AND EXISTS (SELECT 1 FROM transactions"
+                "             WHERE note LIKE '%' || ticket_ref || '%')")
+        except sqlite3.Error:
+            pass  # pre-v5 DB: tables appear with the migration instead
         # seed the agent roster if missing (never overwrites live rows —
         # a heartbeat may already have changed FRIDAY to online).
         for name, role, host, status, task in AGENT_SEED:
@@ -175,6 +207,29 @@ CAL_REQUIRED = ("entry_date", "item", "kcal")
 
 GROCERY_STATUSES = ("fresh", "used", "expired")
 GROCERY_STORAGE = ("fridge", "freezer", "cupboard", "pantry", "other")
+
+# Work tracking (see docs — v5). Wenura's Boots job: 09:00-17:30 with a
+# 1-hour break every work day = 7.5 h of actual work; contract
+# 37.5 h/week. transport_status is one of covered / not_covered /
+# unknown. 25 Nov 2026 is 'unknown': first day, no ticket record
+# exists for it — never invented as covered. November rows have ticket
+# refs but no finance rows, so they stay unlinked; December rows link
+# to their transactions by booking ref.
+WORK_STATUSES = ("covered", "not_covered", "unknown")
+CONTRACT_HOURS_DEFAULT = 37.5
+WORK_SEED = [
+    ("2026-11-25", "Wednesday", "unknown", None,
+     "First day — no ticket record found"),
+    ("2026-11-26", "Thursday", "covered", "N524G8BF", None),
+    ("2026-11-27", "Friday", "covered", "43N8TFJ6", None),
+    ("2026-11-28", "Saturday", "covered", "93F36KHR", None),
+    ("2026-12-01", "Tuesday", "covered", "CX5496LN", None),
+    ("2026-12-02", "Wednesday", "covered", "736L8W78", None),
+    ("2026-12-03", "Thursday", "covered", "JC8R538C", None),
+    ("2026-12-04", "Friday", "covered", "52KBWH2X", None),
+    ("2026-12-05", "Saturday", "covered", "TJBR7L2C", None),
+    ("2026-12-07", "Monday", "covered", "WFHBFGR3", None),
+]
 
 # Personified agents (see docs/agents-design.md). The roster is seeded by
 # schema.sql / migrations/002_agents_queue.sql; these constants are the
@@ -378,6 +433,185 @@ def month_spend(db, year_month=None):
     return {"month": year_month, "total": row["total"], "count": row["n"]}
 
 
+# ---------------------------------------------------------------- work tracking
+
+def parse_hhmm(value):
+    """Parse an HH:MM time to minutes since midnight, or None."""
+    if not value:
+        return None
+    value = str(value).strip()
+    try:
+        t = datetime.strptime(value, "%H:%M")
+    except ValueError:
+        return None
+    return t.hour * 60 + t.minute
+
+
+def work_minutes_for(start_time, end_time, break_minutes):
+    """Work minutes = end minus start minus break. None when the times
+    are invalid, the end is not after the start, or the break eats the
+    whole shift (break must be < the on-site span)."""
+    start = parse_hhmm(start_time)
+    end = parse_hhmm(end_time)
+    if start is None or end is None or end <= start:
+        return None
+    if break_minutes is None or break_minutes < 0:
+        return None
+    span = end - start
+    if break_minutes >= span:
+        return None
+    return span - break_minutes
+
+
+def contract_hours(db):
+    """Weekly contract hours from settings; 37.5 when missing/blank."""
+    value = num(get_setting(db, "contract_hours_per_week"))
+    return value if value else CONTRACT_HOURS_DEFAULT
+
+
+def work_day_from_input(data, get, today=None):
+    """Build a work-day dict from form data or a JSON dict.
+
+    Raises ValueError with a plain message when the date is missing or
+    the times don't make a real shift — the caller turns it into a 400.
+    Defaults: 09:00-17:30, 60 min break. transport_status defaults to
+    'not_covered' for today/future dates (a day still to work needs a
+    ticket bought) and 'unknown' for past dates (we don't know).
+    """
+    today = today or datetime.now().date()
+    work_date = valid_date(get(data, "work_date") or get(data, "date"))
+    if not work_date:
+        raise ValueError("work_date is required (YYYY-MM-DD)")
+    start = str(get(data, "start_time") or "09:00").strip() or "09:00"
+    end = str(get(data, "end_time") or "17:30").strip() or "17:30"
+    brk = num(get(data, "break_minutes"))
+    break_minutes = int(brk) if brk is not None else 60
+    minutes = work_minutes_for(start, end, break_minutes)
+    if minutes is None:
+        raise ValueError(
+            "end time must be after start time and the break shorter than the shift")
+    status = str(get(data, "transport_status") or "").strip().lower()
+    if status and status not in WORK_STATUSES:
+        raise ValueError(
+            f"invalid transport_status (one of: {', '.join(WORK_STATUSES)})")
+    if not status:
+        status = ("not_covered" if work_date >= today.strftime("%Y-%m-%d")
+                  else "unknown")
+    weekday = datetime.strptime(work_date, "%Y-%m-%d").strftime("%A")
+    return {
+        "work_date": work_date,
+        "weekday": weekday,
+        "start_time": start,
+        "end_time": end,
+        "break_minutes": break_minutes,
+        "work_minutes": minutes,
+        "transport_status": status,
+        "ticket_ref": str(get(data, "ticket_ref") or "").strip() or None,
+        "purchase_id": as_int(get(data, "purchase_id")),
+        "notes": str(get(data, "notes") or "").strip() or None,
+    }
+
+
+def work_day_dict(row):
+    """A work-day row as a dict, with hours attached for the UI/API."""
+    d = dict(row)
+    d["onsite_minutes"] = (
+        (parse_hhmm(d.get("end_time")) or 0)
+        - (parse_hhmm(d.get("start_time")) or 0))
+    d["work_hours"] = round((d.get("work_minutes") or 0) / 60, 2)
+    d["break_hours"] = round((d.get("break_minutes") or 0) / 60, 2)
+    d["onsite_hours"] = round(d["onsite_minutes"] / 60, 2)
+    return d
+
+
+def work_summary(db, month=None, today=None):
+    """Hours for one month: day/week/month totals vs the contract.
+
+    Returns days worked, on-site / break / work-only hours for the
+    month, a per-ISO-week breakdown (each with the 37.5 h target and
+    the short/over difference), and needs_ticket — work days dated
+    today or later whose transport is not covered. On a DB without
+    the v5 tables returns an empty summary instead of raising.
+    """
+    if month is None:
+        month = datetime.now().strftime("%Y-%m")
+    today = today or datetime.now().date()
+    target = contract_hours(db)
+    empty = {"month": month, "contract_hours": target, "days": 0,
+             "onsite_minutes": 0, "break_minutes": 0, "work_minutes": 0,
+             "onsite_hours": 0.0, "break_hours": 0.0, "work_hours": 0.0,
+             "weeks": [], "needs_ticket": []}
+    try:
+        rows = [work_day_dict(r) for r in db.execute(
+            "SELECT * FROM work_days WHERE substr(work_date,1,7) = ? "
+            "ORDER BY work_date", (month,)).fetchall()]
+        upcoming = [work_day_dict(r) for r in db.execute(
+            "SELECT * FROM work_days WHERE work_date >= ? "
+            "AND transport_status != 'covered' ORDER BY work_date",
+            (today.strftime("%Y-%m-%d"),)).fetchall()]
+    except sqlite3.Error:
+        return empty
+    weeks = {}
+    for d in rows:
+        dt = datetime.strptime(d["work_date"], "%Y-%m-%d").date()
+        iso = dt.isocalendar()
+        key = f"{iso[0]}-W{iso[1]:02d}"
+        monday = dt.fromisocalendar(iso[0], iso[1], 1).strftime("%Y-%m-%d")
+        w = weeks.setdefault(key, {"week_key": key, "week_start": monday,
+                                   "days": 0, "onsite_minutes": 0,
+                                   "break_minutes": 0, "work_minutes": 0})
+        w["days"] += 1
+        w["onsite_minutes"] += d["onsite_minutes"]
+        w["break_minutes"] += d["break_minutes"]
+        w["work_minutes"] += d["work_minutes"]
+    week_list = []
+    for key in sorted(weeks):
+        w = weeks[key]
+        work_h = round(w["work_minutes"] / 60, 2)
+        week_list.append({
+            "week_key": key, "week_start": w["week_start"], "days": w["days"],
+            "onsite_hours": round(w["onsite_minutes"] / 60, 2),
+            "break_hours": round(w["break_minutes"] / 60, 2),
+            "work_hours": work_h,
+            "target_hours": target,
+            "difference": round(work_h - target, 2),
+        })
+    onsite = sum(d["onsite_minutes"] for d in rows)
+    brk = sum(d["break_minutes"] for d in rows)
+    work = sum(d["work_minutes"] for d in rows)
+    return {
+        "month": month, "contract_hours": target, "days": len(rows),
+        "onsite_minutes": onsite, "break_minutes": brk, "work_minutes": work,
+        "onsite_hours": round(onsite / 60, 2),
+        "break_hours": round(brk / 60, 2),
+        "work_hours": round(work / 60, 2),
+        "weeks": week_list,
+        "needs_ticket": upcoming,
+    }
+
+
+def payslip_from_input(data, get):
+    """Build a payslip dict from form data or a JSON dict."""
+    pay_month = str(get(data, "pay_month") or "").strip()
+    if pay_month:
+        try:
+            datetime.strptime(pay_month, "%Y-%m")
+        except ValueError:
+            pay_month = ""
+    return {
+        "pay_month": pay_month or None,
+        "pay_date": valid_date(get(data, "pay_date")),
+        "gross_pay": num(get(data, "gross_pay")),
+        "tax": num(get(data, "tax")),
+        "national_insurance": num(get(data, "national_insurance")),
+        "pension": num(get(data, "pension")),
+        "other_deductions": num(get(data, "other_deductions")),
+        "net_pay": num(get(data, "net_pay")),
+        "hours_paid": num(get(data, "hours_paid")),
+        "notes": str(get(data, "notes") or "").strip() or None,
+    }
+
+
 def expiring_groups(db, today=None):
     """Fresh grocery items with an expiry date, grouped by urgency.
 
@@ -575,6 +809,36 @@ def dashboard():
             "LIMIT 50").fetchall()]
     except sqlite3.Error:
         queue_items = []
+    # Work tracking (v5). A DB without the tables (pre-migration-005)
+    # shows an empty Work tab instead of breaking the page.
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    work_month = request.args.get("month") or today_str[:7]
+    try:
+        datetime.strptime(work_month, "%Y-%m")
+    except ValueError:
+        work_month = today_str[:7]
+    try:
+        work_days = [work_day_dict(r) for r in db.execute(
+            "SELECT * FROM work_days ORDER BY work_date DESC").fetchall()]
+        payslips = [dict(r) for r in db.execute(
+            "SELECT * FROM payslips ORDER BY pay_month DESC").fetchall()]
+    except sqlite3.Error:
+        work_days, payslips = [], []
+    work_sum = work_summary(db, work_month)
+    contract = contract_hours(db)
+    today_date = datetime.now().date()
+    this_week = {"days": 0, "work_hours": 0.0, "target_hours": contract,
+                 "difference": round(0.0 - contract, 2)}
+    for d in work_days:
+        dt = datetime.strptime(d["work_date"], "%Y-%m-%d").date()
+        if dt.isocalendar()[:2] == today_date.isocalendar()[:2]:
+            this_week["days"] += 1
+            this_week["work_hours"] = round(
+                this_week["work_hours"] + d["work_hours"], 2)
+    this_week["difference"] = round(this_week["work_hours"] - contract, 2)
+    upcoming_days = [d for d in work_days if d["work_date"] >= today_str]
+    upcoming_covered = [d for d in upcoming_days
+                        if d["transport_status"] == "covered"]
     return render_template(
         "dashboard.html",
         tab=request.args.get("tab", "overview"),
@@ -583,6 +847,10 @@ def dashboard():
         transactions=txs, tx_by_id=tx_by_id, linked=linked,
         groceries_by_purchase=groceries_by_purchase,
         groceries=groceries, expiring=expiring,
+        work_days=work_days, payslips=payslips, work_summary=work_sum,
+        work_month=work_month, contract_hours=contract,
+        this_week=this_week, upcoming_days=upcoming_days,
+        upcoming_covered=upcoming_covered, work_statuses=WORK_STATUSES,
         agents=agents, agent_events=agent_events, agent_icons=AGENT_ICONS,
         agent_connectors=AGENT_CONNECTORS,
         agent_messages=agent_messages, agent_tasks=agent_tasks,
@@ -733,6 +1001,168 @@ def groceries_delete(item_id):
     db.execute("DELETE FROM grocery_items WHERE id = ?", (item_id,))
     db.commit()
     return redirect(url_for("dashboard", tab="groceries"))
+
+
+@app.route("/work-days/add", methods=["POST"])
+@login_required
+def work_days_add():
+    db = get_db()
+    try:
+        day = work_day_from_input(request.form, lambda d, k: d.get(k))
+    except ValueError as e:
+        return str(e), 400
+    if not purchase_exists(db, day.get("purchase_id")):
+        return "Linked purchase not found.", 400
+    cols = ["work_date", "weekday", "start_time", "end_time",
+            "break_minutes", "work_minutes", "transport_status",
+            "ticket_ref", "purchase_id", "notes"]
+    try:
+        db.execute(
+            f"INSERT INTO work_days ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [day[c] for c in cols],
+        )
+    except sqlite3.IntegrityError:
+        return "A work day already exists for that date.", 400
+    db.commit()
+    return redirect(url_for("dashboard", tab="work"))
+
+
+@app.route("/work-days/<int:day_id>", methods=["POST"])
+@login_required
+def work_days_save(day_id):
+    """Edit one work day (the row's own inline form posts every field;
+    the date itself is fixed — it is the day's identity)."""
+    db = get_db()
+    row = db.execute("SELECT * FROM work_days WHERE id = ?",
+                     (day_id,)).fetchone()
+    if row is None:
+        return "Work day not found", 404
+    merged = dict(row)
+    for key in ("start_time", "end_time", "break_minutes",
+                "transport_status", "ticket_ref", "purchase_id", "notes"):
+        if key in request.form:
+            merged[key] = request.form.get(key)
+    try:
+        day = work_day_from_input(merged, lambda d, k: d.get(k))
+    except ValueError as e:
+        return str(e), 400
+    if not purchase_exists(db, day.get("purchase_id")):
+        return "Linked purchase not found.", 400
+    db.execute(
+        "UPDATE work_days SET start_time = ?, end_time = ?, "
+        "break_minutes = ?, work_minutes = ?, transport_status = ?, "
+        "ticket_ref = ?, purchase_id = ?, notes = ? WHERE id = ?",
+        (day["start_time"], day["end_time"], day["break_minutes"],
+         day["work_minutes"], day["transport_status"], day["ticket_ref"],
+         day["purchase_id"], day["notes"], day_id),
+    )
+    db.commit()
+    return redirect(url_for("dashboard", tab="work"))
+
+
+@app.route("/work-days/<int:day_id>/edit")
+@login_required
+def work_days_edit(day_id):
+    db = get_db()
+    row = db.execute("SELECT * FROM work_days WHERE id = ?",
+                     (day_id,)).fetchone()
+    if row is None:
+        return "Work day not found", 404
+    txs = db.execute(
+        "SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT 100"
+    ).fetchall()
+    return render_template("edit_workday.html", day=work_day_dict(row),
+                           transactions=txs, work_statuses=WORK_STATUSES,
+                           fmt_money=fmt_money)
+
+
+@app.route("/work-days/<int:day_id>/delete", methods=["POST"])
+@login_required
+def work_days_delete(day_id):
+    db = get_db()
+    db.execute("DELETE FROM work_days WHERE id = ?", (day_id,))
+    db.commit()
+    return redirect(url_for("dashboard", tab="work"))
+
+
+@app.route("/payslips/add", methods=["POST"])
+@login_required
+def payslips_add():
+    db = get_db()
+    slip = payslip_from_input(request.form, lambda d, k: d.get(k))
+    if not slip.get("pay_month"):
+        return "Pay month is required (YYYY-MM).", 400
+    cols = ["pay_month", "pay_date", "gross_pay", "tax",
+            "national_insurance", "pension", "other_deductions",
+            "net_pay", "hours_paid", "notes"]
+    try:
+        db.execute(
+            f"INSERT INTO payslips ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [slip[c] for c in cols],
+        )
+    except sqlite3.IntegrityError:
+        return "A payslip already exists for that month.", 400
+    db.commit()
+    return redirect(url_for("dashboard", tab="work"))
+
+
+@app.route("/payslips/<int:slip_id>", methods=["POST"])
+@login_required
+def payslips_save(slip_id):
+    db = get_db()
+    row = db.execute("SELECT * FROM payslips WHERE id = ?",
+                     (slip_id,)).fetchone()
+    if row is None:
+        return "Payslip not found", 404
+    merged = dict(row)
+    for key in ("pay_month", "pay_date", "gross_pay", "tax",
+                "national_insurance", "pension", "other_deductions",
+                "net_pay", "hours_paid", "notes"):
+        if key in request.form:
+            merged[key] = request.form.get(key)
+    slip = payslip_from_input(merged, lambda d, k: d.get(k))
+    if not slip.get("pay_month"):
+        return "Pay month is required (YYYY-MM).", 400
+    dup = db.execute(
+        "SELECT 1 FROM payslips WHERE pay_month = ? AND id != ?",
+        (slip["pay_month"], slip_id)).fetchone()
+    if dup:
+        return "A payslip already exists for that month.", 400
+    db.execute(
+        "UPDATE payslips SET pay_month = ?, pay_date = ?, gross_pay = ?, "
+        "tax = ?, national_insurance = ?, pension = ?, "
+        "other_deductions = ?, net_pay = ?, hours_paid = ?, notes = ? "
+        "WHERE id = ?",
+        (slip["pay_month"], slip["pay_date"], slip["gross_pay"],
+         slip["tax"], slip["national_insurance"], slip["pension"],
+         slip["other_deductions"], slip["net_pay"], slip["hours_paid"],
+         slip["notes"], slip_id),
+    )
+    db.commit()
+    return redirect(url_for("dashboard", tab="work"))
+
+
+@app.route("/payslips/<int:slip_id>/edit")
+@login_required
+def payslips_edit(slip_id):
+    db = get_db()
+    row = db.execute("SELECT * FROM payslips WHERE id = ?",
+                     (slip_id,)).fetchone()
+    if row is None:
+        return "Payslip not found", 404
+    return render_template("edit_payslip.html", slip=dict(row),
+                           fmt_money=fmt_money)
+
+
+@app.route("/payslips/<int:slip_id>/delete", methods=["POST"])
+@login_required
+def payslips_delete(slip_id):
+    db = get_db()
+    db.execute("DELETE FROM payslips WHERE id = ?", (slip_id,))
+    db.commit()
+    return redirect(url_for("dashboard", tab="work"))
 
 
 @app.route("/settings", methods=["POST"])
@@ -1005,6 +1435,181 @@ def api_groceries_delete(item_id):
         return api_error(404, {"error": "item not found"})
     db.commit()
     return jsonify({"deleted": item_id})
+
+
+# ---------------------------------------------------------------- work API
+
+@app.route("/api/work-days", methods=["GET"])
+def api_work_days_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    q = "SELECT * FROM work_days"
+    params = []
+    if request.args.get("month"):
+        q += " WHERE substr(work_date,1,7) = ?"
+        params.append(request.args["month"])
+    q += " ORDER BY work_date DESC, id DESC"
+    return jsonify([work_day_dict(r)
+                    for r in db.execute(q, params).fetchall()])
+
+
+@app.route("/api/work-days", methods=["POST"])
+def api_work_days_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    try:
+        day = work_day_from_input(data, lambda d, k: d.get(k))
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    db = get_db()
+    if not purchase_exists(db, day.get("purchase_id")):
+        return api_error(400, {"error": "linked purchase not found"})
+    cols = ["work_date", "weekday", "start_time", "end_time",
+            "break_minutes", "work_minutes", "transport_status",
+            "ticket_ref", "purchase_id", "notes"]
+    try:
+        cur = db.execute(
+            f"INSERT INTO work_days ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [day[c] for c in cols],
+        )
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a work day already exists for that date"})
+    db.commit()
+    row = db.execute("SELECT * FROM work_days WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify(work_day_dict(row)), 201
+
+
+@app.route("/api/work-days/<int:day_id>", methods=["PATCH"])
+def api_work_days_update(day_id):
+    """Edit one work day. The date itself is fixed (it is the day's
+    identity) — a work_date in the payload is ignored."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM work_days WHERE id = ?",
+                     (day_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": "work day not found"})
+    merged = dict(row)
+    for key in ("start_time", "end_time", "break_minutes",
+                "transport_status", "ticket_ref", "purchase_id", "notes"):
+        if key in data:
+            merged[key] = data.get(key)
+    try:
+        day = work_day_from_input(merged, lambda d, k: d.get(k))
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    if not purchase_exists(db, day.get("purchase_id")):
+        return api_error(400, {"error": "linked purchase not found"})
+    db.execute(
+        "UPDATE work_days SET start_time = ?, end_time = ?, "
+        "break_minutes = ?, work_minutes = ?, transport_status = ?, "
+        "ticket_ref = ?, purchase_id = ?, notes = ? WHERE id = ?",
+        (day["start_time"], day["end_time"], day["break_minutes"],
+         day["work_minutes"], day["transport_status"], day["ticket_ref"],
+         day["purchase_id"], day["notes"], day_id),
+    )
+    db.commit()
+    row = db.execute("SELECT * FROM work_days WHERE id = ?",
+                     (day_id,)).fetchone()
+    return jsonify(work_day_dict(row))
+
+
+@app.route("/api/work-days/summary", methods=["GET"])
+def api_work_days_summary():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    month = request.args.get("month") or datetime.now().strftime("%Y-%m")
+    return jsonify(work_summary(db, month))
+
+
+@app.route("/api/payslips", methods=["GET"])
+def api_payslips_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM payslips ORDER BY pay_month DESC").fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/payslips", methods=["POST"])
+def api_payslips_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    slip = payslip_from_input(data, lambda d, k: d.get(k))
+    if not slip.get("pay_month"):
+        return api_error(400, {"error": "pay_month is required (YYYY-MM)"})
+    db = get_db()
+    cols = ["pay_month", "pay_date", "gross_pay", "tax",
+            "national_insurance", "pension", "other_deductions",
+            "net_pay", "hours_paid", "notes"]
+    try:
+        cur = db.execute(
+            f"INSERT INTO payslips ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [slip[c] for c in cols],
+        )
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a payslip already exists for that month"})
+    db.commit()
+    row = db.execute("SELECT * FROM payslips WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify(dict(row)), 201
+
+
+@app.route("/api/payslips/<int:slip_id>", methods=["PATCH"])
+def api_payslips_update(slip_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM payslips WHERE id = ?",
+                     (slip_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": "payslip not found"})
+    merged = dict(row)
+    for key in ("pay_month", "pay_date", "gross_pay", "tax",
+                "national_insurance", "pension", "other_deductions",
+                "net_pay", "hours_paid", "notes"):
+        if key in data:
+            merged[key] = data.get(key)
+    slip = payslip_from_input(merged, lambda d, k: d.get(k))
+    if not slip.get("pay_month"):
+        return api_error(400, {"error": "pay_month is required (YYYY-MM)"})
+    dup = db.execute(
+        "SELECT 1 FROM payslips WHERE pay_month = ? AND id != ?",
+        (slip["pay_month"], slip_id)).fetchone()
+    if dup:
+        return api_error(400, {"error": "a payslip already exists for that month"})
+    db.execute(
+        "UPDATE payslips SET pay_month = ?, pay_date = ?, gross_pay = ?, "
+        "tax = ?, national_insurance = ?, pension = ?, "
+        "other_deductions = ?, net_pay = ?, hours_paid = ?, notes = ? "
+        "WHERE id = ?",
+        (slip["pay_month"], slip["pay_date"], slip["gross_pay"],
+         slip["tax"], slip["national_insurance"], slip["pension"],
+         slip["other_deductions"], slip["net_pay"], slip["hours_paid"],
+         slip["notes"], slip_id),
+    )
+    db.commit()
+    row = db.execute("SELECT * FROM payslips WHERE id = ?",
+                     (slip_id,)).fetchone()
+    return jsonify(dict(row))
 
 
 # ---------------------------------------------------------------- agents API

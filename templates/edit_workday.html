@@ -1,0 +1,30 @@
+{% from '_icons.html' import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit work day — Dashboard</title>
+<script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+<style>{% include '_styles.html' %}</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <span class="brand-mark">{{ icon('flame', 22) }}</span>
+      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries · Work</p></div>
+    </div>
+  </div>
+</header>
+<div class="wrap">
+  <a class="back-link" href="/dashboard?tab=work">&larr; Back to Work</a>
+  <h1 class="page-title">Edit work day — {{ day['work_date'] }} ({{ day['weekday'] or '' }})</h1>
+  <p class="page-sub">{{ day['start_time'] }}–{{ day['end_time'] }} · {{ day['work_hours'] }}h work · transport {{ day['transport_status'] }}</p>
+  {% set action = '/work-days/' ~ day['id'] %}
+  {% set submit_label = 'Save changes' %}
+  {% set date_editable = false %}
+  {% include 'workday_form.html' with context %}
+</div>
+</body>
+</html>

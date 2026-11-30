@@ -1,0 +1,29 @@
+{% from '_icons.html' import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit payslip — Dashboard</title>
+<script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+<style>{% include '_styles.html' %}</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <span class="brand-mark">{{ icon('flame', 22) }}</span>
+      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries · Work</p></div>
+    </div>
+  </div>
+</header>
+<div class="wrap">
+  <a class="back-link" href="/dashboard?tab=work">&larr; Back to Work</a>
+  <h1 class="page-title">Edit payslip — {{ slip['pay_month'] }}</h1>
+  <p class="page-sub">{% if slip['net_pay'] is not none %}Net {{ fmt_money(slip['net_pay']) }}{% else %}Figures not filled in yet{% endif %}</p>
+  {% set action = '/payslips/' ~ slip['id'] %}
+  {% set submit_label = 'Save changes' %}
+  {% include 'payslip_form.html' with context %}
+</div>
+</body>
+</html>

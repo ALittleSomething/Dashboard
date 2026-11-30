@@ -7,11 +7,13 @@ Usage:
 - Applies migrations/001_link_purchases_groceries.sql (user_version 1)
   then migrations/002_agents_queue.sql (user_version 2) then
   migrations/003_upload_queue_files.sql (user_version 3) then
-  migrations/004_agent_talk.sql (user_version 4), in order.
+  migrations/004_agent_talk.sql (user_version 4) then
+  migrations/005_work_tracking.sql (user_version 5), in order.
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, tables/indexes use
-  IF NOT EXISTS, agent seed uses INSERT OR IGNORE). Existing rows are
-  never deleted or rewritten.
+  IF NOT EXISTS, agent seed uses INSERT OR IGNORE, work-day seed uses
+  INSERT OR IGNORE on work_date). Existing rows are never deleted or
+  rewritten.
 - Prints a before/after summary (row counts, new objects) for verification.
 
 BACK UP the live DB before migrating, e.g. on the VPS:
@@ -24,7 +26,7 @@ import sqlite3
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 4
+TARGET_VERSION = 5
 
 STATEMENTS_001 = [
     ("calorie_entries.purchase_id column",
@@ -178,6 +180,41 @@ MIGRATIONS = [
          lambda c: _column_exists(c, "upload_queue", "result_summary")),
     ]),
     (4, "004_agent_talk.sql", STATEMENTS_004),
+    (5, "005_work_tracking.sql", [
+        ("work_days table",
+         "CREATE TABLE IF NOT EXISTS work_days ("
+         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+         " work_date TEXT NOT NULL UNIQUE, weekday TEXT,"
+         " start_time TEXT NOT NULL DEFAULT '09:00',"
+         " end_time TEXT NOT NULL DEFAULT '17:30',"
+         " break_minutes INTEGER NOT NULL DEFAULT 60,"
+         " work_minutes INTEGER NOT NULL DEFAULT 450,"
+         " transport_status TEXT NOT NULL DEFAULT 'unknown',"
+         " ticket_ref TEXT,"
+         " purchase_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,"
+         " notes TEXT,"
+         " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+         lambda c: _table_exists(c, "work_days")),
+        ("payslips table",
+         "CREATE TABLE IF NOT EXISTS payslips ("
+         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+         " pay_month TEXT NOT NULL UNIQUE, pay_date TEXT,"
+         " gross_pay REAL, tax REAL, national_insurance REAL,"
+         " pension REAL, other_deductions REAL, net_pay REAL,"
+         " hours_paid REAL, notes TEXT,"
+         " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+         lambda c: _table_exists(c, "payslips")),
+        ("idx_work_days_date index",
+         "CREATE INDEX IF NOT EXISTS idx_work_days_date ON work_days(work_date)",
+         lambda c: c.execute(
+             "SELECT 1 FROM sqlite_master WHERE type='index' "
+             "AND name='idx_work_days_date'").fetchone() is not None),
+        ("idx_payslips_month index",
+         "CREATE INDEX IF NOT EXISTS idx_payslips_month ON payslips(pay_month)",
+         lambda c: c.execute(
+             "SELECT 1 FROM sqlite_master WHERE type='index' "
+             "AND name='idx_payslips_month'").fetchone() is not None),
+    ]),
 ]
 
 
@@ -192,11 +229,60 @@ def seed_agents(conn):
     return n
 
 
+# Wenura's Boots shifts so far — all 09:00-17:30, 60 min break,
+# 450 work minutes. (work_date, weekday, transport_status, ticket_ref, notes)
+# 25 Nov is 'unknown': first day, no ticket record exists for it — never
+# invented as covered. November rows have ticket refs but no finance rows,
+# so they stay unlinked; December rows link to their transactions by ref.
+WORK_SEED = [
+    ("2026-11-25", "Wednesday", "unknown", None,
+     "First day — no ticket record found"),
+    ("2026-11-26", "Thursday", "covered", "N524G8BF", None),
+    ("2026-11-27", "Friday", "covered", "43N8TFJ6", None),
+    ("2026-11-28", "Saturday", "covered", "93F36KHR", None),
+    ("2026-12-01", "Tuesday", "covered", "CX5496LN", None),
+    ("2026-12-02", "Wednesday", "covered", "736L8W78", None),
+    ("2026-12-03", "Thursday", "covered", "JC8R538C", None),
+    ("2026-12-04", "Friday", "covered", "52KBWH2X", None),
+    ("2026-12-05", "Saturday", "covered", "TJBR7L2C", None),
+    ("2026-12-07", "Monday", "covered", "WFHBFGR3", None),
+]
+
+
+def seed_work_days(conn):
+    """Insert the seeded work days if missing; link December rows to
+    their finance transactions by booking ref in transactions.note.
+    Never overwrites live rows; linking only fills NULL purchase_ids."""
+    n = 0
+    for work_date, weekday, status, ref, notes in WORK_SEED:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO work_days "
+            "(work_date, weekday, start_time, end_time, break_minutes, "
+            " work_minutes, transport_status, ticket_ref, notes) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (work_date, weekday, "09:00", "17:30", 60, 450, status, ref, notes))
+        n += cur.rowcount
+    # Link covered days to the finance row whose note holds the ref.
+    # November refs match nothing (no finance rows) — they stay NULL.
+    linked = conn.execute(
+        "UPDATE work_days SET purchase_id = ("
+        "  SELECT id FROM transactions WHERE note LIKE '%' || ticket_ref || '%' LIMIT 1)"
+        " WHERE transport_status = 'covered' AND ticket_ref IS NOT NULL"
+        " AND purchase_id IS NULL"
+        " AND EXISTS (SELECT 1 FROM transactions"
+        "             WHERE note LIKE '%' || ticket_ref || '%')").rowcount
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value) "
+        "VALUES ('contract_hours_per_week', '37.5')")
+    return n, linked
+
+
 def counts(conn):
     out = {}
     for table in ("calorie_entries", "transactions", "grocery_items",
                   "settings", "bills", "agents", "agent_events",
-                  "upload_queue", "agent_messages", "agent_tasks"):
+                  "upload_queue", "agent_messages", "agent_tasks",
+                  "work_days", "payslips"):
         try:
             out[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         except sqlite3.Error:
@@ -205,7 +291,7 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 4")
+    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 5")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -223,7 +309,7 @@ def main():
         before = counts(conn)
         print(f"Before: {before}")
         if version >= TARGET_VERSION:
-            print("Already at user_version 4 — nothing to do.")
+            print(f"Already at user_version {TARGET_VERSION} — nothing to do.")
             return
         for target, sql_file, statements in MIGRATIONS:
             if version >= target:
@@ -239,6 +325,10 @@ def main():
             if target == 2:
                 seeded = seed_agents(conn)
                 print(f"  seeded agents: {seeded} new row(s)")
+            if target == 5:
+                seeded, linked = seed_work_days(conn)
+                print(f"  seeded work days: {seeded} new row(s), "
+                      f"{linked} linked to finance transactions")
             conn.execute(f"PRAGMA user_version={target}")
             conn.commit()
             version = target
@@ -249,11 +339,19 @@ def main():
         assert before["transactions"] == after["transactions"], \
             "transactions row count changed!"
         assert before["bills"] == after["bills"], "bills row count changed!"
-        assert before["settings"] == after["settings"], \
-            "settings row count changed!"
+        # settings grows by exactly one row when migration 005 seeds
+        # contract_hours_per_week; anything else is a real change.
+        _sb = before["settings"] if isinstance(before["settings"], int) else 0
+        assert after["settings"] in (_sb, _sb + 1), \
+            f"settings row count changed unexpectedly: {_sb} -> {after['settings']}"
         assert after["agents"] == 5, \
             f"expected 5 agents after seeding, got {after['agents']}"
-        print("Migrations applied — user_version 4. Row counts preserved, 5 agents seeded.")
+        assert after["work_days"] == 10, \
+            f"expected 10 work days after seeding, got {after['work_days']}"
+        assert after["payslips"] == 0, \
+            f"expected 0 payslips after migration, got {after['payslips']}"
+        print("Migrations applied — user_version 5. Row counts preserved, "
+              "5 agents seeded, 10 work days seeded.")
     finally:
         conn.close()
 
