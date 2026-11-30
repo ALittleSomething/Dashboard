@@ -690,14 +690,24 @@ def deduct_from_account(db, account_id, amount):
 
 
 def add_transaction(db, merchant, amount, tx_date, category, account,
-                    account_id, note, default_account="Revolut Metal"):
+                    account_id, note, default_account="Revolut Metal",
+                    payment_method=None, payment_path=None,
+                    reward_rate=None):
     """Insert a transaction, deducting from the named account when one
     is given (and filling the text account label from the account's
     name when none was supplied; default_account is the label when no
     account is named at all). Returns the new row.
+    payment_method is the card tapped (e.g. "Zilch"), payment_path the
+    full route (e.g. "Zilch → PayPal+ → Revolut Savings"), and
+    reward_rate the cashback % that applied (e.g. 0.5 or 2.0) — all
+    optional, all recorded only so a later effective-price-after-rewards
+    calculation is possible. The funding account (account_id) is
+    separate and unchanged.
     Raises ValueError on bad input."""
     if not merchant or amount is None:
         raise ValueError("merchant and amount are required")
+    if reward_rate is not None and reward_rate < 0:
+        raise ValueError("reward rate cannot be negative")
     if account_id is not None:
         account_row = db.execute("SELECT * FROM accounts WHERE id = ?",
                                  (account_id,)).fetchone()
@@ -709,8 +719,10 @@ def add_transaction(db, merchant, amount, tx_date, category, account,
         account = default_account
     cur = db.execute(
         "INSERT INTO transactions (tx_date, merchant, amount, category, "
-        "account, account_id, note) VALUES (?,?,?,?,?,?,?)",
-        (tx_date, merchant, amount, category, account, account_id, note))
+        "account, account_id, payment_method, payment_path, reward_rate, "
+        "note) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (tx_date, merchant, amount, category, account, account_id,
+         payment_method, payment_path, reward_rate, note))
     deduct_from_account(db, account_id, amount)
     db.commit()
     return db.execute("SELECT * FROM transactions WHERE id = ?",
@@ -1091,7 +1103,19 @@ def dashboard():
     for t in txs:
         d = dict(t)
         d.setdefault("account_id", None)
+        d.setdefault("payment_method", None)
+        d.setdefault("payment_path", None)
+        d.setdefault("reward_rate", None)
         tx_list.append(d)
+    # cards used before, for the Add-record datalist — a pre-v7 DB has
+    # no payment_method column, so degrade to an empty list.
+    try:
+        payment_methods = [r[0] for r in db.execute(
+            "SELECT DISTINCT payment_method FROM transactions "
+            "WHERE payment_method IS NOT NULL AND payment_method != '' "
+            "ORDER BY payment_method").fetchall()]
+    except sqlite3.Error:
+        payment_methods = []
     # food eaten from each purchase (for the Finance tab link-back)
     linked = {}
     for e in db.execute(
@@ -1207,6 +1231,7 @@ def dashboard():
         days=days, latest=latest, grouped=grouped,
         entries=[dict(e) for e in entries],
         transactions=tx_list, tx_by_id=tx_by_id, linked=linked,
+        payment_methods=payment_methods,
         groceries_by_purchase=groceries_by_purchase,
         groceries=groceries, expiring=expiring,
         work_days=work_days, payslips=payslips, work_summary=work_sum,
@@ -1309,7 +1334,12 @@ def transactions_add():
                         (request.form.get("account") or "").strip() or None,
                         as_int(request.form.get("account_id")),
                         (request.form.get("note") or "").strip() or None,
-                        default_account="Other")
+                        default_account="Other",
+                        payment_method=(request.form.get("payment_method")
+                                        or "").strip() or None,
+                        payment_path=(request.form.get("payment_path")
+                                      or "").strip() or None,
+                        reward_rate=num(request.form.get("reward_rate")))
     except ValueError as e:
         return str(e) + ".", 400
     return redirect(url_for("dashboard", tab="finance"))
@@ -1330,22 +1360,6 @@ def transactions_delete(tx_id):
     except sqlite3.Error:
         pass  # pre-v6 DB: no account_id column — plain delete below
     db.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
-    db.commit()
-    return redirect(url_for("dashboard", tab="finance"))
-
-
-@app.route("/accounts/<int:account_id>", methods=["POST"])
-@login_required
-def accounts_save(account_id):
-    """Edit an account's balance (inline form on the Finance tab)."""
-    db = get_db()
-    balance = num(request.form.get("balance"))
-    if balance is None:
-        return "Balance is required.", 400
-    cur = db.execute("UPDATE accounts SET balance = ? WHERE id = ?",
-                     (balance, account_id))
-    if cur.rowcount == 0:
-        return "Account not found", 404
     db.commit()
     return redirect(url_for("dashboard", tab="finance"))
 
@@ -1591,6 +1605,43 @@ def settings_save():
     db.execute("INSERT INTO settings (key, value) VALUES ('category_budgets', ?) "
                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                (json.dumps(cat_budgets),))
+    # Extra settings from the settings pop-up (only written when given,
+    # so an empty field never wipes the stored value).
+    contract = (request.form.get("contract_hours_per_week") or "").strip()
+    if contract:
+        db.execute("INSERT INTO settings (key, value) VALUES ('contract_hours_per_week', ?) "
+                   "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                   (contract,))
+    anchor = (request.form.get("budget_anchor_day") or "").strip()
+    if anchor:
+        db.execute("INSERT INTO settings (key, value) VALUES ('budget_anchor_day', ?) "
+                   "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                   (anchor,))
+    db.commit()
+    tab = (request.form.get("tab") or request.args.get("tab") or "finance")
+    return redirect(url_for("dashboard", tab=tab))
+
+
+@app.route("/budgets/<int:budget_id>", methods=["POST"])
+@login_required
+def budgets_save(budget_id):
+    """Edit a daily budget's target + notes (edit panel on the Finance
+    tab). Only the daily target and notes change here — the pot, the
+    categories and the period are managed by the budget itself."""
+    db = get_db()
+    row = db.execute("SELECT * FROM budgets WHERE id = ?",
+                     (budget_id,)).fetchone()
+    if row is None:
+        return "Budget not found", 404
+    merged = dict(row)
+    for key in ("daily_target", "notes"):
+        if key in request.form:
+            merged[key] = request.form.get(key)
+    budget = budget_from_input(merged, lambda d, k: d.get(k))
+    if not budget.get("name"):
+        return "Budget name is required.", 400
+    db.execute("UPDATE budgets SET daily_target = ?, notes = ? WHERE id = ?",
+               (budget["daily_target"], budget["notes"], budget_id))
     db.commit()
     return redirect(url_for("dashboard", tab="finance"))
 
@@ -1692,7 +1743,12 @@ def api_transactions_add():
             str(data.get("category") or "Other").strip(),
             str(data.get("account") or "").strip() or None,
             as_int(data.get("account_id")),
-            str(data.get("note") or "").strip() or None)
+            str(data.get("note") or "").strip() or None,
+            payment_method=str(data.get("payment_method") or "").strip()
+            or None,
+            payment_path=str(data.get("payment_path") or "").strip()
+            or None,
+            reward_rate=num(data.get("reward_rate")))
     except ValueError as e:
         return api_error(400, {"error": str(e)})
     return jsonify(dict(row)), 201

@@ -9,7 +9,8 @@ Usage:
   migrations/003_upload_queue_files.sql (user_version 3) then
   migrations/004_agent_talk.sql (user_version 4) then
   migrations/005_work_tracking.sql (user_version 5) then
-  migrations/006_budgets_balances.sql (user_version 6), in order.
+  migrations/006_budgets_balances.sql (user_version 6) then
+  migrations/007_payment_method.sql (user_version 7), in order.
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, tables/indexes use
   IF NOT EXISTS, agent seed uses INSERT OR IGNORE, work-day seed uses
@@ -27,7 +28,7 @@ import sqlite3
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 6
+TARGET_VERSION = 7
 
 STATEMENTS_001 = [
     ("calorie_entries.purchase_id column",
@@ -254,6 +255,17 @@ MIGRATIONS = [
              "SELECT 1 FROM sqlite_master WHERE type='index' "
              "AND name='idx_transfers_date'").fetchone() is not None),
     ]),
+    (7, "007_payment_method.sql", [
+        ("transactions.payment_method column",
+         "ALTER TABLE transactions ADD COLUMN payment_method TEXT",
+         lambda c: _column_exists(c, "transactions", "payment_method")),
+        ("transactions.payment_path column",
+         "ALTER TABLE transactions ADD COLUMN payment_path TEXT",
+         lambda c: _column_exists(c, "transactions", "payment_path")),
+        ("transactions.reward_rate column",
+         "ALTER TABLE transactions ADD COLUMN reward_rate REAL",
+         lambda c: _column_exists(c, "transactions", "reward_rate")),
+    ]),
 ]
 
 
@@ -420,7 +432,7 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 6")
+    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 7")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -486,13 +498,15 @@ def main():
             f"expected 10 work days after seeding, got {after['work_days']}"
         assert after["payslips"] == 0, \
             f"expected 0 payslips after migration, got {after['payslips']}"
-        assert after["accounts"] == 10, \
-            f"expected 10 accounts after seeding, got {after['accounts']}"
+        assert after["accounts"] >= 10, \
+            f"expected at least the 10 seeded accounts, got {after['accounts']}"
+        # (>= 10, not == 10: accounts can be added later via the API —
+        # HSBC Advance was added on 30 Nov 2026, so the live DB has 11.)
         assert after["budgets"] == 2, \
             f"expected 2 budgets after seeding, got {after['budgets']}"
         assert after["transfers"] == 0, \
             f"expected 0 transfers after migration, got {after['transfers']}"
-        print("Migrations applied — user_version 6. Row counts preserved, "
+        print("Migrations applied — user_version 7. Row counts preserved, "
               "5 agents seeded, 10 work days seeded, 10 accounts + "
               "2 budgets seeded.")
     finally:

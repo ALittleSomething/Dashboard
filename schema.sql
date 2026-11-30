@@ -1,7 +1,22 @@
--- Dashboard schema (SQLite) — v6
+-- Dashboard schema (SQLite) — v7
 -- Tables: calorie_entries, transactions, settings, bills, grocery_items,
 -- agents, agent_events, upload_queue, agent_messages, agent_tasks,
 -- work_days, payslips, accounts, budgets, transfers
+--
+-- v7 changes vs v6:
+--   * transactions.payment_method — the card that was tapped
+--     (e.g. "Zilch", "Aqua", "Curve", "Revolut Metal"). Cards are NOT
+--     accounts: the accounts stay as the money pots. This is just the
+--     card name, recorded so a later effective-price-after-rewards
+--     calculation is possible.
+--   * transactions.payment_path — the full route the money took, e.g.
+--     "Zilch → PayPal+ → Revolut Savings". Free text; the funding
+--     account (transactions.account_id) is separate and unchanged.
+--   * transactions.reward_rate — the cashback/rewards percentage that
+--     applied to this purchase, e.g. 0.5 or 2.0 (Zilch pays 0.5%
+--     normally, 2% when enabled in the app and eligible). NULL means
+--     no rate was recorded. Earned amount = amount * rate / 100.
+--   * No other tables change.
 --
 -- v6 changes vs v5:
 --   * accounts — one row per place money lives: name (unique), type
@@ -35,7 +50,7 @@
 --     app.py connect_db), not here — PRAGMA journal_mode is per-connection.
 --
 -- Fresh installs: run this file (app.py init_db / seed.py do it).
--- Existing v5 databases: run migrations/006_budgets_balances.sql
+-- Existing v6 databases: run migrations/007_payment_method.sql
 -- via migrate.py instead — it alters in place and keeps all rows.
 
 CREATE TABLE IF NOT EXISTS calorie_entries (
@@ -90,6 +105,9 @@ CREATE TABLE IF NOT EXISTS transactions (
     account     TEXT,                       -- Revolut Metal / Uber Money / ...
     account_id  INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                                             -- the account that paid (v6)
+    payment_method TEXT,                    -- card tapped, e.g. Zilch (v7)
+    payment_path   TEXT,                    -- full route, e.g. Zilch → PayPal+ → Revolut Savings (v7)
+    reward_rate REAL,                       -- cashback % that applied, e.g. 0.5 or 2.0 (v7)
     note        TEXT,
     created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
 );

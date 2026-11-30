@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Budgets + balances tests — migration 006 + accounts/budgets/
+"""Budgets + balances tests — migration 006 + 007 + accounts/budgets/
 transfers API + Finance tab.
 
-Run: /tmp/work-venv/bin/python tests/test_budgets.py
+Run: /tmp/dash-venv/bin/python tests/test_budgets.py
 (exits non-zero if any check fails; prints a summary at the end)
 
 Covers:
-- migration 5 -> 6 on a v5-shaped DB (rows kept, bills amounts kept,
+- migration 5 -> 7 on a v5-shaped DB (rows kept, bills amounts kept,
   10 accounts seeded with the consolidated balances — everything in
   the one Savings pot, £2,195.71 — 2 budgets seeded, 0 transfers,
-  3 budget settings, second run is a no-op)
+  3 budget settings, second run is a no-op; the v7 payment columns
+  land on transactions, NULL for existing rows)
 - budget period math (anchor day 28; first period 2026-11-30 ->
   2026-12-27; later periods 28th -> 27th)
 - budget summary math, incl. the dosa case (Combined today £5.00 of
@@ -21,8 +22,14 @@ Covers:
   unknown account)
 - transaction creation deducting from the named account, and the
   web delete giving the money back
+- payment method / path / reward rate: API + web form round-trip,
+  negative rate -> 400, How paid column + earned amount on the page
 - /api/summary accounts + budgets blocks
 - Finance tab rendering (balances, budgets, transfers, Paid from)
+- UI redesign: no manual balance editing anywhere (web route gone,
+  no balance inputs on the page), Add-record modal with Payment /
+  Transfer tabs, Settings pop-up with one sub-panel per page,
+  budget + bill edit panels, scrollable lists, daily-remaining hero
 
 NOT tested here: `docker build` / `docker compose up` — Docker is not
 installed on this VM; the image build must be done on the VPS at deploy time.
@@ -96,7 +103,7 @@ WORK_SEED = [
 
 
 def build_v5_db(path):
-    """A v5-shaped DB: full v6 schema.sql minus the v6 objects,
+    """A v5-shaped DB: full v7 schema.sql minus the v6+v7 objects,
     user_version 5, plus rows mirroring the live DB (2 calorie
     entries, 10 transactions incl. the 6 December tickets + the dosa
     + 3 budget-math rows, 1 grocery item, 5 agents, 10 work days,
@@ -110,6 +117,11 @@ def build_v5_db(path):
         conn.execute("ALTER TABLE transactions DROP COLUMN account_id")
     except sqlite3.Error:
         pass  # older SQLite: the column stays, migration skips it
+    for col in ("payment_method", "payment_path", "reward_rate"):
+        try:
+            conn.execute(f"ALTER TABLE transactions DROP COLUMN {col}")
+        except sqlite3.Error:
+            pass  # older SQLite: the column stays, migration skips it
     conn.execute("PRAGMA user_version=5")
     conn.execute(
         "INSERT INTO calorie_entries (entry_date, item, kcal) "
@@ -173,7 +185,7 @@ def start_server(handler_or_app, host="127.0.0.1", port=0):
 
 
 def main():
-    # -- 1. migration 5 -> 6 ----------------------------------------
+    # -- 1. migration 5 -> 7 ----------------------------------------
     build_v5_db(DB)
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
@@ -193,7 +205,7 @@ def main():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 6 after migration", v == 6, f"got {v}")
+    check("DB is user_version 7 after migration", v == 7, f"got {v}")
     after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
              for t in ("calorie_entries", "transactions",
                        "grocery_items", "agents", "work_days", "bills")}
@@ -263,6 +275,16 @@ def main():
     check("transactions gained the account_id column, all NULL",
           conn.execute(
               "SELECT COUNT(*) FROM transactions WHERE account_id IS NOT NULL"
+          ).fetchone()[0] == 0)
+    tx_cols = {r[1] for r in conn.execute("PRAGMA table_info(transactions)")}
+    check("transactions gained the payment columns (method, path, rate)",
+          all(c in tx_cols for c in ("payment_method", "payment_path",
+                                     "reward_rate")), str(sorted(tx_cols)))
+    check("payment columns are NULL for the pre-migration rows",
+          conn.execute(
+              "SELECT COUNT(*) FROM transactions WHERE payment_method "
+              "IS NOT NULL OR payment_path IS NOT NULL "
+              "OR reward_rate IS NOT NULL"
           ).fetchone()[0] == 0)
 
     # -- 2. migration re-runnable ------------------------------------
@@ -515,6 +537,33 @@ def main():
           r.status_code == 201 and bal("Revolut Savings") == before,
           r.text[:200])
 
+    # payment method / path / reward rate round-trip (migration 007)
+    r = requests.post(base + "/api/transactions", headers=hdr, json={
+        "merchant": "Zilch Test Shop", "amount": 100.0, "date": "2026-12-03",
+        "category": "Shopping", "payment_method": "Zilch",
+        "payment_path": "Zilch → PayPal+ → Revolut Savings",
+        "reward_rate": 2.0})
+    check("POST transaction with card + path + rate -> 201, fields stored",
+          r.status_code == 201
+          and r.json()["payment_method"] == "Zilch"
+          and r.json()["payment_path"] == "Zilch → PayPal+ → Revolut Savings"
+          and r.json()["reward_rate"] == 2.0, r.text[:300])
+    r = requests.post(base + "/api/transactions", headers=hdr, json={
+        "merchant": "Bad Rate", "amount": 1.0, "reward_rate": -1})
+    check("POST transaction with negative reward_rate -> 400",
+          r.status_code == 400)
+    txs = requests.get(base + "/api/transactions", headers=hdr).json()
+    zt = [t for t in txs if t["merchant"] == "Zilch Test Shop"]
+    check("GET /api/transactions includes the payment fields",
+          len(zt) == 1 and zt[0]["payment_method"] == "Zilch"
+          and zt[0]["payment_path"] == "Zilch → PayPal+ → Revolut Savings"
+          and zt[0]["reward_rate"] == 2.0, str(zt))
+    plain = [t for t in txs if t["merchant"] == "Cash"][0]
+    check("transactions without the new fields store NULLs",
+          plain["payment_method"] is None
+          and plain["payment_path"] is None
+          and plain["reward_rate"] is None, str(plain))
+
     # account delete rules
     r = requests.delete(base + f"/api/accounts/{sav_id}", headers=hdr)
     check("DELETE account referenced by transfers/transactions -> 400",
@@ -585,6 +634,37 @@ def main():
     r = s.get(base + "/dashboard?tab=finance")
     check("Finance tab shows the web transaction paid from Personal Budget",
           "Web Shop Test" in r.text and "Revolut Personal Budget" in r.text)
+    # web add-transaction form with the card fields (migration 007)
+    r = s.post(base + "/transactions/add",
+               data={"merchant": "Web Card Test", "amount": "10.00",
+                     "tx_date": "2026-12-03", "category": "Shopping",
+                     "payment_method": "Curve",
+                     "payment_path": "Curve → Revolut Metal",
+                     "reward_rate": "0.5", "note": ""})
+    check("web add-transaction with card fields posts and redirects",
+          r.status_code == 200 and "Web Card Test" in r.text,
+          str(r.status_code))
+    txs = requests.get(base + "/api/transactions", headers=hdr).json()
+    wct = [t for t in txs if t["merchant"] == "Web Card Test"]
+    check("web transaction stored its card + path + rate",
+          len(wct) == 1 and wct[0]["payment_method"] == "Curve"
+          and wct[0]["payment_path"] == "Curve → Revolut Metal"
+          and wct[0]["reward_rate"] == 0.5, str(wct))
+    fin = s.get(base + "/dashboard?tab=finance").text
+    check("Finance tab has a How paid column",
+          "How paid" in fin, "")
+    check("Finance tab shows the Zilch payment path + earned £2.00 (2%)",
+          "Zilch → PayPal+ → Revolut Savings" in fin
+          and "Rewards £2.00 (2%)" in fin, "")
+    check("Finance tab shows the Curve row + earned £0.05 (0.5%)",
+          "Curve → Revolut Metal" in fin
+          and "Rewards £0.05 (0.5%)" in fin, "")
+    check("Add-record Payment tab has Card / Path / Cashback fields",
+          'name="payment_method"' in fin and 'name="payment_path"' in fin
+          and 'name="reward_rate"' in fin, "")
+    check("Card field has a datalist of cards used before",
+          'id="card-list"' in fin and 'value="Zilch"' in fin
+          and 'value="Curve"' in fin, "")
     # web delete gives the money back
     r = s.post(base + f"/transactions/{web_tx[0]['id']}/delete")
     check("web delete posts and redirects",
@@ -592,19 +672,87 @@ def main():
     check("deleted transaction refunds the account (£65.50 -> £67.50)",
           bal("Revolut Personal Budget") == 67.50,
           str(bal("Revolut Personal Budget")))
-    # web balance edit on a scratch account
-    r = requests.post(base + "/api/accounts", headers=hdr, json={
-        "name": "Web Pot", "type": "savings", "balance": 5.0})
-    web_pot = r.json()["id"]
-    r = s.post(base + f"/accounts/{web_pot}",
-               data={"balance": "7.50"})
-    check("web balance edit posts and redirects",
+    # -- new UI: no manual balance editing, Add-record modal, --------
+    # -- Settings pop-up, edit panels, scrollable lists -------------
+    r = s.get(base + "/dashboard?tab=finance")
+    fin = r.text
+    check("Finance tab has NO balance-edit form (manual editing removed)",
+          'action="/accounts/' not in fin and "Set balance" not in fin)
+    check("web balance-edit route is gone (POST /accounts/<id> -> 404)",
+          s.post(base + "/accounts/1",
+                 data={"balance": "1.00"}).status_code == 404)
+    check("Finance tab has the Add-record modal (Payment + Transfer tabs)",
+          'id="modal-add-record"' in fin and "Add record" in fin
+          and 'data-modal-tab="payment"' in fin
+          and 'data-modal-tab="transfer"' in fin
+          and 'action="/transactions/add"' in fin
+          and 'action="/transfers/add"' in fin)
+    check("Finance tab hero shows left-to-spend today",
+          "left today" in fin)
+    check("Finance tab shows the balances donut",
+          'class="donut"' in fin and "Where the money sits" in fin)
+    check("Finance tab has the Settings pop-up with a panel per page",
+          'id="modal-settings"' in fin
+          and all(f'data-settings-panel="{p}"' in fin for p in
+                  ("overview", "calories", "finance", "groceries",
+                   "work", "agents", "uploads")))
+    check("Finance tab has gear shortcuts to the settings pop-up",
+          'data-open-settings="finance"' in fin)
+    check("Finance tab has budget + bill edit panels",
+          'id="modal-budget-' in fin and 'id="modal-bill-' in fin)
+    check("Finance tab lists are scrollable",
+          "scroll-list" in fin)
+    # budget edit panel route: raise Combined 5.00 -> 6.00, then back
+    budgets = requests.get(base + "/api/budgets", headers=hdr).json()
+    comb = [b for b in budgets if b["name"] == "Combined Budget"][0]
+    r = s.post(base + f"/budgets/{comb['id']}",
+               data={"daily_target": "6.00", "notes": comb["notes"] or ""})
+    check("web budget edit posts and redirects",
           r.status_code == 200, str(r.status_code))
-    check("web balance edit stored (£5.00 -> £7.50)",
-          bal("Web Pot") == 7.50, str(bal("Web Pot")))
-    r = requests.delete(base + f"/api/accounts/{web_pot}", headers=hdr)
-    check("scratch account deletes cleanly afterwards",
-          r.status_code == 200, r.text[:120])
+    budgets = requests.get(base + "/api/budgets", headers=hdr).json()
+    comb2 = [b for b in budgets if b["name"] == "Combined Budget"][0]
+    check("web budget edit stored (daily target £5.00 -> £6.00)",
+          comb2["daily_target"] == 6.00, str(comb2["daily_target"]))
+    r = s.post(base + f"/budgets/{comb['id']}",
+               data={"daily_target": "5.00", "notes": comb["notes"] or ""})
+    budgets = requests.get(base + "/api/budgets", headers=hdr).json()
+    comb3 = [b for b in budgets if b["name"] == "Combined Budget"][0]
+    check("web budget edit restores the £5.00 target",
+          comb3["daily_target"] == 5.00, str(comb3["daily_target"]))
+    r = s.post(base + "/budgets/999999", data={"daily_target": "1.00"})
+    check("web budget edit for a missing budget -> 404",
+          r.status_code == 404, str(r.status_code))
+    # settings pop-up form: monthly budget + return to the right tab
+    r = s.post(base + "/settings",
+               data={"daily_calorie_target": "", "monthly_budget": "100",
+                     "tab": "overview"}, allow_redirects=False)
+    check("settings form posts and redirects back to its tab",
+          r.status_code == 302 and "tab=overview" in r.headers.get("Location", ""),
+          str(r.status_code) + " " + r.headers.get("Location", ""))
+    r = s.get(base + "/dashboard?tab=overview")
+    check("settings form stored the monthly budget (£100.00)",
+          "100.00" in r.text and "Monthly budget" in r.text)
+    # every tab renders with the new shell (gear + scrollable lists)
+    for t in ("overview", "calories", "groceries", "work", "agents", "uploads"):
+        r = s.get(base + f"/dashboard?tab={t}")
+        check(f"{t} tab renders with a settings gear",
+              r.status_code == 200 and f'data-open-settings="{t}"' in r.text,
+              str(r.status_code))
+    r = s.get(base + "/dashboard?tab=calories")
+    check("Calories tab has the Add-entry modal, not an inline form",
+          'id="modal-add-entry"' in r.text
+          and 'action="/calories/add"' in r.text)
+    r = s.get(base + "/dashboard?tab=groceries")
+    check("Groceries tab has the Add-item modal",
+          'id="modal-add-grocery"' in r.text
+          and 'action="/groceries/add"' in r.text)
+    r = s.get(base + "/dashboard?tab=work")
+    check("Work tab has Add-work-day and Add-payslip modals",
+          'id="modal-add-workday"' in r.text
+          and 'id="modal-add-payslip"' in r.text)
+    r = s.get(base + "/dashboard?tab=uploads")
+    check("Uploads tab has the upload modal with the same form id",
+          'id="modal-upload"' in r.text and 'id="upload-form"' in r.text)
 
     srv.shutdown()
     failed = [n for n, ok in CHECKS if not ok]

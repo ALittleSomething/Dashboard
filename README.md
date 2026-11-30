@@ -14,7 +14,7 @@ Data lives in a SQLite file on the VPS only.
   with a small amount of vanilla JS (tab switching, live search, theme
   toggle). Inline SVG icons only, so it works offline on the VPS.
 
-## Data model (v6)
+## Data model (v7)
 
 - **calorie_entries** — food eaten. `purchase_id` (nullable FK to
   `transactions`) links the food to the purchase that bought it: buy a
@@ -27,7 +27,15 @@ Data lives in a SQLite file on the VPS only.
   creating a transaction with a known `account_id` deducts its amount
   from that account's balance (a negative amount adds). The TEXT `account`
   column is kept as the human label alongside it. Deleting a transaction
-  gives the money back to the account that paid.
+  gives the money back to the account that paid. **How it was paid (v7):**
+  `payment_method` (TEXT, e.g. "Zilch" — the card tapped), `payment_path`
+  (TEXT, e.g. "Zilch → PayPal+ → Revolut Savings" — the full route the
+  money took) and `reward_rate` (REAL, the cashback % that applied, e.g.
+  0.5 or 2.0; NULL = not recorded). Cards are NOT accounts — the accounts
+  stay as the money pots; these three fields just record how a payment
+  was made, so a later effective-price-after-rewards calculation is
+  possible. The transactions list shows them as a "How paid" column and,
+  where a rate is set, the earned amount (`amount × rate / 100`).
 - **accounts** — one row per place money lives: `name` (UNIQUE), `type`
   (`main` / `savings` / `credit` / `linked` / `wallet`), `balance`,
   `currency` (default GBP), `notes`. Seeded with Wenura's real balances
@@ -183,11 +191,94 @@ come out of Savings in the same period.
 30 Nov 2026: Revolut Savings £2,195.71 holds everything; Revolut Main,
 Credit Budget, Personal Budget, Combined Budget, Combined Extra, Joint
 and Lloyds Bank all £0.00; PayPal £1.54; Aqua Credit Card £0.00
-(cleared 30 Nov). Balances are editable inline on the Finance tab and
-via `PATCH /api/accounts/<id>`; an account can only be deleted when no
-transaction or transfer references it (400 otherwise). Transfers need
-the from-account to hold at least the amount (400 otherwise) and the
-two accounts to differ.
+(cleared 30 Nov). **Balances are never edited by hand** — there is no
+balance edit box anywhere in the UI and the old web `POST
+/accounts/<id>` route is gone (the API `PATCH /api/accounts/<id>`
+still exists for corrections). Balances only move when a transaction
+or a transfer is recorded, so they stay in step with real life. An
+account can only be deleted when no transaction or transfer
+references it (400 otherwise). Transfers need the from-account to
+hold at least the amount (400 otherwise) and the two accounts to
+differ. Spending transactions never block on balance — this is a
+spending tracker, not a money manager.
+
+## Payment method + rewards (v7)
+
+Cards are **not** accounts on the dashboard — Wenura said adding every
+card would make it too complicated. The accounts stay as the money pots
+(Revolut pots, Lloyds, PayPal, Aqua). What each transaction records
+instead is **how it was paid**:
+
+- **Card** (`payment_method`) — the card tapped, e.g. Zilch, Aqua,
+  Curve, Revolut Metal. The Add-record Payment tab has a Card field
+  with a datalist of cards used before, so repeat cards are one tap.
+- **Path** (`payment_path`) — the full route, e.g.
+  "Zilch → PayPal+ → Revolut Savings". His usual chain is Zilch (2%
+  back when enabled in the app and eligible, 0.5% otherwise) charging
+  PayPal+ (1 point per £1, 10,000 points = £10 off), topped up from
+  Revolut, which draws from its savings pots.
+- **Cashback / rewards %** (`reward_rate`) — the percentage that
+  applied to *this* purchase, e.g. 0.5 or 2.0. It is per-transaction
+  because the Zilch rate depends on the purchase. NULL means no rate
+  was recorded.
+
+The transactions list shows a **"How paid"** column (card + path) and,
+where a rate is set, the earned amount — `amount × rate / 100`, e.g.
+"Rewards £2.00 (2%)" on a £100 shop. That is the savings tracking for
+now; the full effective-price-after-rewards calculation is NOT built
+yet. The funding account (`account_id`, "Paid from") is separate and
+unchanged — it is the pot/main the money actually left.
+
+Migration note: `migrations/migrate.py` now stamps user_version 7 and
+its post-migration accounts check is `>= 10`, not `== 10` — accounts
+can be added later via the API (HSBC Advance was added on 30 Nov 2026,
+so the live DB holds 11 accounts against the 10 seeded).
+
+## Interaction patterns (UI redesign, v6 — no data-model change)
+
+The dashboard is a **spending tracker**: he moves money between pots
+in Revolut himself; the dashboard only records what happened. The same
+display + edit-panel pattern runs across all seven tabs:
+
+- **Daily remaining is the hero (Finance).** Two big hero cards at the
+  top of the Finance tab show, for today, what's left to spend from
+  Combined Budget (£5/day) and Personal Budget (£2.50/day) — the amount
+  in large type, a spent-of-target progress bar, the pot balance and
+  days left in the period, plus rollover when anything is due. Below
+  them, a balances card with a pot-allocation donut (conic-gradient,
+  share per account), a per-account list grouped by type, and the total.
+- **Add record pop-up (Finance).** The transfer form and the
+  add-transaction form are NOT on the main screen. One prominent
+  "Add record" button opens a single modal with two tabs — **Payment**
+  (merchant, amount, date, category, "Paid from" dropdown, note) and
+  **Transfer** (from → to, amount, date, note). Both submit to the
+  same web routes as before (`/transactions/add`, `/transfers/add`).
+- **Settings pop-up.** Settings live in ONE modal with sub-panels
+  grouped by page — Overview (monthly budget), Calories (daily calorie
+  target), Finance (category budgets, salary date), Groceries / Agents
+  / Uploads (notes — nothing to set), Work (contract hours per week).
+  Every tab header has a small gear button that opens the pop-up
+  straight to that page's panel; the form posts to `/settings` and
+  returns to the tab it was opened from.
+- **Display-only cards, edit in a panel.** Budgets and bills (rent,
+  council tax) show as read-only cards — no open text boxes on the
+  main screen. Each card has an Edit button that opens an edit panel
+  (budget: daily target + notes via `POST /budgets/<id>`; bill: amount
+  via `POST /bills/<id>`). The same pattern covers the other add forms:
+  calorie entries, groceries, work days and payslips are all added from
+  modal buttons ("Add entry", "Add item", "Add work day", "Add payslip")
+  instead of inline cards, and photos from an "Upload photos" modal.
+- **Scrollable lists.** Every list — calorie entries, transactions,
+  groceries, work days, payslips, agent events/messages/thoughts,
+  queue, transfers, bills — sits in a fixed-height scroll container
+  (`.scroll-list`, sticky table headers), newest first, so pages never
+  grow long.
+- Modals share one CSS/JS system in `templates/_styles.html` +
+  `templates/dashboard.html`: `.modal-overlay` (backdrop blur, fade),
+  `.modal` (rise animation), `[data-open-modal]` / `[data-close-modal]`
+  wiring, overlay-click + Escape to close, body scroll locked while
+  open, first field focused. The Agents hub poller only replaces
+  innerHTML, so its scroll classes persist across refreshes.
 
 ## Agents
 
@@ -244,13 +335,14 @@ updates in place. Full design + deploy steps in
 |---|---|
 | `app.py` | The whole web app + JSON API |
 | `seed.py` | Imports `calories-log.xlsx` into the DB (openpyxl) |
-| `schema.sql` | Table definitions, shared by app + seed (v6 schema) |
+| `schema.sql` | Table definitions, shared by app + seed (v7 schema) |
 | `migrations/001_link_purchases_groceries.sql` | v1 → v2 migration (idempotent) |
 | `migrations/002_agents_queue.sql` | v2 → v3 migration: agents, agent_events, upload_queue (idempotent) |
 | `migrations/003_upload_queue_files.sql` | v3 → v4 migration: upload_queue description/files/result_summary columns (idempotent) |
 | `migrations/004_agent_talk.sql` | v3 → v4 migration: agent_messages + agent_tasks, agent_events reason/detail (idempotent) |
 | `migrations/005_work_tracking.sql` | v4 → v5 migration: work_days + payslips (idempotent) |
 | `migrations/006_budgets_balances.sql` | v5 → v6 migration: accounts + budgets + transfers, transactions.account_id (idempotent) |
+| `migrations/007_payment_method.sql` | v6 → v7 migration: transactions.payment_method, payment_path, reward_rate (idempotent) |
 | `migrations/migrate.py` | Runner for the migrations (guards + verification) |
 | `docs/agents-design.md` | The five-agent design: roster, brainboard, FRIDAY, safety rules |
 | `agents/friday/` | FRIDAY service: `friday.py`, `Dockerfile`, `docker-compose.yml`, `requirements.txt` |
@@ -359,34 +451,42 @@ python app.py                               # http://127.0.0.1:8080
   (top right, remembered per browser).
 - **Calories** — log grouped by day with day totals; each entry expands to
   full detail (macros, extras, allergens, source notes) plus the linked
-  purchase when set; search box filters entries; add / edit / delete, with
-  a "Linked purchase" dropdown on the form. Time eaten only — no order
-  number, no order time (per the user's rule).
-- **Finance** — **Balances** (all accounts grouped by type with a total
-  and an inline balance edit), **Budgets** for the current period
-  ("30 Nov – 27 Dec 2026 (salary 28th)": a card per budget with today
-  spent vs daily target, period spent, days left, and rollover due),
-  **Transfers** (a from → to form plus the recent list), **Add payment**
-  (merchant, amount, date, category, "Paid from" account dropdown),
-  the transaction list with a **Paid from** column and delete (deleting
-  gives the money back to the account that paid); each transaction
+  purchase when set; search box filters entries; add (via the "Add
+  entry" pop-up) / edit / delete, with a "Linked purchase" dropdown on
+  the form. Time eaten only — no order number, no order time (per the
+  user's rule).
+- **Finance** — **daily-remaining hero cards** (Combined £5/day and
+  Personal £2.50/day: left today in large type, spent-of-target bar,
+  pot balance, days left, rollover due), a **balances card** with a
+  pot-allocation donut and a per-account list (no balance editing —
+  balances only move via recorded transactions and transfers),
+  **Budget cards** for the current period ("30 Nov – 27 Dec 2026
+  (salary 28th)": today spent vs daily target, period spent, days
+  left, rollover due) each with an Edit button that opens an edit
+  panel, **Transfers** (recent list, scrollable), the transaction list
+  with a **Paid from** column and delete (deleting gives the money back
+  to the account that paid; scrollable, newest first); each transaction
   shows the food eaten from it and the grocery items bought on it;
-  budgets by category, settings (daily calorie target, monthly budget,
-  per-category budgets), bills with editable amounts.
-- **Groceries** — add items (name, quantity, unit, store, price, expiry
-  date, storage, linked shopping trip); list sorted soonest-expiry first,
-  filterable by status (Fresh / Used / Expired) with a search box; each
-  item shows a days-left badge (red = expired/today, amber = soon, green =
-  comfortable) and one-click "Used" / "Expired" / delete.
+  budgets by category, and bills as display cards with an Edit button
+  per bill. New records go through the **"Add record"** pop-up (Payment
+  and Transfer tabs); settings live in the **Settings pop-up** (gear in
+  the tab header).
+- **Groceries** — add items via the "Add item" pop-up (name, quantity,
+  unit, store, price, expiry date, storage, linked shopping trip);
+  list sorted soonest-expiry first, filterable by status (Fresh / Used
+  / Expired) with a search box; each item shows a days-left badge (red =
+  expired/today, amber = soon, green = comfortable) and one-click "Used"
+  / "Expired" / delete.
 - **Work** — summary cards (this week work-only hours vs the 37.5 h
   contract with short/over, this month days + work/break hours,
   upcoming transport cover x/y), a **Needs a ticket** panel listing
   upcoming work days without a ticket, a week-by-week table for the
   selected month (work hours vs contract per ISO week), the work-days
   table (date, weekday, shift, break, work hours, transport badge +
-  booking ref + linked finance transaction, notes) with add / edit /
-  delete, and the payslip section (empty state until the first payslip
-  arrives 28 Dec 2026) with an add form for all payslip fields.
+  booking ref + linked finance transaction, notes) with add (via the
+  "Add work day" pop-up) / edit / delete, and the payslip section
+  (empty state until the first payslip arrives 28 Dec 2026) with an
+  "Add payslip" pop-up for all payslip fields.
 - **Agents** — mission-control hub (phase 3): five personified agents
   (JARVIS / EDITH / FRIDAY / DUM-E / U) with live status from their own
   heartbeats, connector chips, FRIDAY health gauges, a node graph whose
@@ -394,11 +494,11 @@ python app.py                               # http://127.0.0.1:8080
   + replies, and two columns — the live conversation feed and FRIDAY's
   thought log. Polls every 10 s, updates in place.
 - **Uploads** — upload 1–10 photos + a description + a kind (food /
-  groceries / receipt / other / auto); FRIDAY analyses them with the
-  local vision model and logs the results into Calories / Finance /
-  Groceries. The queue list underneath shows each item's photos, status
-  and what FRIDAY found — items it couldn't identify say so instead of
-  being guessed.
+  groceries / receipt / other / auto) via the "Upload photos" pop-up;
+  FRIDAY analyses them with the local vision model and logs the results
+  into Calories / Finance / Groceries. The queue list underneath shows
+  each item's photos, status and what FRIDAY found — items it couldn't
+  identify say so instead of being guessed.
 
 ## JSON API (for JARVIS)
 
@@ -410,7 +510,7 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `GET` | `/api/calories[?date=YYYY-MM-DD]` | List calorie entries (incl. `purchase_id`) |
 | `POST` | `/api/calories` | Add an entry (JSON; requires `entry_date`, `item`, `kcal`; any other column accepted, incl. `purchase_id` — rejected with 400 if the purchase does not exist) |
 | `GET` | `/api/transactions[?month=YYYY-MM]` | List transactions |
-| `POST` | `/api/transactions` | Add a transaction (JSON; requires `merchant`, `amount`; `date`, `category`, `account`, `note` optional; `account_id` optional — when given it must exist and the amount is deducted from that account's balance; the text `account` label is filled from the account's name when not supplied) |
+| `POST` | `/api/transactions` | Add a transaction (JSON; requires `merchant`, `amount`; `date`, `category`, `account`, `note` optional; `account_id` optional — when given it must exist and the amount is deducted from that account's balance; the text `account` label is filled from the account's name when not supplied; `payment_method`, `payment_path`, `reward_rate` optional — card tapped, full route, cashback % that applied) |
 | `GET` | `/api/accounts` | List accounts (name, type, balance, currency) |
 | `POST` | `/api/accounts` | Add an account (JSON; requires `name`; `type` one of main/savings/credit/linked/wallet, `balance`, `currency`, `notes` optional; duplicate name → 400) |
 | `PATCH` | `/api/accounts/<id>` | Partial update (incl. `balance`); duplicate name or invalid type → 400 |
@@ -639,20 +739,36 @@ this VM and there is no GPU. Build the image on the VPS at deploy
 time (rebuild the container before running the migration — the code
 is baked into the image).
 
-## Verified locally (2026-11-30, this VM — v6 / budgets + balances)
+## Verified locally (2026-11-30, this VM — v7 / payment method + rewards)
 
-Full suite: **86 checks, all passing** (`tests/test_budgets.py`, test DBs
+Full suite: **121 checks, all passing** (`tests/test_budgets.py`, test DBs
 only in `/tmp`, nothing left running). Regression re-run: phase 2 suite
 **85/85 passing**, phase 3 suite **95/95 passing**, work suite **58/58
 passing** (the phase-2/phase-3/work suites' migration assertions were
-updated to expect user_version 6 and 7 settings, plus a 10-accounts /
+updated to expect user_version 7 and 7 settings, plus a 10-accounts /
 2-budgets check in each).
 
-- **Migration (v5 → v6):** built a v5-shaped DB (v6 schema minus the
-  v6 objects, user_version 5, 2 calorie entries, 10 transactions incl.
+**UI redesign (v6, no data-model change):** the budgets suite grew from
+86 to 108 checks — the web balance-edit checks were replaced by new-UI
+coverage: no balance-edit form or "Set balance" anywhere on the Finance
+tab and the old web `POST /accounts/<id>` route returns 404; the
+Add-record modal is present with Payment + Transfer tabs and both form
+actions; the daily-remaining hero and the balances donut render; the
+Settings pop-up is present with one sub-panel per page (7 panels) and
+gear shortcuts on every tab; budget + bill edit panels exist; all lists
+are scrollable; the settings form posts and returns to the right tab and
+stores the monthly budget; the web `POST /budgets/<id>` edit stores and
+restores the daily target (404 for a missing budget); Calories,
+Groceries, Work and Uploads tabs render with their add-form modals
+(and the upload form keeps its `id="upload-form"` so FRIDAY's JS still
+binds). A render check on a fresh v6 DB confirmed the donut gradient
+(`conic-gradient(#4f46e5 0% 99.9%, …)`) and all 11 modals present.
+
+- **Migration (v5 → v7):** built a v5-shaped DB (v7 schema minus the
+  v6+v7 objects, user_version 5, 2 calorie entries, 10 transactions incl.
   the 6 December tickets + the dosa + 3 budget-math rows, 1 grocery
   item, 5 agents, 10 work days, bills Rent £929 / Council Tax £198),
-  ran `migrations/migrate.py` — user_version 6, all existing counts
+  ran `migrations/migrate.py` — user_version 7, all existing counts
   preserved, bills amounts untouched, 10 accounts seeded with the
   consolidated balances (Savings £2,195.71, every other account £0.00
   except PayPal £1.54), 2 budgets seeded (Personal £2.50/day on Work
@@ -660,7 +776,9 @@ updated to expect user_version 6 and 7 settings, plus a 10-accounts /
   Takeaway, pot Combined, rollover Combined Extra), 0 transfers
   (the planned top-ups are NOT pre-applied), 3 budget settings
   (anchor 28, 2026-11-30 → 2026-12-27), `transactions.account_id`
-  column added with all existing rows NULL; second run is a clean
+  column added with all existing rows NULL, plus the v7 payment
+  columns (`payment_method`, `payment_path`, `reward_rate`) added
+  with all existing rows NULL; second run is a clean
   no-op.
 - **Period math:** anchor period for 30 Nov is 28 Nov → 27 Dec; for
   28 Dec it is 28 Dec → 27 Jan; the stored stub period (30 Nov →
@@ -686,6 +804,16 @@ updated to expect user_version 6 and 7 settings, plus a 10-accounts /
   £1,991.71; unknown `account_id` → 400; no `account_id` → no balance
   change. `/api/summary` carries the accounts block (total £2,197.25)
   and the budgets block.
+- **Payment fields (v7):** POST with `payment_method` "Zilch",
+  `payment_path` "Zilch → PayPal+ → Revolut Savings",
+  `reward_rate` 2.0 → 201 with all three stored, and `GET
+  /api/transactions` returns them; a negative `reward_rate` → 400;
+  transactions created without them store NULLs. The web
+  add-transaction form takes the same three fields (Curve, 0.5% on a
+  £10.00 shop). The Finance tab shows the "How paid" column with the
+  path and the earned amount — "Rewards £2.00 (2%)" for the Zilch row,
+  "Rewards £0.05 (0.5%)" for the Curve row — and the Card field's
+  datalist offers both cards used before.
 - **Finance tab render:** `/dashboard?tab=finance` 200 with the
   balances table (grouped by type, total, inline balance edit), the
   budget cards with the "30 Nov – 27 Dec 2026 (salary 28th)" label,

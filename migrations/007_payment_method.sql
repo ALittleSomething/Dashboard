@@ -1,0 +1,32 @@
+-- Migration 007 — how each payment was made (v6 -> v7 user_version)
+--
+-- Applies to an EXISTING user_version-6 database in place. Safe to run
+-- repeatedly: the columns are added only if missing (the guard in
+-- migrate.py checks PRAGMA table_info first). No rows are deleted or
+-- rewritten; every existing transaction gets NULL for the new columns.
+--
+-- Run with:  python migrate.py [--db PATH]
+-- which applies this file's statements and stamps PRAGMA user_version = 7.
+--
+-- What changes (all on transactions, all optional/nullable):
+--   * payment_method TEXT — the card that was tapped, e.g. "Zilch",
+--     "Aqua", "Curve", "Revolut Metal". Cards are NOT accounts on the
+--     dashboard (Wenura said that makes it too complicated) — the
+--     accounts stay as the money pots (Revolut pots, Lloyds, PayPal,
+--     Aqua). This is just the name of the card used, so a later
+--     effective-price-after-rewards calculation is possible.
+--   * payment_path TEXT — the full route the money took, e.g.
+--     "Zilch → PayPal+ → Revolut Savings". Free text; the funding
+--     account (transactions.account_id — the pot/main the money
+--     actually left) is separate and unchanged.
+--   * reward_rate REAL — the cashback/rewards percentage that applied
+--     to this purchase, e.g. 0.5 or 2.0. Zilch pays 0.5% normally and
+--     2% when enabled in the app and the purchase is eligible, so the
+--     rate is recorded per transaction. NULL means no rate was
+--     recorded (not necessarily 0%). The earned amount shown in the
+--     UI is amount * reward_rate / 100 — that is the savings tracking
+--     for now; the full effective-price feature is NOT built yet.
+--   * No settings rows, no seeds, no other tables touched.
+ALTER TABLE transactions ADD COLUMN payment_method TEXT;
+ALTER TABLE transactions ADD COLUMN payment_path TEXT;
+ALTER TABLE transactions ADD COLUMN reward_rate REAL;

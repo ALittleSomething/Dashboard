@@ -16,6 +16,7 @@
       <div><h1>Dashboard</h1><p>Calories · Finance · Groceries · Work · Agents</p></div>
     </div>
     <div class="top-actions">
+      <button id="settings-open" class="icon-btn" type="button" title="Settings" aria-label="Settings" data-open-settings="overview">{{ icon('gear', 18) }}</button>
       <button id="theme-toggle" class="icon-btn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
         <span class="theme-ic-moon">{{ icon('moon', 18) }}</span><span class="theme-ic-sun">{{ icon('sun', 18) }}</span>
       </button>
@@ -50,7 +51,9 @@
   <!-- ================= OVERVIEW ================= -->
   <section id="tab-overview" class="tab-panel {{ 'active' if tab == 'overview' else '' }}">
     {% if latest %}
-    <div class="sec-head"><h2>{{ icon('grid', 17) }} Latest day — {{ latest['entry_date'] }}</h2></div>
+    <div class="sec-head"><h2>{{ icon('grid', 17) }} Latest day — {{ latest['entry_date'] }}</h2>
+      <span class="sec-actions"><button class="icon-btn gear-btn" type="button" title="Overview settings" aria-label="Overview settings" data-open-settings="overview">{{ icon('gear', 16) }}</button></span>
+    </div>
     <div class="kpi-grid">
       <div class="card hoverable">
         <div class="ic-chip">{{ icon('flame', 19) }}</div>
@@ -85,7 +88,9 @@
       </div>
     </div>
     {% else %}
-    <div class="sec-head"><h2>{{ icon('grid', 17) }} Overview</h2></div>
+    <div class="sec-head"><h2>{{ icon('grid', 17) }} Overview</h2>
+      <span class="sec-actions"><button class="icon-btn gear-btn" type="button" title="Overview settings" aria-label="Overview settings" data-open-settings="overview">{{ icon('gear', 16) }}</button></span>
+    </div>
     <p class="empty">{{ icon('flame', 26) }}No calorie entries yet — add your first one in the Calories tab.</p>
     {% endif %}
 
@@ -99,7 +104,7 @@
     {% if exp_total == 0 %}
       <p class="empty" style="border:0; padding: 6px 0;">{{ icon('check', 24) }}Nothing expiring in the next 7 days. Your fridge is safe.</p>
     {% else %}
-      <div class="exp-list">
+      <div class="scroll-list scroll-med"><div class="exp-list">
       {% for group_key, group_label, dot in [
           ('expired', 'Expired', 'red'),
           ('today', 'Expires today', 'red'),
@@ -130,7 +135,7 @@
         </div>
         {% endif %}
       {% endfor %}
-      </div>
+      </div></div>
     {% endif %}
     </div>
 
@@ -160,7 +165,7 @@
     </div>
     {% if transactions %}
     <h3>Recent transactions</h3>
-    <div class="tbl-wrap"><table>
+    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
       <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Account</th><th class="num">Amount</th></tr>
       {% for t in transactions[:5] %}
       <tr><td class="num">{{ t['tx_date'] }}</td><td>{{ t['merchant'] }}</td><td>{{ t['category'] or '—' }}</td><td>{{ t['account'] or '—' }}</td><td class="num">{{ fmt_money(t['amount']) }}</td></tr>
@@ -170,7 +175,7 @@
 
     <div class="sec-head"><h2>{{ icon('receipt', 17) }} Recurring bills</h2></div>
     {% if bills %}
-    <div class="tbl-wrap"><table>
+    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
       <tr><th>Bill</th><th>Payee</th><th>Due</th><th class="num">Amount</th></tr>
       {% for b in bills %}
       <tr><td>{{ b['name'] }}</td><td>{{ b['payee'] or '—' }}</td><td>{{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }} of month</td>
@@ -182,17 +187,14 @@
 
   <!-- ================= CALORIES ================= -->
   <section id="tab-calories" class="tab-panel {{ 'active' if tab == 'calories' else '' }}">
-    <div class="sec-head"><h2>{{ icon('flame', 17) }} Calories</h2><span class="hint">Time eaten only — no order numbers</span></div>
+    <div class="sec-head"><h2>{{ icon('flame', 17) }} Calories</h2>
+      <span class="sec-actions"><span class="hint">Time eaten only — no order numbers</span>
+      <button class="icon-btn gear-btn" type="button" title="Calories settings" aria-label="Calories settings" data-open-settings="calories">{{ icon('gear', 16) }}</button>
+      <button class="btn primary" type="button" data-open-modal="modal-add-entry">{{ icon('plus', 15) }} Add entry</button></span></div>
     <div class="search-wrap">{{ icon('search', 17) }}<input class="search" id="cal-search" type="search" placeholder="Search brand, item, place, notes…"></div>
-    <details>
-      <summary><span class="btn primary">{{ icon('plus', 15) }} Add entry</span></summary>
-      {% set entry = {} %}
-      {% set action = '/calories/add' %}
-      {% set submit_label = 'Add entry' %}
-      {% include 'entry_form.html' with context %}
-    </details>
 
     {% if grouped %}
+    <div class="scroll-list scroll-tall">
       {% for date, group in grouped.items() %}
       {% set totals = days | selectattr('entry_date', 'equalto', date) | first %}
       <div class="day-head">
@@ -234,6 +236,7 @@
       </div>
       {% endfor %}
       {% endfor %}
+    </div>
     {% else %}
       <p class="empty">{{ icon('flame', 26) }}No calorie entries yet — add your first one above.</p>
     {% endif %}
@@ -241,33 +244,84 @@
 
   <!-- ================= FINANCE ================= -->
   <section id="tab-finance" class="tab-panel {{ 'active' if tab == 'finance' else '' }}">
-    <div class="sec-head"><h2>{{ icon('wallet', 17) }} Finance</h2><span class="hint">Money moves from a pot to main before you pay by card</span></div>
+    <div class="sec-head"><h2>{{ icon('wallet', 17) }} Finance</h2>
+      <span class="sec-actions"><span class="hint">Money moves from a pot to main before you pay by card</span>
+      <button class="icon-btn gear-btn" type="button" title="Finance settings" aria-label="Finance settings" data-open-settings="finance">{{ icon('gear', 16) }}</button>
+      <button class="btn primary add-record-btn" type="button" data-open-modal="modal-add-record">{{ icon('plus', 15) }} Add record</button></span></div>
+
+    {# ---- Hero: left to spend today ---- #}
+    {% if budgets_sum['budgets'] %}
+    <div class="hero-grid">
+      {% for b in budgets_sum['budgets'] | sort(attribute='daily_target', reverse=True) %}
+      {% set pct = ([(b['spent_today'] / b['daily_target'] * 100), 100] | min) if b['daily_target'] else 0 %}
+      <div class="card hoverable hero-card {{ 'over' if b['daily_target'] is not none and b['spent_today'] > b['daily_target'] else '' }}">
+        <div class="hero-label">{{ icon('wallet', 15) }} {{ b['name'] }} — left today</div>
+        {% if b['daily_target'] is not none and b['spent_today'] > b['daily_target'] %}
+          <div class="hero-amount">{{ fmt_money(b['spent_today'] - b['daily_target']) }} <small>over</small></div>
+        {% else %}
+          <div class="hero-amount">{{ fmt_money(b['remaining_today']) }} <small>left</small></div>
+        {% endif %}
+        <div class="hero-sub">Spent {{ fmt_money(b['spent_today']) }} of {{ fmt_money(b['daily_target']) }} today · {{ b['days_left'] }} days left in the period</div>
+        <div class="hero-bar"><span class="{{ 'over' if b['daily_target'] is not none and b['spent_today'] > b['daily_target'] else 'full' if b['remaining_today'] == 0 and b['spent_today'] else '' }}" style="width: {{ pct | round(0) }}%"></span></div>
+        <div class="hero-pot">{{ icon('chart', 13) }} Pot: {{ b['pot_account'] or '—' }}{% if b['pot_balance'] is not none %} · {{ fmt_money(b['pot_balance']) }}{% endif %}</div>
+        {% if b['rollover_due'] is not none and b['rollover_due'] > 0 %}
+        <div class="hero-pot">Rollover to {{ b['rollover_account'] }}: <b>{{ fmt_money(b['rollover_due']) }}</b></div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
 
     <h3>Balances</h3>
     {% if accounts %}
-    <div class="tbl-wrap"><table>
-      <tr><th>Account</th><th class="num">Balance</th><th>Set balance</th></tr>
-      {% set ns = namespace(type='') %}
-      {% for a in accounts %}
-        {% if a['type'] != ns.type %}
-          {% set ns.type = a['type'] %}
-          <tr><td colspan="3" class="muted"><b>{{ account_type_labels.get(a['type'], a['type']) }}</b></td></tr>
-        {% endif %}
-      <tr><td>{{ a['name'] }}{% if a['notes'] %}<div class="sub-line">{{ a['notes'] }}</div>{% endif %}</td>
-          <td class="num">{{ fmt_money(a['balance']) }}</td>
-          <td><form method="post" action="/accounts/{{ a['id'] }}" class="inline-form">
-            <input name="balance" type="number" step="any" value="{{ a['balance'] }}" style="width: 7rem" aria-label="Balance for {{ a['name'] }}">
-            <button class="btn sm" type="submit">Save</button></form></td></tr>
-      {% endfor %}
-      <tr><td><b>Total</b></td><td class="num"><b>{{ fmt_money(accounts_total) }}</b></td><td></td></tr>
-    </table></div>
+    {% set donut_colors = ['#4f46e5', '#16a34a', '#d97706', '#7c3aed', '#0891b2', '#dc2626', '#65a30d', '#db2777'] %}
+    {% set pos_accounts = accounts | selectattr('balance', 'gt', 0) | list %}
+    {% set pos_total = pos_accounts | map(attribute='balance') | sum %}
+    {% set stops = [] %}
+    {% set ns2 = namespace(angle=0) %}
+    {% for a in pos_accounts %}
+      {% set share = (a['balance'] / pos_total * 100) if pos_total else 0 %}
+      {% set _ = stops.append(donut_colors[loop.index0 % donut_colors|length] ~ ' ' ~ (ns2.angle | round(1)) ~ '% ' ~ ((ns2.angle + share) | round(1)) ~ '%') %}
+      {% set ns2.angle = ns2.angle + share %}
+    {% endfor %}
+    <div class="card balances-card">
+      <div class="donut-wrap">
+        <div class="donut" {% if stops %}style="background: conic-gradient({{ stops | join(', ') }});"{% else %}style="background: var(--bg-soft);"{% endif %}>
+          <div class="donut-center">
+            <div class="donut-total">{{ fmt_money(accounts_total) }}</div>
+            <div class="donut-label">Total</div>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12.5px">Where the money sits</div>
+      </div>
+      <div class="acct-list">
+        {% set ns = namespace(type='') %}
+        {% for a in accounts %}
+          {% if a['type'] != ns.type %}
+            {% set ns.type = a['type'] %}
+            <div class="acct-type-label">{{ account_type_labels.get(a['type'], a['type']) }}</div>
+          {% endif %}
+          {% set share = (a['balance'] / pos_total * 100) if pos_total and a['balance'] > 0 else 0 %}
+          <div class="acct-row">
+            <span class="acct-ic {{ 'green' if a['type'] == 'savings' else 'amber' if a['type'] in ('credit', 'wallet') else '' }}">{{ icon('chart' if a['type'] == 'savings' else 'receipt' if a['type'] == 'credit' else 'wallet', 17) }}</span>
+            <div class="acct-main">
+              <div class="acct-name">{{ a['name'] }}</div>
+              {% if a['notes'] %}<div class="acct-note">{{ a['notes'] }}</div>{% endif %}
+              {% if share > 0 %}<div class="acct-share"><span style="width: {{ share | round(1) }}%"></span></div>{% endif %}
+            </div>
+            <span class="acct-bal num">{{ fmt_money(a['balance']) }}</span>
+          </div>
+        {% endfor %}
+        <div class="acct-total"><span>Total</span><span class="num">{{ fmt_money(accounts_total) }}</span></div>
+      </div>
+    </div>
     {% else %}<p class="empty">No accounts yet.</p>{% endif %}
 
     <h3>Budgets — {{ period_label }}</h3>
     {% if budgets_sum['budgets'] %}
     <div class="kpi-grid">
       {% for b in budgets_sum['budgets'] %}
-      <div class="card hoverable">
+      <div class="card hoverable display-card">
         <div class="label">{{ b['name'] }}</div>
         <div class="big">{{ fmt_money(b['spent_today']) }} <span class="muted" style="font-size: 16px;">/ {{ fmt_money(b['daily_target']) }} today</span></div>
         <div class="sub">
@@ -282,55 +336,26 @@
         <div class="sub">Rollover due to {{ b['rollover_account'] }}: <b>{{ fmt_money(b['rollover_due']) }}</b></div>
         {% endif %}
         <div class="sub muted">{{ b['categories'] | join(', ') }}</div>
+        <div style="margin-top: 12px"><button class="edit-btn" type="button" data-open-modal="modal-budget-{{ b['id'] }}">{{ icon('edit', 13) }} Edit daily target</button></div>
       </div>
       {% endfor %}
     </div>
     {% else %}<p class="empty">No budgets yet.</p>{% endif %}
 
     <h3>Transfers</h3>
-    <form method="post" action="/transfers/add" class="inline-form">
-      <select name="from_account_id" required>
-        <option value="">From…</option>
-        {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }} ({{ fmt_money(a['balance']) }})</option>{% endfor %}
-      </select>
-      <select name="to_account_id" required>
-        <option value="">To…</option>
-        {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }}</option>{% endfor %}
-      </select>
-      <input name="amount" type="number" step="any" min="0" placeholder="Amount (£)" required>
-      <input name="transfer_date" type="date" value="{{ today }}">
-      <input name="note" type="text" placeholder="Note (optional)">
-      <button class="btn primary" type="submit">{{ icon('plus', 15) }} Transfer</button>
-    </form>
     {% if transfers %}
-    <div class="tbl-wrap"><table>
+    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
       <tr><th>Date</th><th>From</th><th>To</th><th class="num">Amount</th><th>Note</th></tr>
       {% for tr in transfers %}
       <tr><td class="num">{{ tr['transfer_date'] }}</td><td>{{ tr['from_account'] or '—' }}</td><td>{{ tr['to_account'] or '—' }}</td><td class="num">{{ fmt_money(tr['amount']) }}</td><td>{{ tr['note'] or '' }}</td></tr>
       {% endfor %}
     </table></div>
-    {% else %}<p class="empty">No transfers yet.</p>{% endif %}
-
-    <h3>Add payment</h3>
-    <form method="post" action="/transactions/add" class="inline-form">
-      <input name="merchant" type="text" placeholder="Merchant" required>
-      <input name="amount" type="number" step="any" min="0" placeholder="Amount (£)" required>
-      <input name="tx_date" type="date">
-      <select name="category">
-        {% for c in tx_categories %}<option>{{ c }}</option>{% endfor %}
-      </select>
-      <select name="account_id">
-        <option value="">Paid from…</option>
-        {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }}</option>{% endfor %}
-      </select>
-      <input name="note" type="text" placeholder="Note (optional)">
-      <button class="btn primary" type="submit">{{ icon('plus', 15) }} Add</button>
-    </form>
+    {% else %}<p class="empty">No transfers yet — use Add record to log one.</p>{% endif %}
 
     <h3>Transactions</h3>
     {% if transactions %}
-    <div class="tbl-wrap"><table>
-      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Paid from</th><th>Note</th><th class="num">Amount</th><th></th></tr>
+    <div class="tbl-wrap scrollable scroll-list"><table>
+      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Paid from</th><th>How paid</th><th>Note</th><th class="num">Amount</th><th></th></tr>
       {% for t in transactions %}
       <tr><td class="num">{{ t['tx_date'] }}</td>
           <td>{{ t['merchant'] }}
@@ -342,7 +367,9 @@
             {% endif %}
           </td>
           <td>{{ t['category'] or '—' }}</td>
-          <td>{{ account_by_id[t['account_id']]['name'] if t['account_id'] in account_by_id else (t['account'] or '—') }}</td><td>{{ t['note'] or '' }}</td><td class="num">{{ fmt_money(t['amount']) }}</td>
+          <td>{{ account_by_id[t['account_id']]['name'] if t['account_id'] in account_by_id else (t['account'] or '—') }}</td>
+          <td>{% if t['payment_method'] or t['payment_path'] or t['reward_rate'] is not none %}{{ t['payment_method'] or '—' }}{% if t['payment_path'] %}<div class="sub-line">{{ t['payment_path'] }}</div>{% endif %}{% if t['reward_rate'] is not none %}<div class="sub-line">Rewards {{ fmt_money(t['amount'] * t['reward_rate'] / 100) }} ({{ fmt_num(t['reward_rate']) }}%)</div>{% endif %}{% else %}—{% endif %}</td>
+          <td>{{ t['note'] or '' }}</td><td class="num">{{ fmt_money(t['amount']) }}</td>
           <td><form method="post" action="/transactions/{{ t['id'] }}/delete" onsubmit="return confirm('Delete this transaction? Linked food and grocery items will be unlinked, not deleted.')">
             <button class="btn danger sm" type="submit">{{ icon('trash', 13) }}</button></form></td></tr>
       {% endfor %}
@@ -350,7 +377,7 @@
     {% else %}<p class="empty">No transactions yet.</p>{% endif %}
 
     <h3>Budgets by category — {{ spend['month'] }}</h3>
-    <div class="tbl-wrap"><table>
+    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
       <tr><th>Category</th><th class="num">Spent</th><th class="num">Budget</th><th class="num">Left</th></tr>
       {% for row in cat_spend %}
       <tr><td>{{ row['category'] }}</td><td class="num">{{ fmt_money(row['spent']) }}</td>
@@ -364,76 +391,28 @@
       {% endfor %}
     </table></div>
 
-    <h3>Settings</h3>
-    <form method="post" action="/settings" class="entry-form">
-      <div class="form-grid">
-        <div class="field"><label for="s-target">Daily calorie target (kcal)</label>
-          <input id="s-target" name="daily_calorie_target" type="number" step="any" min="0"
-                 value="{{ target if target is not none else '' }}" placeholder="Not set"></div>
-        <div class="field"><label for="s-budget">Monthly budget (£)</label>
-          <input id="s-budget" name="monthly_budget" type="number" step="any" min="0"
-                 value="{{ budget if budget is not none else '' }}" placeholder="Not set"></div>
-        {% for c in tx_categories %}
-        <div class="field"><label for="s-b-{{ loop.index }}">Budget — {{ c }} (£)</label>
-          <input id="s-b-{{ loop.index }}" name="budget_{{ c }}" type="number" step="any" min="0"
-                 value="{{ cat_budgets.get(c) if cat_budgets.get(c) is not none else '' }}" placeholder="—"></div>
-        {% endfor %}
-      </div>
-      <button class="btn primary" type="submit">Save settings</button>
-    </form>
-
     <h3>Bills</h3>
-    <div class="tbl-wrap"><table>
-      <tr><th>Bill</th><th>Payee</th><th>Due</th><th class="num">Amount</th><th></th></tr>
+    {% if bills %}
+    <div class="kpi-grid">
       {% for b in bills %}
-      <tr><td>{{ b['name'] }}</td><td>{{ b['payee'] or '—' }}</td><td>{{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }}</td>
-        <td><form method="post" action="/bills/{{ b['id'] }}?tab=finance" class="inline-form">
-          <input name="amount" type="number" step="any" min="0" placeholder="Not set"
-                 value="{{ b['amount'] if b['amount'] is not none else '' }}" style="width: 7rem">
-          <button class="btn sm" type="submit">Save</button></form></td>
-        <td class="muted">{{ b['notes'] or '' }}</td></tr>
+      <div class="card hoverable display-card">
+        <div class="label">{{ b['name'] }}{% if b['payee'] %} · {{ b['payee'] }}{% endif %}</div>
+        <div class="big">{{ fmt_money(b['amount']) if b['amount'] is not none else 'Not set' }}</div>
+        <div class="sub">Due {{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }} of every month</div>
+        {% if b['notes'] %}<div class="sub muted">{{ b['notes'] }}</div>{% endif %}
+        <div style="margin-top: 12px"><button class="edit-btn" type="button" data-open-modal="modal-bill-{{ b['id'] }}">{{ icon('edit', 13) }} Edit amount</button></div>
+      </div>
       {% endfor %}
-    </table></div>
+    </div>
+    {% else %}<p class="empty">No bills set up.</p>{% endif %}
   </section>
 
   <!-- ================= GROCERIES ================= -->
   <section id="tab-groceries" class="tab-panel {{ 'active' if tab == 'groceries' else '' }}">
-    <div class="sec-head"><h2>{{ icon('basket', 17) }} Groceries</h2><span class="hint">Track what you bought, when it expires, and use it before it goes off</span></div>
-
-    <div class="card">
-      <h3 style="margin-top:0">Add grocery item</h3>
-      <form method="post" action="/groceries/add">
-        <div class="form-grid">
-          <div class="field"><label for="g-name">Item *</label>
-            <input id="g-name" name="name" type="text" placeholder="e.g. Chicken breasts" required></div>
-          <div class="field"><label for="g-qty">Quantity</label>
-            <input id="g-qty" name="quantity" type="number" step="any" min="0" placeholder="1"></div>
-          <div class="field"><label for="g-unit">Unit</label>
-            <input id="g-unit" name="unit" type="text" placeholder="pack, g, kg, bottle…"></div>
-          <div class="field"><label for="g-store">Store / place</label>
-            <input id="g-store" name="store" type="text" placeholder="e.g. Tesco, Aldi"></div>
-          <div class="field"><label for="g-price">Price (£)</label>
-            <input id="g-price" name="price" type="number" step="any" min="0" placeholder="—"></div>
-          <div class="field"><label for="g-expiry">Expiry date</label>
-            <input id="g-expiry" name="expiry_date" type="date"></div>
-          <div class="field"><label for="g-storage">Storage</label>
-            <select id="g-storage" name="storage">
-              <option value="">—</option>
-              {% for s in grocery_storage %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
-            </select></div>
-          <div class="field"><label for="g-purchase">Linked purchase (shopping trip)</label>
-            <select id="g-purchase" name="purchase_id">
-              <option value="">No linked purchase</option>
-              {% for t in transactions %}
-              <option value="{{ t['id'] }}">{{ t['tx_date'] }} — {{ t['merchant'] }} · {{ fmt_money(t['amount']) }}</option>
-              {% endfor %}
-            </select></div>
-          <div class="field wide"><label for="g-notes">Notes</label>
-            <input id="g-notes" name="notes" type="text" placeholder="Optional"></div>
-        </div>
-        <button class="btn primary" type="submit" style="margin-top:16px">{{ icon('plus', 15) }} Add item</button>
-      </form>
-    </div>
+    <div class="sec-head"><h2>{{ icon('basket', 17) }} Groceries</h2>
+      <span class="sec-actions"><span class="hint">Track what you bought, when it expires, and use it before it goes off</span>
+      <button class="icon-btn gear-btn" type="button" title="Groceries settings" aria-label="Groceries settings" data-open-settings="groceries">{{ icon('gear', 16) }}</button>
+      <button class="btn primary" type="button" data-open-modal="modal-add-grocery">{{ icon('plus', 15) }} Add item</button></span></div>
 
     <div class="sec-head"><h2>Your items</h2></div>
     <div class="search-wrap">{{ icon('search', 17) }}<input class="search" id="groc-search" type="search" placeholder="Search items, stores…"></div>
@@ -445,6 +424,7 @@
     </div>
 
     {% if groceries %}
+    <div class="scroll-list scroll-tall">
       {% set fresh_items = groceries | selectattr('status', 'equalto', 'fresh') | list %}
       {% set done_items = groceries | rejectattr('status', 'equalto', 'fresh') | list %}
       {% if fresh_items %}
@@ -517,6 +497,7 @@
       </div>
       {% endfor %}
       {% endif %}
+    </div>
     {% else %}
       <p class="empty">{{ icon('basket', 26) }}No grocery items yet — add your first one above, or send JARVIS a photo of a shopping trip.</p>
     {% endif %}
@@ -524,7 +505,9 @@
 
   <!-- ================= WORK ================= -->
   <section id="tab-work" class="tab-panel {{ 'active' if tab == 'work' else '' }}">
-    <div class="sec-head"><h2>{{ icon('clock', 17) }} Work</h2><span class="hint">Shifts, hours vs your {{ fmt_num(contract_hours) }}-hour contract, and which days still need a train ticket</span></div>
+    <div class="sec-head"><h2>{{ icon('clock', 17) }} Work</h2>
+      <span class="sec-actions"><span class="hint">Shifts, hours vs your {{ fmt_num(contract_hours) }}-hour contract, and which days still need a train ticket</span>
+      <button class="icon-btn gear-btn" type="button" title="Work settings" aria-label="Work settings" data-open-settings="work">{{ icon('gear', 16) }}</button></span></div>
 
     <form method="get" action="/dashboard" class="inline-form" style="margin-bottom:14px">
       <input type="hidden" name="tab" value="work">
@@ -562,7 +545,7 @@
     <div class="sec-head"><h2>{{ icon('alert', 17) }} Needs a ticket</h2></div>
     <div class="card">
       {% if work_summary['needs_ticket'] %}
-      <div class="exp-list">
+      <div class="scroll-list scroll-med"><div class="exp-list">
         {% for d in work_summary['needs_ticket'] %}
         <div class="exp-row">
           <span class="exp-dot amber"></span>
@@ -573,7 +556,7 @@
           <div class="exp-when"><span class="badge b-amber">No ticket yet</span></div>
         </div>
         {% endfor %}
-      </div>
+      </div></div>
       {% else %}
       <p class="empty" style="border:0; padding: 6px 0;">{{ icon('check', 24) }}All upcoming work days have a ticket.</p>
       {% endif %}
@@ -581,7 +564,7 @@
 
     <div class="sec-head"><h2>{{ icon('calendar', 17) }} Week by week — {{ work_summary['month'] }}</h2></div>
     {% if work_summary['weeks'] %}
-    <div class="tbl-wrap"><table>
+    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
       <tr><th>Week</th><th>Days</th><th class="num">On site</th><th class="num">Break</th><th class="num">Work</th><th class="num">Contract</th><th class="num">Difference</th></tr>
       {% for w in work_summary['weeks'] %}
       <tr>
@@ -599,19 +582,12 @@
     <p class="empty">{{ icon('calendar', 26) }}No work days in {{ work_summary['month'] }} yet.</p>
     {% endif %}
 
-    <div class="sec-head"><h2>Add work day</h2></div>
-    <div class="card">
-      <h3 style="margin-top:0">Add work day</h3>
-      {% set action = '/work-days/add' %}
-      {% set day = {} %}
-      {% set submit_label = 'Add work day' %}
-      {% set date_editable = true %}
-      {% include 'workday_form.html' with context %}
-    </div>
+    <div class="sec-head"><h2>Add work day</h2>
+      <span class="sec-actions"><button class="btn primary" type="button" data-open-modal="modal-add-workday">{{ icon('plus', 15) }} Add work day</button></span></div>
 
     <div class="sec-head"><h2>Work days</h2></div>
     {% if work_days %}
-    <div class="tbl-wrap"><table>
+    <div class="tbl-wrap scrollable scroll-list"><table>
       <tr><th>Date</th><th>Day</th><th>Shift</th><th class="num">Break</th><th class="num">Work</th><th>Transport</th><th>Notes</th><th></th></tr>
       {% for d in work_days %}
       <tr>
@@ -641,9 +617,10 @@
     <p class="empty">{{ icon('clock', 26) }}No work days yet — add your first one above.</p>
     {% endif %}
 
-    <div class="sec-head"><h2>{{ icon('receipt', 17) }} Payslips</h2><span class="hint">Payslips arrive on the 28th of every month — first one due 28 Dec 2026</span></div>
+    <div class="sec-head"><h2>{{ icon('receipt', 17) }} Payslips</h2><span class="hint">Payslips arrive on the 28th of every month — first one due 28 Dec 2026</span>
+      <span class="sec-actions"><button class="btn primary" type="button" data-open-modal="modal-add-payslip">{{ icon('plus', 15) }} Add payslip</button></span></div>
     {% if payslips %}
-    <div class="tbl-wrap"><table>
+    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
       <tr><th>Month</th><th>Pay date</th><th class="num">Gross</th><th class="num">Tax</th><th class="num">NI</th><th class="num">Pension</th><th class="num">Net</th><th class="num">Hours paid</th><th></th></tr>
       {% for p in payslips %}
       <tr>
@@ -667,18 +644,13 @@
     {% else %}
     <p class="empty">{{ icon('receipt', 26) }}No payslip yet — first one due 28 Dec. Add it when it arrives.</p>
     {% endif %}
-    <div class="card">
-      <h3 style="margin-top:0">Add payslip</h3>
-      {% set action = '/payslips/add' %}
-      {% set slip = {} %}
-      {% set submit_label = 'Add payslip' %}
-      {% include 'payslip_form.html' with context %}
-    </div>
   </section>
 
   <!-- ================= AGENTS ================= -->
   <section id="tab-agents" class="tab-panel {{ 'active' if tab == 'agents' else '' }}">
-    <div class="sec-head"><h2>{{ icon('bot', 17) }} Agents</h2><span class="hint">Mission control — live status, live talk, live thoughts. Nothing here is faked</span></div>
+    <div class="sec-head"><h2>{{ icon('bot', 17) }} Agents</h2>
+      <span class="sec-actions"><span class="hint">Mission control — live status, live talk, live thoughts. Nothing here is faked</span>
+      <button class="icon-btn gear-btn" type="button" title="Agents settings" aria-label="Agents settings" data-open-settings="agents">{{ icon('gear', 16) }}</button></span></div>
 
     {% if agents %}
     <div class="agent-grid" id="hub-agents">
@@ -772,7 +744,7 @@
         <button type="submit" class="btn">Ask</button>
       </form>
       <p id="ask-friday-error" class="upload-error"></p>
-      <div id="hub-tasks" class="task-list">
+      <div id="hub-tasks" class="task-list scroll-list scroll-med">
       {% if agent_tasks %}
         {% for t in agent_tasks %}
         <div class="task-row">
@@ -792,7 +764,7 @@
       <div>
         <div class="sec-head"><h2>{{ icon('message', 17) }} Conversation</h2><span class="hint">Newest first — only real messages</span></div>
         <div class="card">
-          <div id="hub-messages" class="msg-list">
+          <div id="hub-messages" class="msg-list scroll-list scroll-med">
           {% if agent_messages %}
             {% for m in agent_messages %}
             <div class="msg-row" data-id="{{ m['id'] }}">
@@ -810,7 +782,7 @@
       <div>
         <div class="sec-head"><h2>{{ icon('bulb', 17) }} FRIDAY's thoughts</h2><span class="hint">Why she did it, what she did, what happened</span></div>
         <div class="card">
-          <div id="hub-thoughts" class="thought-list">
+          <div id="hub-thoughts" class="thought-list scroll-list scroll-med">
           {% if agent_events %}
             {% for ev in agent_events %}
             <div class="thought-card">
@@ -830,31 +802,14 @@
 
   <!-- ================= UPLOADS ================= -->
   <section id="tab-uploads" class="tab-panel {{ 'active' if tab == 'uploads' else '' }}">
-    <div class="sec-head"><h2>{{ icon('upload', 17) }} Uploads</h2><span class="hint">Photos for FRIDAY to analyse — food, groceries or receipts</span></div>
-
-    <div class="card">
-      <h3 style="margin-top:0">Upload photos</h3>
-      <form id="upload-form" enctype="multipart/form-data">
-        <div class="form-grid">
-          <div class="field wide"><label for="up-images">Photos * (up to 10 images)</label>
-            <input id="up-images" name="images" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple required>
-            <div class="file-hint">JPG, PNG, WebP or GIF. Several photos of the same shop or meal are fine — FRIDAY reads them together.</div></div>
-          <div class="field wide"><label for="up-desc">Description</label>
-            <textarea id="up-desc" name="description" rows="2" placeholder="e.g. Weekly shop at Tesco — or: lunch, cheeseburger, 840 kcal"></textarea></div>
-          <div class="field"><label for="up-kind">What is it?</label>
-            <select id="up-kind" name="kind">
-              <option value="auto" selected>Auto — let FRIDAY decide</option>
-              {% for k in upload_kinds %}{% if k != 'auto' %}<option value="{{ k }}">{{ k }}</option>{% endif %}{% endfor %}
-            </select></div>
-        </div>
-        <button class="btn primary" type="submit" style="margin-top:14px">{{ icon('upload', 15) }} Upload for FRIDAY</button>
-        <div id="upload-error" class="error upload-error"></div>
-      </form>
-    </div>
+    <div class="sec-head"><h2>{{ icon('upload', 17) }} Uploads</h2>
+      <span class="sec-actions"><span class="hint">Photos for FRIDAY to analyse — food, groceries or receipts</span>
+      <button class="icon-btn gear-btn" type="button" title="Uploads settings" aria-label="Uploads settings" data-open-settings="uploads">{{ icon('gear', 16) }}</button>
+      <button class="btn primary" type="button" data-open-modal="modal-upload">{{ icon('upload', 15) }} Upload photos</button></span></div>
 
     <div class="sec-head"><h2>{{ icon('inbox', 17) }} Queue</h2><span class="hint">Newest first — FRIDAY claims one pending item at a time</span></div>
     {% if queue_items %}
-    <div class="queue-list">
+    <div class="queue-list scroll-list scroll-tall">
       {% for q in queue_items %}
       {% set st = q['status'] %}
       {% if st == 'done' %}{% set pill = 'b-green' %}{% set label = 'Done' %}
@@ -885,7 +840,391 @@
   </section>
 </div>
 
+{# ================= MODALS ================= #}
+{# Add record (Finance): one pop-up, two tabs — payment or transfer. #}
+<div class="modal-overlay" id="modal-add-record" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add record">
+    <div class="modal-head">
+      <div><h3>Add record</h3><p>Log a payment or move money between pots — balances update themselves.</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <div class="modal-tabs" role="tablist">
+      <button type="button" class="modal-tab-btn active" data-modal-tab="payment">{{ icon('wallet', 15) }} Payment</button>
+      <button type="button" class="modal-tab-btn" data-modal-tab="transfer">{{ icon('swap', 15) }} Transfer</button>
+    </div>
+    <div class="modal-tab-panel active" data-modal-panel="payment">
+      <form method="post" action="/transactions/add" class="entry-form">
+        <div class="form-grid">
+          <div class="field"><label for="ar-merchant">Merchant *</label>
+            <input id="ar-merchant" name="merchant" type="text" placeholder="e.g. Tesco, Joe &amp; The Juice" required></div>
+          <div class="field"><label for="ar-amount">Amount (£) *</label>
+            <input id="ar-amount" name="amount" type="number" step="any" min="0" placeholder="0.00" required></div>
+          <div class="field"><label for="ar-date">Date</label>
+            <input id="ar-date" name="tx_date" type="date" value="{{ today }}"></div>
+          <div class="field"><label for="ar-category">Category</label>
+            <select id="ar-category" name="category">
+              {% for c in tx_categories %}<option>{{ c }}</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="ar-account">Paid from</label>
+            <select id="ar-account" name="account_id">
+              <option value="">Paid from…</option>
+              {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }}</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="ar-card">Card</label>
+            <input id="ar-card" name="payment_method" type="text" list="card-list" placeholder="e.g. Zilch">
+            <datalist id="card-list">
+              {% for m in payment_methods %}<option value="{{ m }}">{% endfor %}
+            </datalist></div>
+          <div class="field"><label for="ar-path">Path</label>
+            <input id="ar-path" name="payment_path" type="text" placeholder="e.g. Zilch → PayPal+ → Revolut Savings"></div>
+          <div class="field"><label for="ar-rate">Cashback / rewards %</label>
+            <input id="ar-rate" name="reward_rate" type="number" step="any" min="0" placeholder="e.g. 2"></div>
+          <div class="field wide"><label for="ar-note">Note</label>
+            <input id="ar-note" name="note" type="text" placeholder="Optional"></div>
+        </div>
+        <button class="btn primary" type="submit">{{ icon('plus', 15) }} Add payment</button>
+      </form>
+    </div>
+    <div class="modal-tab-panel" data-modal-panel="transfer">
+      <form method="post" action="/transfers/add" class="entry-form">
+        <div class="form-grid">
+          <div class="field"><label for="ar-from">From *</label>
+            <select id="ar-from" name="from_account_id" required>
+              <option value="">From…</option>
+              {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }} ({{ fmt_money(a['balance']) }})</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="ar-to">To *</label>
+            <select id="ar-to" name="to_account_id" required>
+              <option value="">To…</option>
+              {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }}</option>{% endfor %}
+            </select></div>
+          <div class="field"><label for="ar-tamount">Amount (£) *</label>
+            <input id="ar-tamount" name="amount" type="number" step="any" min="0" placeholder="0.00" required></div>
+          <div class="field"><label for="ar-tdate">Date</label>
+            <input id="ar-tdate" name="transfer_date" type="date" value="{{ today }}"></div>
+          <div class="field wide"><label for="ar-tnote">Note</label>
+            <input id="ar-tnote" name="note" type="text" placeholder="Optional"></div>
+        </div>
+        <button class="btn primary" type="submit">{{ icon('swap', 15) }} Transfer</button>
+      </form>
+    </div>
+  </div>
+</div>
+
+{# Settings: one pop-up, sub-panels grouped by page. Every page has a
+   gear shortcut that opens straight to its own panel. #}
+<div class="modal-overlay" id="modal-settings" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-label="Settings">
+    <div class="modal-head">
+      <div><h3>Settings</h3><p>Everything adjustable, grouped by page.</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form method="post" action="/settings">
+      <input type="hidden" name="tab" id="settings-tab" value="finance">
+      <div class="settings-layout">
+        <nav class="settings-nav" aria-label="Settings pages">
+          <button type="button" data-settings-panel="overview">{{ icon('grid', 15) }} Overview</button>
+          <button type="button" data-settings-panel="calories">{{ icon('flame', 15) }} Calories</button>
+          <button type="button" data-settings-panel="finance">{{ icon('wallet', 15) }} Finance</button>
+          <button type="button" data-settings-panel="groceries">{{ icon('basket', 15) }} Groceries</button>
+          <button type="button" data-settings-panel="work">{{ icon('clock', 15) }} Work</button>
+          <button type="button" data-settings-panel="agents">{{ icon('bot', 15) }} Agents</button>
+          <button type="button" data-settings-panel="uploads">{{ icon('upload', 15) }} Uploads</button>
+        </nav>
+        <div>
+          <div class="settings-panel" data-settings-panel="overview">
+            <h4>Overview</h4>
+            <p class="panel-sub">What the front page shows for money.</p>
+            <div class="form-grid">
+              <div class="field"><label for="set-budget">Monthly budget (£)</label>
+                <input id="set-budget" name="monthly_budget" type="number" step="any" min="0"
+                       value="{{ budget if budget is not none else '' }}" placeholder="Not set"></div>
+            </div>
+          </div>
+          <div class="settings-panel" data-settings-panel="calories">
+            <h4>Calories</h4>
+            <p class="panel-sub">Daily target shown next to each day's total.</p>
+            <div class="form-grid">
+              <div class="field"><label for="set-target">Daily calorie target (kcal)</label>
+                <input id="set-target" name="daily_calorie_target" type="number" step="any" min="0"
+                       value="{{ target if target is not none else '' }}" placeholder="Not set"></div>
+            </div>
+          </div>
+          <div class="settings-panel" data-settings-panel="finance">
+            <h4>Finance</h4>
+            <p class="panel-sub">Monthly category budgets and the salary date the budget periods anchor to.</p>
+            <div class="form-grid">
+              <div class="field"><label for="set-anchor">Salary date (day of month)</label>
+                <input id="set-anchor" name="budget_anchor_day" type="number" step="1" min="1" max="28"
+                       value="{{ budgets_sum['anchor_day'] if budgets_sum.get('anchor_day') else 28 }}"></div>
+              {% for c in tx_categories %}
+              <div class="field"><label for="set-b-{{ loop.index }}">Budget — {{ c }} (£)</label>
+                <input id="set-b-{{ loop.index }}" name="budget_{{ c }}" type="number" step="any" min="0"
+                       value="{{ cat_budgets.get(c) if cat_budgets.get(c) is not none else '' }}" placeholder="—"></div>
+              {% endfor %}
+            </div>
+            <p class="panel-sub" style="margin-top:14px">Daily budget targets (£2.50 Personal, £5.00 Combined) and bill amounts are edited from their own cards on the Finance tab — use the Edit button on each card.</p>
+          </div>
+          <div class="settings-panel" data-settings-panel="groceries">
+            <h4>Groceries</h4>
+            <p class="panel-sub">Nothing to set here — expiry reminders run every morning at 08:30 and only message you when something is expiring.</p>
+            <div class="settings-note">Groceries are added from the Groceries tab, or by sending JARVIS a photo of a shopping trip.</div>
+          </div>
+          <div class="settings-panel" data-settings-panel="work">
+            <h4>Work</h4>
+            <p class="panel-sub">Your contract hours — the week-by-week cards compare against this.</p>
+            <div class="form-grid">
+              <div class="field"><label for="set-contract">Contract hours per week</label>
+                <input id="set-contract" name="contract_hours_per_week" type="number" step="any" min="0"
+                       value="{{ contract_hours }}"></div>
+            </div>
+          </div>
+          <div class="settings-panel" data-settings-panel="agents">
+            <h4>Agents</h4>
+            <p class="panel-sub">Nothing to set here — FRIDAY's checks, the queue and the task inbox run on their own timers.</p>
+            <div class="settings-note">FRIDAY checks the server every 5 minutes, the upload queue every 2 minutes, and her task inbox every minute.</div>
+          </div>
+          <div class="settings-panel" data-settings-panel="uploads">
+            <h4>Uploads</h4>
+            <p class="panel-sub">Nothing to set here — photos you upload are analysed by FRIDAY with the vision model on the server.</p>
+            <div class="settings-note">Up to 10 photos per upload, JPG / PNG / WebP / GIF. FRIDAY flags anything she is unsure about for a human look instead of guessing.</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" type="button" data-close-modal>Cancel</button>
+        <button class="btn primary" type="submit">Save settings</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+{# Add calorie entry #}
+<div class="modal-overlay" id="modal-add-entry" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-label="Add calorie entry">
+    <div class="modal-head">
+      <div><h3>Add entry</h3><p>Time eaten only — no order numbers.</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    {% set entry = {} %}
+    {% set action = '/calories/add' %}
+    {% set submit_label = 'Add entry' %}
+    {% include 'entry_form.html' with context %}
+  </div>
+</div>
+
+{# Add grocery item #}
+<div class="modal-overlay" id="modal-add-grocery" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add grocery item">
+    <div class="modal-head">
+      <div><h3>Add grocery item</h3><p>Track what you bought and when it expires.</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form method="post" action="/groceries/add" class="entry-form">
+      <div class="form-grid">
+        <div class="field"><label for="g-name">Item *</label>
+          <input id="g-name" name="name" type="text" placeholder="e.g. Chicken breasts" required></div>
+        <div class="field"><label for="g-qty">Quantity</label>
+          <input id="g-qty" name="quantity" type="number" step="any" min="0" placeholder="1"></div>
+        <div class="field"><label for="g-unit">Unit</label>
+          <input id="g-unit" name="unit" type="text" placeholder="pack, g, kg, bottle…"></div>
+        <div class="field"><label for="g-store">Store / place</label>
+          <input id="g-store" name="store" type="text" placeholder="e.g. Tesco, Aldi"></div>
+        <div class="field"><label for="g-price">Price (£)</label>
+          <input id="g-price" name="price" type="number" step="any" min="0" placeholder="—"></div>
+        <div class="field"><label for="g-expiry">Expiry date</label>
+          <input id="g-expiry" name="expiry_date" type="date"></div>
+        <div class="field"><label for="g-storage">Storage</label>
+          <select id="g-storage" name="storage">
+            <option value="">—</option>
+            {% for s in grocery_storage %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="g-purchase">Linked purchase (shopping trip)</label>
+          <select id="g-purchase" name="purchase_id">
+            <option value="">No linked purchase</option>
+            {% for t in transactions %}
+            <option value="{{ t['id'] }}">{{ t['tx_date'] }} — {{ t['merchant'] }} · {{ fmt_money(t['amount']) }}</option>
+            {% endfor %}
+          </select></div>
+        <div class="field wide"><label for="g-notes">Notes</label>
+          <input id="g-notes" name="notes" type="text" placeholder="Optional"></div>
+      </div>
+      <button class="btn primary" type="submit">{{ icon('plus', 15) }} Add item</button>
+    </form>
+  </div>
+</div>
+
+{# Add work day #}
+<div class="modal-overlay" id="modal-add-workday" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add work day">
+    <div class="modal-head">
+      <div><h3>Add work day</h3><p>Shifts default to 09:00–17:30 with a 1-hour break.</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    {% set action = '/work-days/add' %}
+    {% set day = {} %}
+    {% set submit_label = 'Add work day' %}
+    {% set date_editable = true %}
+    {% include 'workday_form.html' with context %}
+  </div>
+</div>
+
+{# Add payslip #}
+<div class="modal-overlay" id="modal-add-payslip" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Add payslip">
+    <div class="modal-head">
+      <div><h3>Add payslip</h3><p>Payslips arrive on the 28th of every month.</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    {% set action = '/payslips/add' %}
+    {% set slip = {} %}
+    {% set submit_label = 'Add payslip' %}
+    {% include 'payslip_form.html' with context %}
+  </div>
+</div>
+
+{# Upload photos #}
+<div class="modal-overlay" id="modal-upload" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Upload photos">
+    <div class="modal-head">
+      <div><h3>Upload photos</h3><p>FRIDAY analyses them — food, groceries or receipts.</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form id="upload-form" enctype="multipart/form-data" class="entry-form">
+      <div class="form-grid">
+        <div class="field wide"><label for="up-images">Photos * (up to 10 images)</label>
+          <input id="up-images" name="images" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple required>
+          <div class="file-hint">JPG, PNG, WebP or GIF. Several photos of the same shop or meal are fine — FRIDAY reads them together.</div></div>
+        <div class="field wide"><label for="up-desc">Description</label>
+          <textarea id="up-desc" name="description" rows="2" placeholder="e.g. Weekly shop at Tesco — or: lunch, cheeseburger, 840 kcal"></textarea></div>
+        <div class="field"><label for="up-kind">What is it?</label>
+          <select id="up-kind" name="kind">
+            <option value="auto" selected>Auto — let FRIDAY decide</option>
+            {% for k in upload_kinds %}{% if k != 'auto' %}<option value="{{ k }}">{{ k }}</option>{% endif %}{% endfor %}
+          </select></div>
+      </div>
+      <button class="btn primary" type="submit" style="margin-top:16px">{{ icon('upload', 15) }} Upload for FRIDAY</button>
+      <div id="upload-error" class="error upload-error"></div>
+    </form>
+  </div>
+</div>
+
+{# Edit a daily budget (Finance tab cards) #}
+{% for b in budgets_sum['budgets'] %}
+<div class="modal-overlay" id="modal-budget-{{ b['id'] }}" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Edit {{ b['name'] }}">
+    <div class="modal-head">
+      <div><h3>Edit {{ b['name'] }}</h3><p>{{ b['categories'] | join(', ') }} · {{ period_label }}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form method="post" action="/budgets/{{ b['id'] }}" class="entry-form">
+      <div class="form-grid">
+        <div class="field"><label for="bd-target-{{ b['id'] }}">Daily target (£)</label>
+          <input id="bd-target-{{ b['id'] }}" name="daily_target" type="number" step="any" min="0"
+                 value="{{ b['daily_target'] if b['daily_target'] is not none else '' }}"></div>
+        <div class="field wide"><label for="bd-notes-{{ b['id'] }}">Notes</label>
+          <input id="bd-notes-{{ b['id'] }}" name="notes" type="text" value="{{ b['notes'] or '' }}"></div>
+      </div>
+      <button class="btn primary" type="submit">Save budget</button>
+    </form>
+  </div>
+</div>
+{% endfor %}
+
+{# Edit a bill amount (Finance tab cards) #}
+{% for b in bills %}
+<div class="modal-overlay" id="modal-bill-{{ b['id'] }}" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Edit {{ b['name'] }}">
+    <div class="modal-head">
+      <div><h3>Edit {{ b['name'] }}</h3><p>Due {{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }} of every month{% if b['payee'] %} · {{ b['payee'] }}{% endif %}</p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <form method="post" action="/bills/{{ b['id'] }}?tab=finance" class="entry-form">
+      <div class="form-grid">
+        <div class="field"><label for="bl-amount-{{ b['id'] }}">Amount (£)</label>
+          <input id="bl-amount-{{ b['id'] }}" name="amount" type="number" step="any" min="0"
+                 value="{{ b['amount'] if b['amount'] is not none else '' }}" placeholder="Not set"></div>
+      </div>
+      <button class="btn primary" type="submit">Save bill</button>
+    </form>
+  </div>
+</div>
+{% endfor %}
+
 <script>
+  // ---- Modals (Add record, Settings, edit panels, add forms) ----
+  function openModal(id) {
+    var m = document.getElementById(id);
+    if (!m) return;
+    m.hidden = false;
+    document.body.style.overflow = 'hidden';
+    var f = m.querySelector('input:not([type="hidden"]), select, textarea');
+    if (f) { try { f.focus({ preventScroll: true }); } catch (e) { f.focus(); } }
+  }
+  function closeModal(m) {
+    if (!m) return;
+    m.hidden = true;
+    if (!document.querySelector('.modal-overlay:not([hidden])')) {
+      document.body.style.overflow = '';
+    }
+  }
+  document.querySelectorAll('[data-open-modal]').forEach(function (btn) {
+    btn.addEventListener('click', function () { openModal(btn.dataset.openModal); });
+  });
+  document.querySelectorAll('[data-close-modal]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      closeModal(btn.closest('.modal-overlay'));
+    });
+  });
+  document.querySelectorAll('.modal-overlay').forEach(function (ov) {
+    ov.addEventListener('click', function (ev) {
+      if (ev.target === ov) closeModal(ov);
+    });
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      document.querySelectorAll('.modal-overlay:not([hidden])').forEach(closeModal);
+    }
+  });
+  // Add-record modal tabs: Payment | Transfer
+  document.querySelectorAll('[data-modal-tab]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var modal = btn.closest('.modal');
+      modal.querySelectorAll('[data-modal-tab]').forEach(function (b) {
+        b.classList.toggle('active', b === btn);
+      });
+      modal.querySelectorAll('[data-modal-panel]').forEach(function (p) {
+        p.classList.toggle('active', p.dataset.modalPanel === btn.dataset.modalTab);
+      });
+    });
+  });
+  // Settings pop-up: one modal, sub-panels grouped by page. Each page's
+  // gear button opens straight to its own panel.
+  var settingsModal = document.getElementById('modal-settings');
+  var settingsTabField = document.getElementById('settings-tab');
+  function showSettingsPanel(name) {
+    if (!settingsModal) return;
+    settingsModal.querySelectorAll('.settings-nav button').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.settingsPanel === name);
+    });
+    settingsModal.querySelectorAll('.settings-panel').forEach(function (p) {
+      p.classList.toggle('active', p.dataset.settingsPanel === name);
+    });
+    if (settingsTabField) settingsTabField.value = name;
+  }
+  document.querySelectorAll('[data-open-settings]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      showSettingsPanel(btn.dataset.openSettings || 'overview');
+      openModal('modal-settings');
+    });
+  });
+  settingsModal && settingsModal.querySelectorAll('.settings-nav button').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      showSettingsPanel(btn.dataset.settingsPanel);
+    });
+  });
+  showSettingsPanel('overview');
+
   // Theme toggle (light / dark, remembered)
   var themeBtn = document.getElementById('theme-toggle');
   if (themeBtn) {
