@@ -1,8 +1,8 @@
 # Dashboard — self-hosted calories + finance + groceries + work tracker
 
-A single-container web app. One page, six tabs: **Overview**,
-**Calories**, **Finance**, **Groceries**, **Agents**, **Uploads**. Data lives in a SQLite file on
-the VPS only.
+A single-container web app. One page, seven tabs: **Overview**,
+**Calories**, **Finance**, **Groceries**, **Work**, **Agents**, **Uploads**.
+Data lives in a SQLite file on the VPS only.
 
 ## Stack
 
@@ -14,7 +14,7 @@ the VPS only.
   with a small amount of vanilla JS (tab switching, live search, theme
   toggle). Inline SVG icons only, so it works offline on the VPS.
 
-## Data model (v5)
+## Data model (v6)
 
 - **calorie_entries** — food eaten. `purchase_id` (nullable FK to
   `transactions`) links the food to the purchase that bought it: buy a
@@ -23,6 +23,35 @@ the VPS only.
   transaction shows the food eaten from it.
 - **transactions** — money out. Category `Groceries` marks a shopping trip;
   grocery items and calorie entries link back to it via `purchase_id`.
+  `account_id` (nullable FK to `accounts`, v6) records which account paid;
+  creating a transaction with a known `account_id` deducts its amount
+  from that account's balance (a negative amount adds). The TEXT `account`
+  column is kept as the human label alongside it. Deleting a transaction
+  gives the money back to the account that paid.
+- **accounts** — one row per place money lives: `name` (UNIQUE), `type`
+  (`main` / `savings` / `credit` / `linked` / `wallet`), `balance`,
+  `currency` (default GBP), `notes`. Seeded with Wenura's real balances
+  as of 2026-11-30 — he consolidated everything into the one Savings
+  pot that evening (£2,195.71 = £120.72 old pots + £2,074.42 Lloyds +
+  £0.28 main + £0.29 joint), so every other account seeds at £0.00
+  except PayPal (£1.54). Seeded balances are already post-spend —
+  existing transactions are never deducted again.
+- **budgets** — one row per daily budget: `name` (UNIQUE), `categories`
+  (comma-separated transaction categories), `daily_target` (£/day),
+  `pot_account_id` (nullable FK to `accounts` — the savings pot the
+  money comes from), `rollover_account_id` (nullable FK — where unspent
+  daily budget rolls over to), `period_start` / `period_end`. Seeded:
+  Personal Budget (£2.50/day on "Work food", pot Revolut Personal
+  Budget) and Combined Budget (£5.00/day on "Groceries,Eating out,
+  Takeaway", pot Revolut Combined Budget, rollover Revolut Combined
+  Extra), first period 2026-11-30 → 2026-12-27.
+- **transfers** — money moved between accounts (pot → main before paying
+  by card): `from_account_id`, `to_account_id`, `amount`,
+  `transfer_date`, `note`. Creating one updates both balances
+  atomically; the from-account must hold at least the amount. Starts
+  empty — the planned top-ups (£67.50 Savings → Personal Budget,
+  £135.00 Savings → Combined Budget) are recorded through the form/API,
+  not pre-applied.
 - **grocery_items** — individual grocery items: `name`, `quantity`, `unit`,
   `purchase_id` (the shopping trip), `store`, `price`, `expiry_date`,
   `storage` (fridge / freezer / cupboard / pantry / other), `status`
@@ -42,7 +71,9 @@ the VPS only.
   (first one due 28 Dec 2026).
 - **settings** — `daily_calorie_target`, `monthly_budget`,
   `category_budgets` (JSON), `contract_hours_per_week` (37.5 — the
-  hours target the Work tab measures weeks against).
+  hours target the Work tab measures weeks against),
+  `budget_anchor_day` (28 — salary date), `budget_period_start`
+  (`2026-11-30`) and `budget_period_end` (`2026-12-27`).
 - **bills** — recurring bills (Rent / Council Tax) with due day + amount.
 - **agents** — the personified-agent roster (JARVIS / EDITH / FRIDAY /
   DUM-E / U): `role`, `host`, `status` (`online` / `working` / `standby` /
@@ -110,6 +141,54 @@ due 28 Dec 2026. The tab shows the empty state "No payslip yet — first
 one due 28 Dec. Add it when it arrives." until one is added. One
 payslip per month (`pay_month` UNIQUE — a duplicate gets 400).
 
+## Budgets + balances (v6)
+
+The **Finance** tab now holds Wenura's money system: balances, daily
+budgets, and transfers — not just the transaction list.
+
+**The flow.** He transfers from the relevant savings pot to his main
+account BEFORE paying by card, so every transaction records which
+account paid for it (`account_id`, with the pot name shown as "Paid
+from"). Creating a transaction deducts its amount from that account;
+deleting one gives the money back.
+
+**Budget periods.** Periods are anchored to the salary date, the 28th
+(`budget_anchor_day` setting). The first period is a stub:
+**30 Nov → 27 Dec 2026 (28 days)** — he started budgeting on the 30th,
+so day 1 is 30 Nov. Later periods run 28th → 27th. The summary
+(`GET /api/budgets/summary`, optional `?today=YYYY-MM-DD` for testing)
+uses the budget row's stored period while today is inside it, then
+rolls to the anchor-day period containing today.
+
+**The two daily budgets.**
+- **Personal Budget — £2.50/day** on category `Work food` (his own food
+  at work). Pot: Revolut Personal Budget. No rollover.
+- **Combined Budget — £5.00/day** on `Groceries`, `Eating out`,
+  `Takeaway`. Pot: Revolut Combined Budget. **Rollover:** for each
+  completed day in the period (period start .. yesterday), unspent
+  budget rolls over — `max(0, £5.00 − spent that day)` summed across
+  completed days — into Revolut Combined Extra, guilt-free extra
+  spending that doesn't touch the budget.
+
+**Worked example (30 Nov 2026).** The dosa batter (£5.00, Groceries,
+transaction 7) is the first transaction of the period, so Combined
+reads £5.00 spent of £5.00 today, £0.00 left, rollover £0 (no completed
+day yet). The two top-ups he planned — £67.50 Savings → Personal
+Budget and £135.00 Savings → Combined Budget (27 days × £2.50 / £5.00
+for 1–27 Dec) — are recorded as transfers, leaving Savings at
+£1,993.21. Rent (£929, due 1 Dec) and council tax (£198, due 17 Dec)
+come out of Savings in the same period.
+
+**Balances.** Ten accounts, seeded with the consolidated balances of
+30 Nov 2026: Revolut Savings £2,195.71 holds everything; Revolut Main,
+Credit Budget, Personal Budget, Combined Budget, Combined Extra, Joint
+and Lloyds Bank all £0.00; PayPal £1.54; Aqua Credit Card £0.00
+(cleared 30 Nov). Balances are editable inline on the Finance tab and
+via `PATCH /api/accounts/<id>`; an account can only be deleted when no
+transaction or transfer references it (400 otherwise). Transfers need
+the from-account to hold at least the amount (400 otherwise) and the
+two accounts to differ.
+
 ## Agents
 
 Five personified agents share this app's DB + API as their brainboard
@@ -165,12 +244,13 @@ updates in place. Full design + deploy steps in
 |---|---|
 | `app.py` | The whole web app + JSON API |
 | `seed.py` | Imports `calories-log.xlsx` into the DB (openpyxl) |
-| `schema.sql` | Table definitions, shared by app + seed (v5 schema) |
+| `schema.sql` | Table definitions, shared by app + seed (v6 schema) |
 | `migrations/001_link_purchases_groceries.sql` | v1 → v2 migration (idempotent) |
 | `migrations/002_agents_queue.sql` | v2 → v3 migration: agents, agent_events, upload_queue (idempotent) |
 | `migrations/003_upload_queue_files.sql` | v3 → v4 migration: upload_queue description/files/result_summary columns (idempotent) |
 | `migrations/004_agent_talk.sql` | v3 → v4 migration: agent_messages + agent_tasks, agent_events reason/detail (idempotent) |
 | `migrations/005_work_tracking.sql` | v4 → v5 migration: work_days + payslips (idempotent) |
+| `migrations/006_budgets_balances.sql` | v5 → v6 migration: accounts + budgets + transfers, transactions.account_id (idempotent) |
 | `migrations/migrate.py` | Runner for the migrations (guards + verification) |
 | `docs/agents-design.md` | The five-agent design: roster, brainboard, FRIDAY, safety rules |
 | `agents/friday/` | FRIDAY service: `friday.py`, `Dockerfile`, `docker-compose.yml`, `requirements.txt` |
@@ -282,10 +362,16 @@ python app.py                               # http://127.0.0.1:8080
   purchase when set; search box filters entries; add / edit / delete, with
   a "Linked purchase" dropdown on the form. Time eaten only — no order
   number, no order time (per the user's rule).
-- **Finance** — add payments (merchant, amount, date, category, account:
-  Revolut Metal / Uber Money / Other), transaction list with delete; each
-  transaction shows the food eaten from it and the grocery items bought on
-  it; budgets by category, settings (daily calorie target, monthly budget,
+- **Finance** — **Balances** (all accounts grouped by type with a total
+  and an inline balance edit), **Budgets** for the current period
+  ("30 Nov – 27 Dec 2026 (salary 28th)": a card per budget with today
+  spent vs daily target, period spent, days left, and rollover due),
+  **Transfers** (a from → to form plus the recent list), **Add payment**
+  (merchant, amount, date, category, "Paid from" account dropdown),
+  the transaction list with a **Paid from** column and delete (deleting
+  gives the money back to the account that paid); each transaction
+  shows the food eaten from it and the grocery items bought on it;
+  budgets by category, settings (daily calorie target, monthly budget,
   per-category budgets), bills with editable amounts.
 - **Groceries** — add items (name, quantity, unit, store, price, expiry
   date, storage, linked shopping trip); list sorted soonest-expiry first,
@@ -324,7 +410,17 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `GET` | `/api/calories[?date=YYYY-MM-DD]` | List calorie entries (incl. `purchase_id`) |
 | `POST` | `/api/calories` | Add an entry (JSON; requires `entry_date`, `item`, `kcal`; any other column accepted, incl. `purchase_id` — rejected with 400 if the purchase does not exist) |
 | `GET` | `/api/transactions[?month=YYYY-MM]` | List transactions |
-| `POST` | `/api/transactions` | Add a transaction (JSON; requires `merchant`, `amount`; `date`, `category`, `account`, `note` optional) |
+| `POST` | `/api/transactions` | Add a transaction (JSON; requires `merchant`, `amount`; `date`, `category`, `account`, `note` optional; `account_id` optional — when given it must exist and the amount is deducted from that account's balance; the text `account` label is filled from the account's name when not supplied) |
+| `GET` | `/api/accounts` | List accounts (name, type, balance, currency) |
+| `POST` | `/api/accounts` | Add an account (JSON; requires `name`; `type` one of main/savings/credit/linked/wallet, `balance`, `currency`, `notes` optional; duplicate name → 400) |
+| `PATCH` | `/api/accounts/<id>` | Partial update (incl. `balance`); duplicate name or invalid type → 400 |
+| `DELETE` | `/api/accounts/<id>` | Delete — only when no transaction or transfer references the account (400 otherwise) |
+| `GET` | `/api/budgets` | List budgets |
+| `POST` | `/api/budgets` | Add a budget (JSON; requires `name`; `categories` comma-separated or a list, `daily_target`, `pot_account_id`, `rollover_account_id`, `period_start`, `period_end`, `notes` optional; unknown pot/rollover account or end before start → 400) |
+| `PATCH` | `/api/budgets/<id>` | Partial update (same validation as POST) |
+| `GET` | `/api/budgets/summary[?today=YYYY-MM-DD]` | Current-period budget state per budget: `daily_target`, `spent_today`, `spent_period`, `remaining_today`, `days_left`, `rollover_due` (null when the budget has no rollover account), plus the effective `period_start`/`period_end` |
+| `GET` | `/api/transfers` | List transfers, newest first (with from/to account names) |
+| `POST` | `/api/transfers` | Move money between accounts (JSON; requires `from_account_id`, `to_account_id`, `amount`; `transfer_date`, `note` optional; from ≠ to, amount > 0, from-balance ≥ amount, else 400; both balances update atomically) |
 | `GET` | `/api/groceries[?status=fresh\|used\|expired]` | List grocery items (each with `days_left`) |
 | `POST` | `/api/groceries` | Add a grocery item (JSON; requires `name`; `quantity`, `unit`, `purchase_id`, `store`, `price`, `expiry_date`, `storage`, `status`, `notes` optional) |
 | `PATCH` | `/api/groceries/<id>` | Partial update (incl. `status`) |
@@ -338,7 +434,7 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `GET` | `/api/payslips` | List payslips, newest month first |
 | `POST` | `/api/payslips` | Add a payslip (JSON; requires `pay_month`; all money fields optional; duplicate month → 400) |
 | `PATCH` | `/api/payslips/<id>` | Partial update (duplicate month → 400) |
-| `GET` | `/api/summary` | Day totals, latest day, spend this month, targets, bills, groceries (`fresh` count + `expiring` counts), grand totals |
+| `GET` | `/api/summary` | Day totals, latest day, spend this month, targets, bills, accounts (list + total), budgets (current-period summary), groceries (`fresh` count + `expiring` counts), grand totals |
 | `POST` | `/api/uploads` | Upload photos for the queue (session auth, multipart: `images` + `description` + `kind`; returns the created pending row) |
 | `GET` | `/api/queue[?status=]` | List queue items, newest first (with `files` + `file_urls`) |
 | `GET` | `/api/queue/pending` | `{"pending": N}` |
@@ -543,7 +639,68 @@ this VM and there is no GPU. Build the image on the VPS at deploy
 time (rebuild the container before running the migration — the code
 is baked into the image).
 
-## Notes / known limits (v5)
+## Verified locally (2026-11-30, this VM — v6 / budgets + balances)
+
+Full suite: **86 checks, all passing** (`tests/test_budgets.py`, test DBs
+only in `/tmp`, nothing left running). Regression re-run: phase 2 suite
+**85/85 passing**, phase 3 suite **95/95 passing**, work suite **58/58
+passing** (the phase-2/phase-3/work suites' migration assertions were
+updated to expect user_version 6 and 7 settings, plus a 10-accounts /
+2-budgets check in each).
+
+- **Migration (v5 → v6):** built a v5-shaped DB (v6 schema minus the
+  v6 objects, user_version 5, 2 calorie entries, 10 transactions incl.
+  the 6 December tickets + the dosa + 3 budget-math rows, 1 grocery
+  item, 5 agents, 10 work days, bills Rent £929 / Council Tax £198),
+  ran `migrations/migrate.py` — user_version 6, all existing counts
+  preserved, bills amounts untouched, 10 accounts seeded with the
+  consolidated balances (Savings £2,195.71, every other account £0.00
+  except PayPal £1.54), 2 budgets seeded (Personal £2.50/day on Work
+  food, pot Personal; Combined £5.00/day on Groceries/Eating out/
+  Takeaway, pot Combined, rollover Combined Extra), 0 transfers
+  (the planned top-ups are NOT pre-applied), 3 budget settings
+  (anchor 28, 2026-11-30 → 2026-12-27), `transactions.account_id`
+  column added with all existing rows NULL; second run is a clean
+  no-op.
+- **Period math:** anchor period for 30 Nov is 28 Nov → 27 Dec; for
+  28 Dec it is 28 Dec → 27 Jan; the stored stub period (30 Nov →
+  27 Dec) wins while today is inside it and rolls to the anchor period
+  once it ends.
+- **Summary math:** the dosa case — Combined today £5.00 of £5.00,
+  £0.00 left, 27 days left, rollover £0.00; Personal today £2.00 of
+  £2.50, £0.50 left, no rollover account. A 3 Dec view: Combined
+  period £10.00 (5+2+3), rollover £5.00 (£0 on 30 Nov + £3 on 1 Dec +
+  £2 on 2 Dec), today £0.00, 24 days left.
+- **Accounts API:** no key → 401; POST → 201; duplicate name → 400;
+  invalid type → 400; missing name → 400; PATCH balance; PATCH invalid
+  type → 400; PATCH missing id → 404; DELETE referenced → 400,
+  unreferenced → 200, missing → 404.
+- **Transfers API:** the two planned top-ups posted live — £67.50
+  Savings → Personal Budget (Savings £2,128.21, Personal £67.50) and
+  £135.00 Savings → Combined Budget (Savings £1,993.21, Combined
+  £135.00); from == to, zero, negative, empty-pot (insufficient
+  balance) and unknown-account transfers all → 400; the list shows
+  both with from/to names.
+- **Transactions + accounts:** POST with `account_id` → 201, the text
+  label filled from the account name, Savings deducted £1,993.21 →
+  £1,991.71; unknown `account_id` → 400; no `account_id` → no balance
+  change. `/api/summary` carries the accounts block (total £2,197.25)
+  and the budgets block.
+- **Finance tab render:** `/dashboard?tab=finance` 200 with the
+  balances table (grouped by type, total, inline balance edit), the
+  budget cards with the "30 Nov – 27 Dec 2026 (salary 28th)" label,
+  the transfer form, the "Paid from" column and the account dropdown;
+  the web transfer form moves money (£5.00 Combined → Main), the web
+  add-transaction form deducts from the chosen pot (Personal £67.50 →
+  £65.50, shown as paid from Revolut Personal Budget), the web delete
+  refunds it (£65.50 → £67.50), and the web balance edit stores.
+
+**Not tested here:** the Docker build — Docker is not installed on
+this VM and there is no GPU. Build the image on the VPS at deploy
+time (rebuild the container before running the migration — the code
+is baked into the image).
+
+## Notes / known limits (v6)
 
 - No 2FA — single password + Tailscale-only access is the boundary.
   (Tailscale is the network-level gate; the password is the app-level gate.)
@@ -567,3 +724,12 @@ is baked into the image).
   Transport defaults are by date (future → `not_covered`, past →
   `unknown`); 25 Nov 2026 stays `unknown` because no ticket record
   exists for it — never invent one.
+- Budgets: periods anchor to the salary date (the 28th) via the
+  `budget_anchor_day` setting; the first period is the 30 Nov → 27 Dec
+  2026 stub. Rollover counts completed days only (period start ..
+  yesterday) — today never rolls over. A transaction posted with an
+  `account_id` deducts immediately, with no balance check (only
+  transfers check the from-balance); deleting the transaction refunds
+  it. Seeded balances are already post-spend, so the migration never
+  re-deducts existing transactions — and the planned pot top-ups are
+  recorded as transfers, never baked into the seed.

@@ -9,12 +9,28 @@ Agents / Uploads), SQLite.
   which use the logged-in session (browser forms / live poller).
 - No secrets in code: everything sensitive comes from env vars.
 
-Data model (v5):
+Data model (v6):
 - calorie_entries: food eaten, optionally linked to the purchase that
   bought it via purchase_id -> transactions(id) (buy a burger, eat it).
 - transactions: money out (purchases, bills...). A transaction can be
   linked from calorie entries (food eaten from it) and grocery items
-  (items bought on that shopping trip).
+  (items bought on that shopping trip). account_id (nullable FK to
+  accounts) records which account paid; creating a transaction with a
+  known account_id deducts its amount from that account's balance.
+  The TEXT account column is kept as the human label alongside it.
+- accounts: one row per place money lives (Revolut Main, the savings
+  pots, Lloyds Bank, PayPal, Aqua Credit Card...): name, type
+  (main / savings / credit / linked / wallet), balance, currency.
+- budgets: daily budgets against transaction categories: name,
+  categories (comma-separated), daily_target, pot_account_id (the
+  savings pot the money comes from), rollover_account_id (where
+  unspent daily budget rolls over to), period_start / period_end.
+  Budget periods are anchored to the salary date, the 28th
+  (settings budget_anchor_day); the first period is
+  2026-11-30 -> 2026-12-27, later ones run 28th -> 27th.
+- transfers: money moved between accounts (pot -> main before paying
+  by card): from_account_id, to_account_id, amount, transfer_date,
+  note. Creating one updates both balances atomically.
 - grocery_items: individual grocery items with expiry_date + status
   (fresh / used / expired), optionally linked to a shopping transaction.
 - work_days: one row per day worked — date, start/end, break minutes,
@@ -46,7 +62,7 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from flask import (
     Flask, g, jsonify, redirect, render_template, request,
@@ -152,6 +168,41 @@ def init_db():
             conn.execute(
                 "INSERT OR IGNORE INTO agents (name, role, host, status, current_task) "
                 "VALUES (?,?,?,?,?)", (name, role, host, status, task))
+        # seed the accounts + daily budgets if missing (never overwrites
+        # live rows — a balance may already have moved since seeding).
+        # A DB without the v6 tables (pre-migration) just skips this.
+        try:
+            for name, type_, balance, notes in ACCOUNT_SEED:
+                conn.execute(
+                    "INSERT OR IGNORE INTO accounts (name, type, balance, notes) "
+                    "VALUES (?,?,?,?)", (name, type_, balance, notes))
+            for name, categories, daily, pot, rollover, start, end, notes \
+                    in BUDGET_SEED:
+                pot_id = None
+                if pot:
+                    row = conn.execute(
+                        "SELECT id FROM accounts WHERE name = ?",
+                        (pot,)).fetchone()
+                    pot_id = row[0] if row else None
+                roll_id = None
+                if rollover:
+                    row = conn.execute(
+                        "SELECT id FROM accounts WHERE name = ?",
+                        (rollover,)).fetchone()
+                    roll_id = row[0] if row else None
+                conn.execute(
+                    "INSERT OR IGNORE INTO budgets "
+                    "(name, categories, daily_target, pot_account_id, "
+                    " rollover_account_id, period_start, period_end, notes) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (name, categories, daily, pot_id, roll_id, start, end,
+                     notes))
+            for key, value in BUDGET_SETTINGS:
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                    (key, value))
+        except sqlite3.Error:
+            pass  # pre-v6 DB: tables appear with the migration instead
         conn.commit()
     finally:
         conn.close()
@@ -279,10 +330,65 @@ TASK_STATUSES = ("pending", "working", "done", "declined")
 # reply = FRIDAY answering a task; answer = answering a question.
 MESSAGE_KINDS = ("handoff", "note", "question", "answer", "reply")
 
-TX_CATEGORIES = ["Food & Drink", "Takeaway", "Groceries", "Transport",
-                 "Shopping", "Entertainment", "Bills", "Rent", "Council Tax",
-                 "Other"]
-TX_ACCOUNTS = ["Revolut Metal", "Uber Money", "Other"]
+TX_CATEGORIES = ["Transport", "Groceries", "Eating out", "Takeaway",
+                 "Work food", "Bills", "Shopping", "Other"]
+
+# Budgets + balances (v6). Wenura's money system: he transfers from the
+# relevant savings pot to his main account BEFORE paying by card, so
+# every transaction records which account paid for it. Budget periods
+# are anchored to the salary date (the 28th); the first period starts
+# 2026-11-30 (the day he started budgeting) and runs to 2026-12-27.
+# Seeded balances are as of 2026-11-30, after that day's spending —
+# he consolidated everything into the one Savings pot that evening
+# (2195.71 = 120.72 old pots + 2074.42 Lloyds + 0.28 main + 0.29
+# joint), so every other account seeds at 0.00 except PayPal 1.54.
+# Existing transactions are never deducted again, and the planned
+# top-ups (£67.50 Savings -> Personal Budget, £135.00 Savings ->
+# Combined Budget) are NOT pre-applied — he records them himself via
+# the Transfers form once this is live.
+ACCOUNT_TYPES = ("main", "savings", "credit", "linked", "wallet")
+ACCOUNT_TYPE_LABELS = {
+    "main": "Main accounts",
+    "savings": "Savings pots",
+    "credit": "Credit cards",
+    "linked": "Linked bank accounts",
+    "wallet": "Wallets",
+}
+ACCOUNT_SEED = [
+    ("Revolut Main", "main", 0.00,
+     "Main account — money is moved here from a pot before paying by card"),
+    ("Revolut Credit Budget", "savings", 0.00,
+     "Money set aside to pay back the credit card"),
+    ("Revolut Personal Budget", "savings", 0.00,
+     "Own food at work, £2.50/day"),
+    ("Revolut Savings", "savings", 2195.71,
+     "Council tax, rent and leftover shopping money — everything "
+     "consolidated here 30 Nov 2026"),
+    ("Revolut Combined Budget", "savings", 0.00,
+     "Groceries, restaurants and online food orders, £5/day"),
+    ("Revolut Combined Extra", "savings", 0.00,
+     "Rollover of unspent Combined daily budget — guilt-free extra spending"),
+    ("Revolut Joint", "main", 0.00,
+     "Shared joint account — emptied into Revolut Savings 30 Nov 2026"),
+    ("Lloyds Bank", "linked", 0.00,
+     "Linked bank account — emptied into Revolut Savings 30 Nov 2026"),
+    ("PayPal", "wallet", 1.54, "PayPal balance"),
+    ("Aqua Credit Card", "credit", 0.00,
+     "Credit card — balance cleared 30 Nov 2026"),
+]
+BUDGET_SEED = [
+    ("Personal Budget", "Work food", 2.50, "Revolut Personal Budget", None,
+     "2026-11-30", "2026-12-27", "Own food at work"),
+    ("Combined Budget", "Groceries,Eating out,Takeaway", 5.00,
+     "Revolut Combined Budget", "Revolut Combined Extra",
+     "2026-11-30", "2026-12-27",
+     "Groceries, restaurants and online food orders"),
+]
+BUDGET_SETTINGS = [
+    ("budget_anchor_day", "28"),
+    ("budget_period_start", "2026-11-30"),
+    ("budget_period_end", "2026-12-27"),
+]
 
 # Upload queue (see docs/agents-design.md — phase 2). kind is what the
 # uploader says the photos are; "auto" lets FRIDAY decide from the images.
@@ -431,6 +537,227 @@ def month_spend(db, year_month=None):
         "SELECT COALESCE(SUM(amount),0) AS total, COUNT(*) AS n FROM transactions "
         "WHERE substr(tx_date,1,7) = ?", (year_month,)).fetchone()
     return {"month": year_month, "total": row["total"], "count": row["n"]}
+
+
+# ---------------------------------------------------------------- budgets + balances (v6)
+
+def account_exists(db, account_id):
+    if account_id is None:
+        return True
+    return db.execute("SELECT 1 FROM accounts WHERE id = ?",
+                      (account_id,)).fetchone() is not None
+
+
+def budget_anchor_day(db):
+    """Salary date the budget periods anchor to; 28 when missing/blank."""
+    value = as_int(get_setting(db, "budget_anchor_day"))
+    return value if value and 1 <= value <= 28 else 28
+
+
+def _add_months(year, month, delta):
+    """(year, month) shifted by delta months."""
+    idx = (year * 12 + (month - 1)) + delta
+    return idx // 12, idx % 12 + 1
+
+
+def anchor_period(today, anchor_day=28):
+    """The budget period containing today, anchored to the salary date:
+    it runs from the anchor day of one month to the day before it next
+    month (28th -> 27th)."""
+    if today.day >= anchor_day:
+        start = date(today.year, today.month, anchor_day)
+        y, m = _add_months(today.year, today.month, 1)
+        end = date(y, m, anchor_day) - timedelta(days=1)
+    else:
+        end = date(today.year, today.month, anchor_day) - timedelta(days=1)
+        y, m = _add_months(today.year, today.month, -1)
+        start = date(y, m, anchor_day)
+    return start, end
+
+
+def budget_period_for(row, today, anchor_day=28):
+    """The effective period for one budget row on a given day: the
+    row's stored period while today is inside it (the first period is
+    a stub starting 2026-11-30, not the 28th), otherwise the
+    anchor-day period containing today."""
+    try:
+        start = datetime.strptime(row["period_start"], "%Y-%m-%d").date()
+        end = datetime.strptime(row["period_end"], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        start = end = None
+    if start and end and start <= today <= end:
+        return start, end
+    return anchor_period(today, anchor_day)
+
+
+def budget_summary(db, today=None):
+    """Daily-budget state for the current period, per budget.
+
+    Returns {"today", "anchor_day", "period_start", "period_end",
+    "budgets": [...]} where each budget carries daily_target,
+    spent_today / spent_period (by transaction category),
+    remaining_today, days_left (full days after today until the period
+    ends), and rollover_due — for completed days in the period
+    (period start .. yesterday), the sum of max(0, daily_target -
+    spent that day); None when the budget has no rollover account.
+    On a DB without the v6 tables returns an empty summary instead
+    of raising.
+    """
+    today = today or datetime.now().date()
+    anchor = budget_anchor_day(db)
+    empty = {"today": today.strftime("%Y-%m-%d"), "anchor_day": anchor,
+             "period_start": None, "period_end": None, "budgets": []}
+    try:
+        rows = db.execute("SELECT * FROM budgets ORDER BY id").fetchall()
+        accounts = {r["id"]: dict(r) for r in db.execute(
+            "SELECT * FROM accounts").fetchall()}
+    except sqlite3.Error:
+        return empty
+    out = []
+    for row in rows:
+        start, end = budget_period_for(row, today, anchor)
+        categories = [c.strip() for c in
+                      (row["categories"] or "").split(",") if c.strip()]
+        daily = row["daily_target"]
+        spent_today = spent_period = 0.0
+        per_day = {}
+        if categories:
+            marks = ",".join("?" for _ in categories)
+            spent_today = db.execute(
+                "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
+                f"WHERE tx_date = ? AND category IN ({marks})",
+                [today.strftime("%Y-%m-%d")] + categories).fetchone()["s"]
+            spent_period = db.execute(
+                "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
+                f"WHERE tx_date BETWEEN ? AND ? AND category IN ({marks})",
+                [start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")]
+                + categories).fetchone()["s"]
+            for r in db.execute(
+                    "SELECT tx_date, COALESCE(SUM(amount),0) AS s "
+                    "FROM transactions "
+                    f"WHERE tx_date >= ? AND tx_date < ? "
+                    f"AND category IN ({marks}) GROUP BY tx_date",
+                    [start.strftime("%Y-%m-%d"),
+                     today.strftime("%Y-%m-%d")] + categories).fetchall():
+                per_day[r["tx_date"]] = r["s"]
+        rollover_due = None
+        if row["rollover_account_id"] is not None and daily is not None:
+            rollover_due = 0.0
+            day = start
+            while day < today:
+                rollover_due += max(
+                    0.0, daily - per_day.get(day.strftime("%Y-%m-%d"), 0.0))
+                day += timedelta(days=1)
+            rollover_due = round(rollover_due, 2)
+        pot = accounts.get(row["pot_account_id"] or -1)
+        roll = accounts.get(row["rollover_account_id"] or -1)
+        out.append({
+            "id": row["id"], "name": row["name"],
+            "categories": categories,
+            "daily_target": daily,
+            "pot_account": pot["name"] if pot else None,
+            "pot_balance": pot["balance"] if pot else None,
+            "rollover_account": roll["name"] if roll else None,
+            "rollover_balance": roll["balance"] if roll else None,
+            "period_start": start.strftime("%Y-%m-%d"),
+            "period_end": end.strftime("%Y-%m-%d"),
+            "spent_today": round(spent_today, 2),
+            "spent_period": round(spent_period, 2),
+            "remaining_today": (round(daily - spent_today, 2)
+                                if daily is not None else None),
+            "days_left": (end - today).days,
+            "rollover_due": rollover_due,
+            "notes": row["notes"],
+        })
+    if out:
+        empty["period_start"] = out[0]["period_start"]
+        empty["period_end"] = out[0]["period_end"]
+    else:
+        start, end = anchor_period(today, anchor)
+        empty["period_start"] = start.strftime("%Y-%m-%d")
+        empty["period_end"] = end.strftime("%Y-%m-%d")
+    empty["budgets"] = out
+    return empty
+
+
+def deduct_from_account(db, account_id, amount):
+    """Deduct a transaction amount from an account's balance (spending
+    reduces it; a negative amount adds). No-op for a NULL account_id."""
+    if account_id is None:
+        return
+    db.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?",
+               (amount, account_id))
+
+
+def add_transaction(db, merchant, amount, tx_date, category, account,
+                    account_id, note, default_account="Revolut Metal"):
+    """Insert a transaction, deducting from the named account when one
+    is given (and filling the text account label from the account's
+    name when none was supplied; default_account is the label when no
+    account is named at all). Returns the new row.
+    Raises ValueError on bad input."""
+    if not merchant or amount is None:
+        raise ValueError("merchant and amount are required")
+    if account_id is not None:
+        account_row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                                 (account_id,)).fetchone()
+        if account_row is None:
+            raise ValueError("account not found")
+        if not account:
+            account = account_row["name"]
+    if not account:
+        account = default_account
+    cur = db.execute(
+        "INSERT INTO transactions (tx_date, merchant, amount, category, "
+        "account, account_id, note) VALUES (?,?,?,?,?,?,?)",
+        (tx_date, merchant, amount, category, account, account_id, note))
+    deduct_from_account(db, account_id, amount)
+    db.commit()
+    return db.execute("SELECT * FROM transactions WHERE id = ?",
+                      (cur.lastrowid,)).fetchone()
+
+
+def create_transfer(db, from_id, to_id, amount, transfer_date, note):
+    """Validate + apply a transfer atomically: the INSERT and both
+    balance updates commit together. Raises ValueError with a plain
+    message on any bad input. Returns the new transfer row."""
+    if from_id is None or to_id is None:
+        raise ValueError("both accounts are required")
+    if from_id == to_id:
+        raise ValueError("from and to accounts must be different")
+    if amount is None or amount <= 0:
+        raise ValueError("amount must be greater than zero")
+    if not valid_date(transfer_date):
+        raise ValueError("transfer_date must be a YYYY-MM-DD date")
+    from_row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                          (from_id,)).fetchone()
+    to_row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                        (to_id,)).fetchone()
+    if from_row is None or to_row is None:
+        raise ValueError("account not found")
+    if from_row["balance"] < amount:
+        raise ValueError(
+            f"insufficient balance in {from_row['name']} "
+            f"(£{from_row['balance']:.2f} available)")
+    cur = db.execute(
+        "INSERT INTO transfers (from_account_id, to_account_id, amount, "
+        "transfer_date, note) VALUES (?,?,?,?,?)",
+        (from_id, to_id, amount, transfer_date, note))
+    db.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?",
+               (amount, from_id))
+    db.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?",
+               (amount, to_id))
+    db.commit()
+    return db.execute("SELECT * FROM transfers WHERE id = ?",
+                      (cur.lastrowid,)).fetchone()
+
+
+def transfer_dict(row, accounts):
+    """A transfer row with the from/to account names attached."""
+    d = dict(row)
+    d["from_account"] = accounts.get(d["from_account_id"], {}).get("name")
+    d["to_account"] = accounts.get(d["to_account_id"], {}).get("name")
+    return d
 
 
 # ---------------------------------------------------------------- work tracking
@@ -758,6 +1085,13 @@ def dashboard():
         "SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT 100"
     ).fetchall()
     tx_by_id = {t["id"]: dict(t) for t in txs}
+    # dicts (not Rows) so the template can safely read account_id even
+    # on a pre-v6 DB where the column does not exist yet.
+    tx_list = []
+    for t in txs:
+        d = dict(t)
+        d.setdefault("account_id", None)
+        tx_list.append(d)
     # food eaten from each purchase (for the Finance tab link-back)
     linked = {}
     for e in db.execute(
@@ -839,12 +1173,40 @@ def dashboard():
     upcoming_days = [d for d in work_days if d["work_date"] >= today_str]
     upcoming_covered = [d for d in upcoming_days
                         if d["transport_status"] == "covered"]
+    # Budgets + balances (v6). A DB without the tables (pre-migration-006)
+    # shows empty balances/budgets instead of breaking the page.
+    try:
+        accounts = [dict(r) for r in db.execute(
+            "SELECT * FROM accounts ORDER BY "
+            "CASE type WHEN 'main' THEN 0 WHEN 'savings' THEN 1 "
+            "WHEN 'credit' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, "
+            "name").fetchall()]
+    except sqlite3.Error:
+        accounts = []
+    account_by_id = {a["id"]: a for a in accounts}
+    accounts_total = round(sum(a["balance"] or 0 for a in accounts), 2)
+    budgets_sum = budget_summary(db)
+    # period label, e.g. "30 Nov – 27 Dec 2026 (salary 28th)"
+    try:
+        _ps = datetime.strptime(budgets_sum["period_start"], "%Y-%m-%d")
+        _pe = datetime.strptime(budgets_sum["period_end"], "%Y-%m-%d")
+        period_label = (f"{_ps.strftime('%d %b')} – "
+                        f"{_pe.strftime('%d %b %Y')} "
+                        f"(salary {budgets_sum['anchor_day']}th)")
+    except (TypeError, ValueError):
+        period_label = ""
+    try:
+        transfers = [transfer_dict(r, account_by_id) for r in db.execute(
+            "SELECT * FROM transfers ORDER BY transfer_date DESC, id DESC "
+            "LIMIT 20").fetchall()]
+    except sqlite3.Error:
+        transfers = []
     return render_template(
         "dashboard.html",
         tab=request.args.get("tab", "overview"),
         days=days, latest=latest, grouped=grouped,
         entries=[dict(e) for e in entries],
-        transactions=txs, tx_by_id=tx_by_id, linked=linked,
+        transactions=tx_list, tx_by_id=tx_by_id, linked=linked,
         groceries_by_purchase=groceries_by_purchase,
         groceries=groceries, expiring=expiring,
         work_days=work_days, payslips=payslips, work_summary=work_sum,
@@ -862,8 +1224,13 @@ def dashboard():
         spend=spend, target=target, budget=budget,
         cat_budgets=cat_budgets, cat_spend=cat_spend, bills=bills,
         cal_fields=CAL_FIELDS, tx_categories=TX_CATEGORIES,
-        tx_accounts=TX_ACCOUNTS, grocery_statuses=GROCERY_STATUSES,
+        grocery_statuses=GROCERY_STATUSES,
         grocery_storage=GROCERY_STORAGE,
+        accounts=accounts, account_by_id=account_by_id,
+        accounts_total=accounts_total, budgets_sum=budgets_sum,
+        period_label=period_label, transfers=transfers,
+        account_types=ACCOUNT_TYPES,
+        account_type_labels=ACCOUNT_TYPE_LABELS,
         fmt_num=fmt_num, fmt_money=fmt_money,
     )
 
@@ -936,17 +1303,15 @@ def transactions_add():
     merchant = (request.form.get("merchant") or "").strip()
     amount = num(request.form.get("amount"))
     tx_date = (request.form.get("tx_date") or "").strip() or datetime.now().strftime("%Y-%m-%d")
-    if not merchant or amount is None:
-        return "Merchant and amount are required.", 400
-    db.execute(
-        "INSERT INTO transactions (tx_date, merchant, amount, category, account, note) "
-        "VALUES (?,?,?,?,?,?)",
-        (tx_date, merchant, amount,
-         (request.form.get("category") or "Other").strip(),
-         (request.form.get("account") or "Other").strip(),
-         (request.form.get("note") or "").strip() or None),
-    )
-    db.commit()
+    try:
+        add_transaction(db, merchant, amount, tx_date,
+                        (request.form.get("category") or "Other").strip(),
+                        (request.form.get("account") or "").strip() or None,
+                        as_int(request.form.get("account_id")),
+                        (request.form.get("note") or "").strip() or None,
+                        default_account="Other")
+    except ValueError as e:
+        return str(e) + ".", 400
     return redirect(url_for("dashboard", tab="finance"))
 
 
@@ -954,8 +1319,51 @@ def transactions_add():
 @login_required
 def transactions_delete(tx_id):
     db = get_db()
+    try:
+        row = db.execute("SELECT * FROM transactions WHERE id = ?",
+                         (tx_id,)).fetchone()
+        if row is not None and row["account_id"] is not None:
+            # give the money back to the account that paid
+            db.execute("UPDATE accounts SET balance = balance + ? "
+                       "WHERE id = ?",
+                       (row["amount"], row["account_id"]))
+    except sqlite3.Error:
+        pass  # pre-v6 DB: no account_id column — plain delete below
     db.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
     db.commit()
+    return redirect(url_for("dashboard", tab="finance"))
+
+
+@app.route("/accounts/<int:account_id>", methods=["POST"])
+@login_required
+def accounts_save(account_id):
+    """Edit an account's balance (inline form on the Finance tab)."""
+    db = get_db()
+    balance = num(request.form.get("balance"))
+    if balance is None:
+        return "Balance is required.", 400
+    cur = db.execute("UPDATE accounts SET balance = ? WHERE id = ?",
+                     (balance, account_id))
+    if cur.rowcount == 0:
+        return "Account not found", 404
+    db.commit()
+    return redirect(url_for("dashboard", tab="finance"))
+
+
+@app.route("/transfers/add", methods=["POST"])
+@login_required
+def transfers_add():
+    db = get_db()
+    try:
+        create_transfer(db,
+                        as_int(request.form.get("from_account_id")),
+                        as_int(request.form.get("to_account_id")),
+                        num(request.form.get("amount")),
+                        (request.form.get("transfer_date") or "").strip()
+                        or datetime.now().strftime("%Y-%m-%d"),
+                        (request.form.get("note") or "").strip() or None)
+    except ValueError as e:
+        return str(e) + ".", 400
     return redirect(url_for("dashboard", tab="finance"))
 
 
@@ -1273,25 +1681,297 @@ def api_transactions_add():
     if err:
         return api_error(*err)
     data = request.get_json(silent=True) or {}
-    merchant = str(data.get("merchant") or "").strip()
-    amount = num(data.get("amount"))
-    tx_date = str(data.get("date") or data.get("tx_date") or "").strip() \
-        or datetime.now().strftime("%Y-%m-%d")
-    if not merchant or amount is None:
-        return api_error(400, {"error": "merchant and amount are required"})
     db = get_db()
-    cur = db.execute(
-        "INSERT INTO transactions (tx_date, merchant, amount, category, account, note) "
-        "VALUES (?,?,?,?,?,?)",
-        (tx_date, merchant, amount,
-         str(data.get("category") or "Other").strip(),
-         str(data.get("account") or "Revolut Metal").strip(),
-         str(data.get("note") or "").strip() or None),
-    )
+    try:
+        row = add_transaction(
+            db,
+            str(data.get("merchant") or "").strip(),
+            num(data.get("amount")),
+            str(data.get("date") or data.get("tx_date") or "").strip()
+            or datetime.now().strftime("%Y-%m-%d"),
+            str(data.get("category") or "Other").strip(),
+            str(data.get("account") or "").strip() or None,
+            as_int(data.get("account_id")),
+            str(data.get("note") or "").strip() or None)
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(dict(row)), 201
+
+
+# ---------------------------------------------------------------- accounts / budgets / transfers API (v6)
+
+def budget_from_input(data, get):
+    """Build a budget dict from form data or a JSON dict. categories
+    accepts a comma-separated string or a list of strings."""
+    categories = get(data, "categories")
+    if isinstance(categories, list):
+        categories = ",".join(str(c).strip() for c in categories
+                              if str(c).strip())
+    elif categories is not None:
+        categories = ",".join(c.strip() for c in str(categories).split(",")
+                              if c.strip())
+    return {
+        "name": str(get(data, "name") or "").strip() or None,
+        "categories": categories or None,
+        "daily_target": num(get(data, "daily_target")),
+        "pot_account_id": as_int(get(data, "pot_account_id")),
+        "rollover_account_id": as_int(get(data, "rollover_account_id")),
+        "period_start": valid_date(get(data, "period_start")),
+        "period_end": valid_date(get(data, "period_end")),
+        "notes": str(get(data, "notes") or "").strip() or None,
+    }
+
+
+@app.route("/api/accounts", methods=["GET"])
+def api_accounts_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        rows = db.execute("SELECT * FROM accounts ORDER BY id").fetchall()
+    except sqlite3.Error:
+        return jsonify([])
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/accounts", methods=["POST"])
+def api_accounts_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    if not name:
+        return api_error(400, {"error": "name is required"})
+    type_ = str(data.get("type") or "main").strip().lower()
+    if type_ not in ACCOUNT_TYPES:
+        return api_error(400, {"error": "invalid type"})
+    balance = num(data.get("balance"))
+    db = get_db()
+    try:
+        cur = db.execute(
+            "INSERT INTO accounts (name, type, balance, currency, notes) "
+            "VALUES (?,?,?,?,?)",
+            (name, type_, balance if balance is not None else 0,
+             str(data.get("currency") or "GBP").strip() or "GBP",
+             str(data.get("notes") or "").strip() or None))
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "an account with that name already exists"})
     db.commit()
-    row = db.execute("SELECT * FROM transactions WHERE id = ?",
+    row = db.execute("SELECT * FROM accounts WHERE id = ?",
                      (cur.lastrowid,)).fetchone()
     return jsonify(dict(row)), 201
+
+
+@app.route("/api/accounts/<int:account_id>", methods=["PATCH"])
+def api_accounts_update(account_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                     (account_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": "account not found"})
+    updates = {}
+    if "name" in data:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return api_error(400, {"error": "name is required"})
+        updates["name"] = name
+    if "type" in data:
+        type_ = str(data.get("type") or "").strip().lower()
+        if type_ not in ACCOUNT_TYPES:
+            return api_error(400, {"error": "invalid type"})
+        updates["type"] = type_
+    if "balance" in data:
+        balance = num(data.get("balance"))
+        if balance is None:
+            return api_error(400, {"error": "balance must be a number"})
+        updates["balance"] = balance
+    if "currency" in data:
+        updates["currency"] = str(data.get("currency") or "GBP").strip() or "GBP"
+    if "notes" in data:
+        updates["notes"] = str(data.get("notes") or "").strip() or None
+    if not updates:
+        return api_error(400, {"error": "nothing to update"})
+    try:
+        db.execute(
+            f"UPDATE accounts SET {', '.join(k + ' = ?' for k in updates)} "
+            f"WHERE id = ?",
+            list(updates.values()) + [account_id])
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "an account with that name already exists"})
+    db.commit()
+    row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                     (account_id,)).fetchone()
+    return jsonify(dict(row))
+
+
+@app.route("/api/accounts/<int:account_id>", methods=["DELETE"])
+def api_accounts_delete(account_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM accounts WHERE id = ?",
+                     (account_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": "account not found"})
+    refs = db.execute(
+        "SELECT COUNT(*) c FROM transactions WHERE account_id = ?",
+        (account_id,)).fetchone()["c"]
+    refs += db.execute(
+        "SELECT COUNT(*) c FROM transfers WHERE from_account_id = ? "
+        "OR to_account_id = ?", (account_id, account_id)).fetchone()["c"]
+    if refs:
+        return api_error(400, {"error": "account is referenced by "
+                          "transactions or transfers"})
+    db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+    db.commit()
+    return jsonify({"deleted": account_id})
+
+
+@app.route("/api/budgets", methods=["GET"])
+def api_budgets_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        rows = db.execute("SELECT * FROM budgets ORDER BY id").fetchall()
+    except sqlite3.Error:
+        return jsonify([])
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/budgets", methods=["POST"])
+def api_budgets_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    budget = budget_from_input(data, lambda d, k: d.get(k))
+    if not budget.get("name"):
+        return api_error(400, {"error": "name is required"})
+    db = get_db()
+    if not account_exists(db, budget.get("pot_account_id")):
+        return api_error(400, {"error": "pot account not found"})
+    if not account_exists(db, budget.get("rollover_account_id")):
+        return api_error(400, {"error": "rollover account not found"})
+    if (budget.get("period_start") and budget.get("period_end")
+            and budget["period_end"] < budget["period_start"]):
+        return api_error(400, {"error": "period_end is before period_start"})
+    cols = ["name", "categories", "daily_target", "pot_account_id",
+            "rollover_account_id", "period_start", "period_end", "notes"]
+    try:
+        cur = db.execute(
+            f"INSERT INTO budgets ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [budget[c] for c in cols])
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a budget with that name already exists"})
+    db.commit()
+    row = db.execute("SELECT * FROM budgets WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify(dict(row)), 201
+
+
+@app.route("/api/budgets/<int:budget_id>", methods=["PATCH"])
+def api_budgets_update(budget_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM budgets WHERE id = ?",
+                     (budget_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": "budget not found"})
+    merged = dict(row)
+    for key in ("name", "categories", "daily_target", "pot_account_id",
+                "rollover_account_id", "period_start", "period_end", "notes"):
+        if key in data:
+            merged[key] = data.get(key)
+    budget = budget_from_input(merged, lambda d, k: d.get(k))
+    if not budget.get("name"):
+        return api_error(400, {"error": "name is required"})
+    if not account_exists(db, budget.get("pot_account_id")):
+        return api_error(400, {"error": "pot account not found"})
+    if not account_exists(db, budget.get("rollover_account_id")):
+        return api_error(400, {"error": "rollover account not found"})
+    if (budget.get("period_start") and budget.get("period_end")
+            and budget["period_end"] < budget["period_start"]):
+        return api_error(400, {"error": "period_end is before period_start"})
+    cols = ["name", "categories", "daily_target", "pot_account_id",
+            "rollover_account_id", "period_start", "period_end", "notes"]
+    try:
+        db.execute(
+            f"UPDATE budgets SET {', '.join(c + ' = ?' for c in cols)} "
+            f"WHERE id = ?",
+            [budget[c] for c in cols] + [budget_id])
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a budget with that name already exists"})
+    db.commit()
+    row = db.execute("SELECT * FROM budgets WHERE id = ?",
+                     (budget_id,)).fetchone()
+    return jsonify(dict(row))
+
+
+@app.route("/api/budgets/summary", methods=["GET"])
+def api_budgets_summary():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    today = None
+    if request.args.get("today"):
+        today = valid_date(request.args.get("today"))
+        if today:
+            today = datetime.strptime(today, "%Y-%m-%d").date()
+    return jsonify(budget_summary(db, today))
+
+
+@app.route("/api/transfers", methods=["GET"])
+def api_transfers_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        accounts = {r["id"]: dict(r) for r in db.execute(
+            "SELECT * FROM accounts").fetchall()}
+        rows = db.execute(
+            "SELECT * FROM transfers ORDER BY transfer_date DESC, id DESC"
+            ).fetchall()
+    except sqlite3.Error:
+        return jsonify([])
+    return jsonify([transfer_dict(r, accounts) for r in rows])
+
+
+@app.route("/api/transfers", methods=["POST"])
+def api_transfers_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        row = create_transfer(
+            db,
+            as_int(data.get("from_account_id")),
+            as_int(data.get("to_account_id")),
+            num(data.get("amount")),
+            str(data.get("transfer_date") or "").strip()
+            or datetime.now().strftime("%Y-%m-%d"),
+            str(data.get("note") or "").strip() or None)
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    accounts = {r["id"]: dict(r) for r in db.execute(
+        "SELECT * FROM accounts").fetchall()}
+    return jsonify(transfer_dict(row, accounts)), 201
 
 
 @app.route("/api/groceries", methods=["GET"])
@@ -2120,6 +2800,11 @@ def api_summary():
     expiring = expiring_groups(db)
     fresh_groceries = db.execute(
         "SELECT COUNT(*) c FROM grocery_items WHERE status = 'fresh'").fetchone()["c"]
+    try:
+        accounts = [dict(r) for r in db.execute(
+            "SELECT * FROM accounts ORDER BY id").fetchall()]
+    except sqlite3.Error:
+        accounts = []
     return jsonify({
         "days": days,
         "latest_day": days[0] if days else None,
@@ -2127,6 +2812,11 @@ def api_summary():
         "daily_calorie_target": num(get_setting(db, "daily_calorie_target")),
         "monthly_budget": num(get_setting(db, "monthly_budget")),
         "bills": bills,
+        "accounts": {
+            "accounts": accounts,
+            "total": round(sum(a["balance"] or 0 for a in accounts), 2),
+        },
+        "budgets": budget_summary(db),
         "groceries": {
             "fresh": fresh_groceries,
             "expiring": {k: len(v) for k, v in expiring.items()},

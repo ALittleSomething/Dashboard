@@ -6,7 +6,7 @@ Run:  /tmp/phase3-venv/bin/python tests/test_phase3.py
 (exits non-zero if any check fails; prints a summary at the end)
 
 Covers:
-- migration 003 -> 004 + 005 on a v3-shaped DB (user_version 3 -> 5, rows kept,
+- migration 003 -> 004 + 005 on a v3-shaped DB (user_version 3 -> 6, rows kept,
   re-run is a no-op)
 - message API state machine (bad agent 400, bad kind 400, 401, 201)
 - task API state machine (session auth, bad request 400, unknown agent
@@ -131,18 +131,22 @@ def main():
     check("migrate.py exits 0", r.returncode == 0, r.stderr[-300:])
     conn = sqlite3.connect(DB)
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("migration stamps user_version 5", v == 5, f"got {v}")
+    check("migration stamps user_version 6", v == 6, f"got {v}")
     check("3 calorie entries preserved", conn.execute(
         "SELECT COUNT(*) FROM calorie_entries").fetchone()[0] == 3)
     check("1,599 kcal preserved", conn.execute(
         "SELECT SUM(kcal) FROM calorie_entries").fetchone()[0] == 1599)
-    check("2 bills / 4 settings / 5 agents preserved "
-          "(settings: 3 + contract_hours_per_week from migration 005)",
+    check("2 bills / 7 settings / 5 agents preserved "
+          "(settings: 3 + contract_hours_per_week from migration 005 + "
+          "3 budget settings from migration 006)",
           conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0] == 2
-          and conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 4
+          and conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 7
           and conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0] == 5)
     check("10 work days seeded by migration 005", conn.execute(
         "SELECT COUNT(*) FROM work_days").fetchone()[0] == 10)
+    check("10 accounts + 2 budgets seeded by migration 006",
+          conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 10
+          and conn.execute("SELECT COUNT(*) FROM budgets").fetchone()[0] == 2)
     tables = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table'")}
     check("agent_messages + agent_tasks tables exist",
@@ -163,7 +167,7 @@ def main():
         [sys.executable, os.path.join(REPO, "migrations", "migrate.py"),
          "--db", DB], capture_output=True, text=True)
     check("migration re-run is a clean no-op",
-          r.returncode == 0 and "Already at user_version 5" in r.stdout,
+          r.returncode == 0 and "Already at user_version 6" in r.stdout,
           r.stdout[-200:])
 
     # -- 2. start the app + login ------------------------------------

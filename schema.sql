@@ -1,29 +1,41 @@
--- Dashboard schema (SQLite) — v5
+-- Dashboard schema (SQLite) — v6
 -- Tables: calorie_entries, transactions, settings, bills, grocery_items,
 -- agents, agent_events, upload_queue, agent_messages, agent_tasks,
--- work_days, payslips
+-- work_days, payslips, accounts, budgets, transfers
 --
--- v5 changes vs v4:
---   * work_days — one row per day worked: work_date (unique), weekday,
---     start_time / end_time, break_minutes, work_minutes (end minus
---     start minus break), transport_status (covered / not_covered /
---     unknown), ticket_ref (train booking reference), purchase_id
---     (nullable FK to transactions — the finance row for that ticket),
---     notes. Wenura's Boots shifts: 09:00-17:30, 60 min break,
---     450 work minutes/day; contract 37.5 h/week (settings key
---     contract_hours_per_week). 25 Nov 2026 is 'unknown' — first day,
---     no ticket record exists for it.
---   * payslips — one row per monthly payslip: pay_month (unique),
---     pay_date, gross_pay, tax, national_insurance, pension,
---     other_deductions, net_pay, hours_paid, notes. All money fields
---     nullable — the structure exists now, figures arrive with the
---     payslip on the 28th of each month (first due 28 Dec 2026).
+-- v6 changes vs v5:
+--   * accounts — one row per place money lives: name (unique), type
+--     (main / savings / credit / linked / wallet), balance, currency
+--     (default GBP), notes. Seeded with Wenura's real balances as of
+--     2026-11-30 (already post-spend — existing transactions are never
+--     deducted again). He consolidated everything into the one
+--     Savings pot that evening: Revolut Savings 2195.71 (= 120.72 old
+--     pots + 2074.42 Lloyds + 0.28 main + 0.29 joint) and every other
+--     account 0.00 except PayPal 1.54 and Aqua Credit Card 0.00.
+--     The planned top-ups (£67.50 Savings -> Personal Budget and
+--     £135.00 Savings -> Combined Budget) are NOT pre-applied — he
+--     records them himself via the Transfers form once this is live.
+--   * budgets — one row per daily budget: name (unique), categories
+--     (comma-separated transaction categories), daily_target,
+--     pot_account_id / rollover_account_id (nullable FKs to accounts),
+--     period_start / period_end. Seeded with the first budget period
+--     2026-11-30 -> 2026-12-27 (salary date is the 28th): Personal
+--     Budget £2.50/day on "Work food" (pot Revolut Personal Budget),
+--     Combined Budget £5.00/day on "Groceries,Eating out,Takeaway"
+--     (pot Revolut Combined Budget, rollover Revolut Combined Extra).
+--   * transfers — pot-to-pot / pot-to-main moves: from_account_id,
+--     to_account_id, amount, transfer_date, note. Starts empty.
+--   * transactions.account_id — nullable FK to accounts. A NEW
+--     transaction created with a known account_id deducts its amount
+--     from that account's balance.
+--   * settings — budget_anchor_day = 28, budget_period_start =
+--     2026-11-30, budget_period_end = 2026-12-27.
 --   * Indexes on the columns the UI/API filter on.
 --   * WAL mode is enabled by the app/seed/migrate connections (see
 --     app.py connect_db), not here — PRAGMA journal_mode is per-connection.
 --
 -- Fresh installs: run this file (app.py init_db / seed.py do it).
--- Existing v4 databases: run migrations/005_work_tracking.sql
+-- Existing v5 databases: run migrations/006_budgets_balances.sql
 -- via migrate.py instead — it alters in place and keeps all rows.
 
 CREATE TABLE IF NOT EXISTS calorie_entries (
@@ -76,6 +88,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     amount      REAL    NOT NULL,           -- always positive = money out
     category    TEXT,
     account     TEXT,                       -- Revolut Metal / Uber Money / ...
+    account_id  INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                                            -- the account that paid (v6)
     note        TEXT,
     created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
 );
@@ -238,3 +252,46 @@ CREATE TABLE IF NOT EXISTS payslips (
 
 CREATE INDEX IF NOT EXISTS idx_work_days_date ON work_days(work_date);
 CREATE INDEX IF NOT EXISTS idx_payslips_month ON payslips(pay_month);
+
+-- Budgets + balances (v6): accounts hold the money, budgets hold the
+-- daily targets against transaction categories, transfers move money
+-- between accounts. Seeded by migrations/006_budgets_balances.sql
+-- (and by app.py init_db on fresh installs) — never invented.
+-- First budget period 2026-11-30 -> 2026-12-27, anchored to the
+-- salary date (the 28th); later periods run 28th -> 27th.
+CREATE TABLE IF NOT EXISTS accounts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT    NOT NULL UNIQUE,
+    type       TEXT    NOT NULL DEFAULT 'main',
+                   -- main / savings / credit / linked / wallet
+    balance    REAL    NOT NULL DEFAULT 0,
+    currency   TEXT    NOT NULL DEFAULT 'GBP',
+    notes      TEXT,
+    created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS budgets (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                TEXT    NOT NULL UNIQUE,
+    categories          TEXT,    -- comma-separated transaction categories
+    daily_target        REAL,    -- £ per day, NULL = no daily target
+    pot_account_id      INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    rollover_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    period_start        TEXT,    -- YYYY-MM-DD
+    period_end          TEXT,    -- YYYY-MM-DD
+    notes               TEXT,
+    created_at          TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS transfers (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_account_id INTEGER NOT NULL REFERENCES accounts(id),
+    to_account_id   INTEGER NOT NULL REFERENCES accounts(id),
+    amount          REAL    NOT NULL,
+    transfer_date   TEXT    NOT NULL,  -- YYYY-MM-DD
+    note            TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_transfers_date ON transfers(transfer_date);
+CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id);

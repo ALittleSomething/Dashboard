@@ -8,12 +8,13 @@ Usage:
   then migrations/002_agents_queue.sql (user_version 2) then
   migrations/003_upload_queue_files.sql (user_version 3) then
   migrations/004_agent_talk.sql (user_version 4) then
-  migrations/005_work_tracking.sql (user_version 5), in order.
+  migrations/005_work_tracking.sql (user_version 5) then
+  migrations/006_budgets_balances.sql (user_version 6), in order.
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, tables/indexes use
   IF NOT EXISTS, agent seed uses INSERT OR IGNORE, work-day seed uses
-  INSERT OR IGNORE on work_date). Existing rows are never deleted or
-  rewritten.
+  INSERT OR IGNORE on work_date, account/budget seeds use INSERT OR
+  IGNORE on name). Existing rows are never deleted or rewritten.
 - Prints a before/after summary (row counts, new objects) for verification.
 
 BACK UP the live DB before migrating, e.g. on the VPS:
@@ -26,7 +27,7 @@ import sqlite3
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 5
+TARGET_VERSION = 6
 
 STATEMENTS_001 = [
     ("calorie_entries.purchase_id column",
@@ -215,6 +216,44 @@ MIGRATIONS = [
              "SELECT 1 FROM sqlite_master WHERE type='index' "
              "AND name='idx_payslips_month'").fetchone() is not None),
     ]),
+    (6, "006_budgets_balances.sql", [
+        ("accounts table",
+         "CREATE TABLE IF NOT EXISTS accounts ("
+         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+         " name TEXT NOT NULL UNIQUE,"
+         " type TEXT NOT NULL DEFAULT 'main',"
+         " balance REAL NOT NULL DEFAULT 0,"
+         " currency TEXT NOT NULL DEFAULT 'GBP', notes TEXT,"
+         " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+         lambda c: _table_exists(c, "accounts")),
+        ("budgets table",
+         "CREATE TABLE IF NOT EXISTS budgets ("
+         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+         " name TEXT NOT NULL UNIQUE, categories TEXT, daily_target REAL,"
+         " pot_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,"
+         " rollover_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,"
+         " period_start TEXT, period_end TEXT, notes TEXT,"
+         " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+         lambda c: _table_exists(c, "budgets")),
+        ("transfers table",
+         "CREATE TABLE IF NOT EXISTS transfers ("
+         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+         " from_account_id INTEGER NOT NULL REFERENCES accounts(id),"
+         " to_account_id INTEGER NOT NULL REFERENCES accounts(id),"
+         " amount REAL NOT NULL, transfer_date TEXT NOT NULL, note TEXT,"
+         " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+         lambda c: _table_exists(c, "transfers")),
+        ("transactions.account_id column",
+         "ALTER TABLE transactions ADD COLUMN account_id "
+         "INTEGER REFERENCES accounts(id) ON DELETE SET NULL",
+         lambda c: _column_exists(c, "transactions", "account_id")),
+        ("idx_transfers_date index",
+         "CREATE INDEX IF NOT EXISTS idx_transfers_date "
+         "ON transfers(transfer_date)",
+         lambda c: c.execute(
+             "SELECT 1 FROM sqlite_master WHERE type='index' "
+             "AND name='idx_transfers_date'").fetchone() is not None),
+    ]),
 ]
 
 
@@ -226,6 +265,95 @@ def seed_agents(conn):
             "INSERT OR IGNORE INTO agents (name, role, host, status, current_task) "
             "VALUES (?,?,?,?,?)", (name, role, host, status, task))
         n += cur.rowcount
+    return n
+
+
+# Wenura's balances as of 2026-11-30, after that day's spending.
+# He consolidated everything into the one Savings pot that evening:
+# 2195.71 = 120.72 (old pots) + 2074.42 (Lloyds) + 0.28 (main) +
+# 0.29 (joint). (name, type, balance, notes) — the seeded balances
+# are already post-spend, so existing transactions are NEVER
+# deducted again. The planned top-ups (£67.50 Savings -> Personal
+# Budget, £135.00 Savings -> Combined Budget) are NOT pre-applied.
+ACCOUNT_SEED = [
+    ("Revolut Main", "main", 0.00,
+     "Main account — money is moved here from a pot before paying by card"),
+    ("Revolut Credit Budget", "savings", 0.00,
+     "Money set aside to pay back the credit card"),
+    ("Revolut Personal Budget", "savings", 0.00,
+     "Own food at work, £2.50/day"),
+    ("Revolut Savings", "savings", 2195.71,
+     "Council tax, rent and leftover shopping money — everything "
+     "consolidated here 30 Nov 2026"),
+    ("Revolut Combined Budget", "savings", 0.00,
+     "Groceries, restaurants and online food orders, £5/day"),
+    ("Revolut Combined Extra", "savings", 0.00,
+     "Rollover of unspent Combined daily budget — guilt-free extra spending"),
+    ("Revolut Joint", "main", 0.00,
+     "Shared joint account — emptied into Revolut Savings 30 Nov 2026"),
+    ("Lloyds Bank", "linked", 0.00,
+     "Linked bank account — emptied into Revolut Savings 30 Nov 2026"),
+    ("PayPal", "wallet", 1.54, "PayPal balance"),
+    ("Aqua Credit Card", "credit", 0.00,
+     "Credit card — balance cleared 30 Nov 2026"),
+]
+
+# (name, categories, daily_target, pot account name, rollover account
+# name or None, period_start, period_end, notes). First budget period
+# 2026-11-30 -> 2026-12-27, anchored to the salary date (the 28th).
+BUDGET_SEED = [
+    ("Personal Budget", "Work food", 2.50, "Revolut Personal Budget", None,
+     "2026-11-30", "2026-12-27", "Own food at work"),
+    ("Combined Budget", "Groceries,Eating out,Takeaway", 5.00,
+     "Revolut Combined Budget", "Revolut Combined Extra",
+     "2026-11-30", "2026-12-27",
+     "Groceries, restaurants and online food orders"),
+]
+
+BUDGET_SETTINGS = [
+    ("budget_anchor_day", "28"),
+    ("budget_period_start", "2026-11-30"),
+    ("budget_period_end", "2026-12-27"),
+]
+
+
+def seed_accounts(conn):
+    """Insert the ten account rows if missing; never overwrite live rows."""
+    n = 0
+    for name, type_, balance, notes in ACCOUNT_SEED:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO accounts (name, type, balance, notes) "
+            "VALUES (?,?,?,?)", (name, type_, balance, notes))
+        n += cur.rowcount
+    return n
+
+
+def seed_budgets(conn):
+    """Insert the two daily budgets if missing (pot/rollover resolved
+    by account name); never overwrite live rows."""
+    n = 0
+    for name, categories, daily, pot, rollover, start, end, notes in BUDGET_SEED:
+        pot_id = None
+        if pot:
+            row = conn.execute(
+                "SELECT id FROM accounts WHERE name = ?", (pot,)).fetchone()
+            pot_id = row[0] if row else None
+        roll_id = None
+        if rollover:
+            row = conn.execute(
+                "SELECT id FROM accounts WHERE name = ?", (rollover,)).fetchone()
+            roll_id = row[0] if row else None
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO budgets "
+            "(name, categories, daily_target, pot_account_id, "
+            " rollover_account_id, period_start, period_end, notes) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (name, categories, daily, pot_id, roll_id, start, end, notes))
+        n += cur.rowcount
+    for key, value in BUDGET_SETTINGS:
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+            (key, value))
     return n
 
 
@@ -282,7 +410,8 @@ def counts(conn):
     for table in ("calorie_entries", "transactions", "grocery_items",
                   "settings", "bills", "agents", "agent_events",
                   "upload_queue", "agent_messages", "agent_tasks",
-                  "work_days", "payslips"):
+                  "work_days", "payslips", "accounts", "budgets",
+                  "transfers"):
         try:
             out[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         except sqlite3.Error:
@@ -291,7 +420,7 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 5")
+    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 6")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -329,6 +458,11 @@ def main():
                 seeded, linked = seed_work_days(conn)
                 print(f"  seeded work days: {seeded} new row(s), "
                       f"{linked} linked to finance transactions")
+            if target == 6:
+                seeded_accts = seed_accounts(conn)
+                seeded_budgets = seed_budgets(conn)
+                print(f"  seeded accounts: {seeded_accts} new row(s), "
+                      f"budgets: {seeded_budgets} new row(s)")
             conn.execute(f"PRAGMA user_version={target}")
             conn.commit()
             version = target
@@ -340,9 +474,11 @@ def main():
             "transactions row count changed!"
         assert before["bills"] == after["bills"], "bills row count changed!"
         # settings grows by exactly one row when migration 005 seeds
-        # contract_hours_per_week; anything else is a real change.
+        # contract_hours_per_week, and by three rows when migration 006
+        # seeds the budget settings (anchor day + period start/end);
+        # anything else is a real change.
         _sb = before["settings"] if isinstance(before["settings"], int) else 0
-        assert after["settings"] in (_sb, _sb + 1), \
+        assert after["settings"] in (_sb, _sb + 1, _sb + 3, _sb + 4), \
             f"settings row count changed unexpectedly: {_sb} -> {after['settings']}"
         assert after["agents"] == 5, \
             f"expected 5 agents after seeding, got {after['agents']}"
@@ -350,8 +486,15 @@ def main():
             f"expected 10 work days after seeding, got {after['work_days']}"
         assert after["payslips"] == 0, \
             f"expected 0 payslips after migration, got {after['payslips']}"
-        print("Migrations applied — user_version 5. Row counts preserved, "
-              "5 agents seeded, 10 work days seeded.")
+        assert after["accounts"] == 10, \
+            f"expected 10 accounts after seeding, got {after['accounts']}"
+        assert after["budgets"] == 2, \
+            f"expected 2 budgets after seeding, got {after['budgets']}"
+        assert after["transfers"] == 0, \
+            f"expected 0 transfers after migration, got {after['transfers']}"
+        print("Migrations applied — user_version 6. Row counts preserved, "
+              "5 agents seeded, 10 work days seeded, 10 accounts + "
+              "2 budgets seeded.")
     finally:
         conn.close()
 
