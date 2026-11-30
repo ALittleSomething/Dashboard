@@ -6,7 +6,8 @@ Usage:
 
 - Applies migrations/001_link_purchases_groceries.sql (user_version 1)
   then migrations/002_agents_queue.sql (user_version 2) then
-  migrations/003_upload_queue_files.sql (user_version 3), in order.
+  migrations/003_upload_queue_files.sql (user_version 3) then
+  migrations/004_agent_talk.sql (user_version 4), in order.
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, tables/indexes use
   IF NOT EXISTS, agent seed uses INSERT OR IGNORE). Existing rows are
@@ -23,7 +24,7 @@ import sqlite3
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 3
+TARGET_VERSION = 4
 
 STATEMENTS_001 = [
     ("calorie_entries.purchase_id column",
@@ -122,6 +123,44 @@ def _column_exists(conn, table, column):
     return column in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
+STATEMENTS_004 = [
+    ("agent_messages table",
+     "CREATE TABLE IF NOT EXISTS agent_messages ("
+     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+     " from_agent TEXT NOT NULL, to_agent TEXT NOT NULL,"
+     " kind TEXT NOT NULL DEFAULT 'note', message TEXT NOT NULL,"
+     " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+     lambda c: _table_exists(c, "agent_messages")),
+    ("agent_tasks table",
+     "CREATE TABLE IF NOT EXISTS agent_tasks ("
+     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+     " agent TEXT NOT NULL DEFAULT 'FRIDAY', request TEXT NOT NULL,"
+     " requested_by TEXT, status TEXT NOT NULL DEFAULT 'pending',"
+     " reply TEXT,"
+     " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+     " updated_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+     lambda c: _table_exists(c, "agent_tasks")),
+    ("agent_events.reason column",
+     "ALTER TABLE agent_events ADD COLUMN reason TEXT",
+     lambda c: _column_exists(c, "agent_events", "reason")),
+    ("agent_events.detail column",
+     "ALTER TABLE agent_events ADD COLUMN detail TEXT",
+     lambda c: _column_exists(c, "agent_events", "detail")),
+    ("idx_agent_messages_created index",
+     "CREATE INDEX IF NOT EXISTS idx_agent_messages_created "
+     "ON agent_messages(created_at)",
+     lambda c: c.execute(
+         "SELECT 1 FROM sqlite_master WHERE type='index' "
+         "AND name='idx_agent_messages_created'").fetchone() is not None),
+    ("idx_agent_tasks_status index",
+     "CREATE INDEX IF NOT EXISTS idx_agent_tasks_status "
+     "ON agent_tasks(status)",
+     lambda c: c.execute(
+         "SELECT 1 FROM sqlite_master WHERE type='index' "
+         "AND name='idx_agent_tasks_status'").fetchone() is not None),
+]
+
+
 # (target version, sql file, steps) — applied in order, skipping any
 # migration whose version is already reached.
 MIGRATIONS = [
@@ -138,6 +177,7 @@ MIGRATIONS = [
          "ALTER TABLE upload_queue ADD COLUMN result_summary TEXT",
          lambda c: _column_exists(c, "upload_queue", "result_summary")),
     ]),
+    (4, "004_agent_talk.sql", STATEMENTS_004),
 ]
 
 
@@ -156,7 +196,7 @@ def counts(conn):
     out = {}
     for table in ("calorie_entries", "transactions", "grocery_items",
                   "settings", "bills", "agents", "agent_events",
-                  "upload_queue"):
+                  "upload_queue", "agent_messages", "agent_tasks"):
         try:
             out[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         except sqlite3.Error:
@@ -165,7 +205,7 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 3")
+    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 4")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -183,7 +223,7 @@ def main():
         before = counts(conn)
         print(f"Before: {before}")
         if version >= TARGET_VERSION:
-            print("Already at user_version 3 — nothing to do.")
+            print("Already at user_version 4 — nothing to do.")
             return
         for target, sql_file, statements in MIGRATIONS:
             if version >= target:
@@ -213,7 +253,7 @@ def main():
             "settings row count changed!"
         assert after["agents"] == 5, \
             f"expected 5 agents after seeding, got {after['agents']}"
-        print("Migrations applied — user_version 3. Row counts preserved, 5 agents seeded.")
+        print("Migrations applied — user_version 4. Row counts preserved, 5 agents seeded.")
     finally:
         conn.close()
 

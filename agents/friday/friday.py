@@ -2,7 +2,23 @@
 """FRIDAY — VPS operations agent for the dashboard crew.
 
 Runs as its own container on arc-server (see docker-compose.yml). Loop:
-heartbeat the dashboard every 60 s, full check every 5 min.
+heartbeat the dashboard every 60 s, full check every 5 min, task inbox
+poll every 60 s.
+
+PHASE 3 — THINKING OUT LOUD. Every check and action logs a thought
+triple on agent_events (reason = WHY, detail = WHAT she did + WHAT
+happened, event = short headline), in plain English. A healthy check
+round logs exactly one calm line ("Health check: all clear — nothing
+to fix") with the round's notes as its detail — the per-command SSH
+lines no longer go to the feed (they stay in container stdout, the
+audit trail). When she can't fix something she hands it off on the
+crew conversation (agent_messages) — to JARVIS for problems, to DUM-E
+when queue work is waiting. She also answers tasks from the Ask FRIDAY
+inbox (POST /api/agents/tasks): restart a service/container, status,
+resources, certs, queue status, "what are you doing". Requests outside
+her capabilities are declined with the capability list — never a fake
+success, never an invented result. Restarting docker or tailscaled is
+always declined: either would cut her own connection.
 
 ACCESS MODEL — FRIDAY has real terminal access to the host, but only
 through a whitelist. It talks to the host as user `friday` over SSH
@@ -37,9 +53,10 @@ Checks (all read-only except restarting a watched service/container):
   (done / needs_review / failed). Anything it cannot identify with
   reasonable confidence goes to needs_review — never guessed.
 
-Every SSH command FRIDAY runs is logged as an agent_event (level info,
-including the command and its result), so the activity feed is the
-audit trail for its terminal access.
+Every SSH command FRIDAY runs is printed to container stdout
+(`docker logs friday` is the audit trail for its terminal access).
+The activity feed shows one human-readable thought per check/action
+instead — see "PHASE 3 — THINKING OUT LOUD" above.
 
 Optional local-LLM summary: when a problem is found, one `docker exec`
 into the ollama container (`ollama run dolphin-mistral`, 60 s timeout)
@@ -70,6 +87,7 @@ Env:
   FRIDAY_HEARTBEAT_SECONDS  default 60
   FRIDAY_CHECK_SECONDS      default 300
   FRIDAY_QUEUE_SECONDS      default 120 (queue poll interval)
+  FRIDAY_TASK_SECONDS       default 60 (task inbox poll interval)
   FRIDAY_QUEUE_ENABLED      1 = process queue items (default), 0 = watch only
   FRIDAY_DATA_DIR      default /data (dashboard data volume, read-only)
                        — FRIDAY reads upload photos from here
@@ -113,6 +131,7 @@ API_KEY = os.environ.get("DASHBOARD_API_KEY", "")
 HEARTBEAT_SECONDS = int(os.environ.get("FRIDAY_HEARTBEAT_SECONDS", "60"))
 CHECK_SECONDS = int(os.environ.get("FRIDAY_CHECK_SECONDS", "300"))
 QUEUE_SECONDS = int(os.environ.get("FRIDAY_QUEUE_SECONDS", "120"))
+TASK_SECONDS = int(os.environ.get("FRIDAY_TASK_SECONDS", "60"))
 QUEUE_ENABLED = os.environ.get("FRIDAY_QUEUE_ENABLED", "1") not in ("", "0", "false", "False")
 DATA_DIR = os.environ.get("FRIDAY_DATA_DIR", "/data")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434").rstrip("/")
@@ -243,10 +262,40 @@ class DashboardAPI:
             payload["last_action"] = last_action
         return self.call("POST", "/api/agents/heartbeat", payload)
 
-    def event(self, level, text):
+    def event(self, level, text, reason=None, detail=None):
+        """Log one activity line, optionally with FRIDAY's thought triple.
+
+        reason = WHY she did it (plain English), detail = what she did
+        and what happened. The dashboard shows the triple; the headline
+        (text) stays short.
+        """
         print(f"[{NAME}] {level.upper()}: {text}", flush=True)
-        return self.call("POST", "/api/agents/event",
-                         {"agent": NAME, "level": level, "event": text})
+        payload = {"agent": NAME, "level": level, "event": text}
+        if reason:
+            payload["reason"] = reason
+        if detail:
+            payload["detail"] = detail
+        return self.call("POST", "/api/agents/event", payload)
+
+    def message(self, to_agent, kind, text):
+        """Send one crew message (FRIDAY -> another agent)."""
+        return self.call("POST", "/api/agents/message",
+                         {"from_agent": NAME, "to_agent": to_agent,
+                          "kind": kind, "message": text})
+
+    def tasks(self, status=None):
+        path = "/api/agents/tasks"
+        if status:
+            path += f"?status={status}"
+        return self.call("GET", path)
+
+    def task_claim(self, task_id, agent):
+        return self.call("POST", f"/api/agents/tasks/{task_id}/claim",
+                         {"agent": agent})
+
+    def task_resolve(self, task_id, status, reply):
+        return self.call("POST", f"/api/agents/tasks/{task_id}/resolve",
+                         {"status": status, "reply": reply})
 
     def agents(self):
         return self.call("GET", "/api/agents") or []
@@ -396,6 +445,63 @@ def parse_failed_units(stdout):
         if m:
             units.append(m.group(1))
     return units
+
+
+# ---------------------------------------------------------------- task inbox
+
+# Services FRIDAY may restart on request (host services via SSH).
+RESTART_SERVICES = ("jellyfin", "nginx", "mysql", "tailscaled", "docker")
+# Containers FRIDAY may restart on request (Docker socket / SSH fallback).
+RESTART_CONTAINERS = ("dashboard", "portainer", "ollama", "open-webui")
+# Restarting either of these would cut FRIDAY's own connection, so a
+# request to restart one is always declined with the reason.
+BLOCKED_RESTARTS = {
+    "docker": "restarting docker would stop my own container",
+    "tailscaled": "restarting tailscaled would cut my connection to the server",
+}
+# The crew, for routing task replies ("Wenura" asks in the web form, so
+# his replies go to JARVIS, who talks to him in chat).
+CREW = ("JARVIS", "FRIDAY", "EDITH", "DUM-E", "U")
+CAPABILITY_LIST = (
+    "restart a service or container (jellyfin, nginx, mysql, dashboard, "
+    "portainer, ollama, open-webui); a status/health report; a disk, memory "
+    "and load report; a certificate report; the upload-queue status; or "
+    "tell you what I'm doing right now. I can't restart docker or "
+    "tailscaled myself — that would cut my own connection, so a human has "
+    "to do those."
+)
+
+
+def parse_task_request(request):
+    """Map a free-text task to (intent, target).
+
+    Pure function (no I/O) so it can be unit-tested without a server.
+    Intents: restart_service, restart_container, status, resources,
+    certs, queue, doing, unknown. target is a service/container name
+    for restarts, else None.
+    """
+    text = re.sub(r"[-_]", " ", (request or "").strip().lower())
+    text = re.sub(r"\s+", " ", text)
+    restart = re.search(
+        r"\brestart\b.*?\b(jellyfin|nginx|mysql|tailscaled|docker|"
+        r"dashboard|portainer|ollama|open webui)\b", text)
+    if restart:
+        target = restart.group(1).replace(" ", "-")
+        if target in RESTART_SERVICES:
+            return ("restart_service", target)
+        return ("restart_container", target)
+    if re.search(r"\bwhat are you (doing|up to|working on)\b", text):
+        return ("doing", None)
+    if re.search(r"\b(queue|upload)\b", text):
+        return ("queue", None)
+    if re.search(r"\b(cert|certificate|ssl|expir)", text):
+        return ("certs", None)
+    if re.search(r"\b(disk|memory|ram|load|cpu|space|resource)", text):
+        return ("resources", None)
+    if re.search(r"\b(status|health|everything (ok|okay|alright)|all good|"
+                 r"how (are|is) (you|the server|everything))\b", text):
+        return ("status", None)
+    return ("unknown", None)
 
 
 # ---------------------------------------------------------------- vision values
@@ -569,14 +675,51 @@ class Friday:
         self.restarts = {}             # (kind, name, date) -> count
         self.cert_warned = set()       # (domain, date) already warned
         self.queue_last = (None, 0.0)  # (pending count, time) last reported
+        self._round_notes = []         # short notes from the current check
+        self._handoff_sent = set()    # (key, date) handoffs already sent
+        self._current_task = "keeping an eye on the server"
 
     # -- helpers -----------------------------------------------------
 
     def heartbeat(self, status, task, last_action=None):
+        self._current_task = task
         self.api.heartbeat(status, task, last_action)
 
     def log(self, level, text):
         self.api.event(level, text)
+
+    def think(self, level, headline, reason, action, result, handoff=None):
+        """Log one thought triple: WHY, WHAT she did, WHAT happened.
+
+        headline is the short line the feed shows; reason is plain
+        English for why she acted; detail joins the action and the
+        result. handoff is (to_agent, kind, message) — sent after the
+        event, so the other agent sees it on the conversation feed.
+        """
+        detail = f"{action} {result}".strip()
+        self.api.event(level, headline, reason=reason, detail=detail)
+        if handoff:
+            to_agent, kind, message = handoff
+            self.api.message(to_agent, kind, message)
+
+    def handoff(self, to_agent, kind, message):
+        """Send one crew message (FRIDAY -> another agent)."""
+        self.api.message(to_agent, kind, message)
+
+    def handoff_once(self, key, to_agent, kind, message):
+        """Send a handoff at most once per key per day (no spam when a
+        problem persists across check rounds)."""
+        stamp = (key, _today())
+        if stamp in self._handoff_sent:
+            return False
+        self._handoff_sent.add(stamp)
+        self.handoff(to_agent, kind, message)
+        return True
+
+    def note(self, text):
+        """One short note from the current check round, for the calm
+        line's detail ("Checked: ...") when everything is healthy."""
+        self._round_notes.append(text)
 
     def _restart_allowed(self, kind, name):
         """True if this service/container may be restarted once more today."""
@@ -589,14 +732,19 @@ class Friday:
         return self.restarts[key]
 
     def ssh_logged(self, command, timeout=None):
-        """Run one SSH command and log it as an info event (command +
-        result). Returns (rc, stdout, stderr); rc None = SSH unavailable.
+        """Run one SSH command.
+
+        The command + result go to container stdout (the audit trail —
+        `docker logs friday` shows every command she ran). They are NOT
+        posted as events any more: a check round posts one human-readable
+        thought instead of a wall of one-line SSH logs.
+        Returns (rc, stdout, stderr); rc None = SSH unavailable.
         """
         rc, out, err = self.ssh.run(command, timeout=timeout)
         if rc is None:
             return rc, out, err
         result = _short(out) or _short(err) or f"rc={rc}"
-        self.log("info", f"SSH {command} → rc={rc} {result}")
+        print(f"[{NAME}] SSH {command} → rc={rc} {result}", flush=True)
         return rc, out, err
 
     def host_command(self, command, timeout=None):
@@ -653,12 +801,24 @@ class Friday:
         except Exception:  # noqa: BLE001 — never let this break the loop
             return None
 
-    def _report_problem(self, level, problem):
-        """Log a problem, with a local-LLM one-liner appended if available."""
-        self.issues.append(problem)
-        summary = self._maybe_summarise(problem)
-        text = problem + (f" — {summary}" if summary else "")
-        self.log(level, text)
+    def _report_problem(self, level, headline, reason, action, result,
+                        handoff_key=None, handoff=None):
+        """Log a problem as a thought triple, with a local-LLM one-liner
+        appended to the detail when one is available.
+
+        handoff (to_agent, kind, message) is sent to another agent when
+        FRIDAY can't fix it herself; handoff_key dedups it to once per
+        key per day so a persistent problem doesn't spam the conversation.
+        """
+        self.issues.append(headline)
+        summary = self._maybe_summarise(headline)
+        if summary:
+            result = f"{result} Plain version: {summary}"
+        self.think(level, headline, reason, action, result)
+        if handoff and handoff_key:
+            self.handoff_once(handoff_key, *handoff)
+        elif handoff:
+            self.handoff(*handoff)
 
     # -- individual checks (each never raises) ---------------------
 
@@ -666,39 +826,73 @@ class Friday:
         """Host services via SSH systemctl. Skipped when SSH is down."""
         if not self.ssh.enabled:
             return
+        states = []
         for svc in HOST_SERVICES:
             rc, out, _err = self.ssh_logged(f"systemctl is-active {svc}")
             if rc == 0 and out.strip() == "active":
+                states.append(svc)
                 continue
             state = out.strip() or "unknown"
             if not self._restart_allowed("service", svc):
                 used = self.restarts.get(("service", svc, _today()), 0)
                 self._report_problem(
-                    "alert", f"Service {svc} is {state} and already "
-                    f"restarted {used}x today — not restarting again, "
-                    f"needs a human")
+                    "alert", f"Service {svc} is {state} — not restarting again",
+                    f"I've already restarted {svc} {used} times today and "
+                    f"it keeps failing, so restarting it again would just "
+                    f"loop — this needs a human.",
+                    f"I left {svc} as it is.",
+                    f"Still {state} — flagged for JARVIS.",
+                    handoff_key=f"svc-cap-{svc}",
+                    handoff=("JARVIS", "handoff",
+                             f"{svc} is {state} and I've already restarted "
+                             f"it {used}x today — needs a human look."))
                 continue
             rc2, _o2, _e2 = self.ssh_logged(f"systemctl restart {svc}")
             if rc2 != 0:
                 self._report_problem(
-                    "alert", f"Service {svc} is {state} and restart "
-                    f"failed (rc={rc2}) — needs a human")
+                    "alert", f"Service {svc} is {state} — restart failed",
+                    f"The {svc} service isn't answering, so I tried "
+                    f"restarting it — but the restart itself failed.",
+                    f"I ran systemctl restart {svc}.",
+                    f"Still {state} (restart rc={rc2}) — flagged for JARVIS.",
+                    handoff_key=f"svc-restart-fail-{svc}",
+                    handoff=("JARVIS", "handoff",
+                             f"{svc} is {state} and its restart failed — "
+                             f"needs a human look."))
                 continue
             used = self._note_restart("service", svc)
             rc3, out3, _e3 = self.ssh_logged(f"systemctl is-active {svc}")
             if rc3 == 0 and out3.strip() == "active":
-                self.log("warn", f"Service {svc} was {state} — restarted "
-                         f"({used}/{MAX_RESTARTS_PER_DAY} today)")
+                states.append(svc)
+                self.think(
+                    "warn", f"Service {svc} was {state} — restarted",
+                    f"The {svc} service had stopped, and things that "
+                    f"depend on it would start failing — so I restarted it "
+                    f"rather than leaving it down.",
+                    f"I restarted {svc} ({used}/{MAX_RESTARTS_PER_DAY} "
+                    f"today).",
+                    "It's active and answering again.")
             else:
                 snippet = ""
                 _rc4, out4, _e4 = self.ssh_logged(
                     f"journalctl -u {svc} --since 1h --no-pager")
                 lines = [l for l in (out4 or "").splitlines() if l.strip()]
                 if lines:
-                    snippet = " — last log: " + _short(" | ".join(lines[-3:]), 300)
+                    snippet = " Last log: " + _short(" | ".join(lines[-3:]), 300)
                 self._report_problem(
-                    "alert", f"Service {svc} restarted but still "
-                    f"{out3.strip() or 'not active'}{snippet}")
+                    "alert", f"Service {svc} restarted but still not active",
+                    f"I restarted {svc} but it still isn't answering — "
+                    f"the logs should say why, so I read them before "
+                    f"flagging it.",
+                    f"I restarted {svc} and read its recent logs.{snippet}",
+                    f"Still {out3.strip() or 'not active'} — flagged for "
+                    f"JARVIS.",
+                    handoff_key=f"svc-still-down-{svc}",
+                    handoff=("JARVIS", "handoff",
+                             f"{svc} restarted but still not active — "
+                             f"needs a human look."))
+        if states:
+            self.note(f"host services active: {', '.join(states)}")
 
     def check_failed_units(self):
         """systemctl list-units --failed via SSH. Skipped when SSH is down."""
@@ -706,15 +900,30 @@ class Friday:
             return
         rc, out, _err = self.ssh_logged("systemctl list-units --failed")
         if rc != 0:
-            self.log("warn", f"Failed-units check returned rc={rc}")
+            self.think(
+                "warn", "Failed-units check didn't run",
+                "I check for failed services so a quiet failure doesn't "
+                "sit unnoticed — but the check itself didn't return.",
+                "I ran systemctl list-units --failed.",
+                f"It returned rc={rc}, so I couldn't see the list this round.")
             return
         failed = parse_failed_units(out)
         if failed:
             self._report_problem(
-                "warn", "Failed systemd units: " + ", ".join(failed))
+                "warn", "Failed systemd units: " + ", ".join(failed),
+                "Some services failed on their own — worth knowing about "
+                "before they cause trouble elsewhere.",
+                "I listed the failed units.",
+                "Failed: " + ", ".join(failed) + " — flagged for JARVIS.",
+                handoff_key="failed-units-" + "-".join(sorted(failed)),
+                handoff=("JARVIS", "handoff",
+                         "Failed systemd units: " + ", ".join(failed) + "."))
+        else:
+            self.note("no failed units")
 
     def check_containers(self):
         """Watched containers: Docker socket first, SSH fallback."""
+        running_names = []
         if self.docker is not None:
             for name in WATCH_CONTAINERS:
                 try:
@@ -722,35 +931,78 @@ class Friday:
                     running = container.attrs.get("State", {}).get("Status") == "running"
                 except Exception as e:  # noqa: BLE001 — container missing etc.
                     self._report_problem(
-                        "alert", f"Container {name} not found ({e})")
+                        "alert", f"Container {name} not found",
+                        f"A container I watch isn't there at all — it may "
+                        f"have been removed, so I can't restart it.",
+                        f"I looked for the {name} container.",
+                        f"Not found ({e}) — flagged for JARVIS.",
+                        handoff_key=f"container-missing-{name}",
+                        handoff=("JARVIS", "handoff",
+                                 f"Container {name} not found ({e}) — "
+                                 f"needs a human look."))
                     continue
                 if running:
+                    running_names.append(name)
                     continue
                 if not self._restart_allowed("container", name):
                     used = self.restarts.get(("container", name, _today()), 0)
                     self._report_problem(
-                        "alert", f"Container {name} is down and already "
-                        f"restarted {used}x today — not restarting again, "
-                        f"needs a human")
+                        "alert", f"Container {name} is down — not restarting again",
+                        f"I've already restarted {name} {used} times today "
+                        f"and it keeps going down, so restarting it again "
+                        f"would just loop — this needs a human.",
+                        f"I left {name} as it is.",
+                        "Still down — flagged for JARVIS.",
+                        handoff_key=f"container-cap-{name}",
+                        handoff=("JARVIS", "handoff",
+                                 f"Container {name} is down and I've already "
+                                 f"restarted it {used}x today — needs a "
+                                 f"human look."))
                     continue
                 try:
                     container.restart()
                     used = self._note_restart("container", name)
-                    self.log("warn", f"Container {name} was down — restarted "
-                             f"({used}/{MAX_RESTARTS_PER_DAY} today)")
+                    running_names.append(name)
+                    self.think(
+                        "warn", f"Container {name} was down — restarted",
+                        f"The {name} container had stopped, and the "
+                        f"dashboard depends on it — so I restarted it "
+                        f"rather than leaving it down.",
+                        f"I restarted {name} ({used}/{MAX_RESTARTS_PER_DAY} "
+                        f"today).",
+                        "It's running again.")
                 except Exception as e:  # noqa: BLE001 — restart failed
                     self._report_problem(
-                        "alert", f"Container {name} is down and restart "
-                        f"failed ({e})")
+                        "alert", f"Container {name} is down — restart failed",
+                        f"The {name} container had stopped, so I tried "
+                        f"restarting it — but the restart itself failed.",
+                        f"I restarted {name} via the Docker socket.",
+                        f"Still down ({e}) — flagged for JARVIS.",
+                        handoff_key=f"container-restart-fail-{name}",
+                        handoff=("JARVIS", "handoff",
+                                 f"Container {name} is down and its restart "
+                                 f"failed — needs a human look."))
+            if running_names:
+                self.note(f"containers running: {', '.join(running_names)}")
             return
         # No socket — fall back to SSH docker commands (whitelisted).
         if not self.ssh.enabled:
-            self.log("warn", "Docker socket unavailable and no SSH — "
-                     "container checks skipped this round")
+            self.think(
+                "warn", "Container checks skipped this round",
+                "The Docker socket is unavailable and I have no SSH "
+                "either, so I can't see whether the containers are up.",
+                "I tried the Docker socket, then SSH as a fallback.",
+                "Both unavailable — the containers are unchecked this round.")
             return
         rc, out, _err = self.ssh_logged("docker ps")
         if rc != 0:
-            self.log("warn", f"docker ps over SSH failed (rc={rc})")
+            self.think(
+                "warn", "Container list didn't come back",
+                "I list the containers over SSH when the Docker socket "
+                "isn't available — but that command failed too.",
+                "I ran docker ps over SSH.",
+                f"It returned rc={rc}, so I couldn't see the containers "
+                f"this round.")
             return
         running = set()
         for line in (out or "").splitlines()[1:]:
@@ -759,23 +1011,47 @@ class Friday:
                 running.add(fields[-1])
         for name in WATCH_CONTAINERS:
             if name in running:
+                running_names.append(name)
                 continue
             if not self._restart_allowed("container", name):
                 used = self.restarts.get(("container", name, _today()), 0)
                 self._report_problem(
-                    "alert", f"Container {name} is down and already "
-                    f"restarted {used}x today — not restarting again, "
-                    f"needs a human")
+                    "alert", f"Container {name} is down — not restarting again",
+                    f"I've already restarted {name} {used} times today "
+                    f"and it keeps going down — this needs a human.",
+                    f"I left {name} as it is.",
+                    "Still down — flagged for JARVIS.",
+                    handoff_key=f"container-cap-{name}",
+                    handoff=("JARVIS", "handoff",
+                             f"Container {name} is down and I've already "
+                             f"restarted it {used}x today — needs a human "
+                             f"look."))
                 continue
             rc2, _o2, _e2 = self.ssh_logged(f"docker restart {name}")
             if rc2 == 0:
                 used = self._note_restart("container", name)
-                self.log("warn", f"Container {name} was down — restarted "
-                         f"over SSH ({used}/{MAX_RESTARTS_PER_DAY} today)")
+                running_names.append(name)
+                self.think(
+                    "warn", f"Container {name} was down — restarted over SSH",
+                    f"The {name} container had stopped and the Docker "
+                    f"socket wasn't available, so I restarted it over SSH.",
+                    f"I ran docker restart {name} over SSH "
+                    f"({used}/{MAX_RESTARTS_PER_DAY} today).",
+                    "It's running again.")
             else:
                 self._report_problem(
-                    "alert", f"Container {name} is down and SSH restart "
-                    f"failed (rc={rc2})")
+                    "alert", f"Container {name} is down — SSH restart failed",
+                    f"The {name} container had stopped and the Docker "
+                    f"socket wasn't available, so I tried restarting it "
+                    f"over SSH — that failed too.",
+                    f"I ran docker restart {name} over SSH.",
+                    f"Still down (rc={rc2}) — flagged for JARVIS.",
+                    handoff_key=f"container-restart-fail-{name}",
+                    handoff=("JARVIS", "handoff",
+                             f"Container {name} is down and its SSH restart "
+                             f"failed — needs a human look."))
+        if running_names:
+            self.note(f"containers running: {', '.join(running_names)}")
 
     def check_http(self):
         for label, url, expected, ignore_cert in self.health_urls:
@@ -784,63 +1060,135 @@ class Friday:
                                  verify=not ignore_cert)
                 if r.status_code != expected:
                     self._report_problem(
-                        "warn", f"{label} returned HTTP {r.status_code} "
-                        f"(expected {expected}) at {url}")
+                        "warn", f"{label} answered HTTP {r.status_code} "
+                        f"(expected {expected})",
+                        f"The {label} page answered, but with the wrong "
+                        f"status — something is off even though the server "
+                        f"is reachable.",
+                        f"I loaded {url}.",
+                        f"HTTP {r.status_code} instead of {expected}.")
+                else:
+                    self.note(f"{label} {r.status_code}")
             except requests.RequestException as e:
                 self._report_problem(
-                    "alert", f"{label} is unreachable at {url} "
-                    f"({type(e).__name__}: {e})")
+                    "alert", f"{label} is unreachable",
+                    f"{label} isn't answering at all — that's a page you "
+                    f"actually use, so it matters more than a slow one.",
+                    f"I tried to load {url}.",
+                    f"Unreachable ({type(e).__name__}: {e}) — flagged for "
+                    f"JARVIS.",
+                    handoff_key=f"http-down-{label}",
+                    handoff=("JARVIS", "handoff",
+                             f"{label} is unreachable at {url} — needs a "
+                             f"human look."))
 
     def check_host_resources(self):
-        """Disk / memory / load via SSH (or locally in dry-run)."""
+        """Disk / memory / load via SSH (or locally in dry-run).
+
+        Healthy numbers are round notes for the calm line, not events —
+        only problems get a thought of their own.
+        """
         rc, out, err = self.host_command("df -h")
-        if self.ssh.enabled:
-            self.log("info", f"SSH df -h → rc={rc} {_short(out) or _short(err)}")
         if rc == 0:
             try:
                 pct = parse_df(out)
+                self.note(f"disk {pct}% used")
                 if pct > DISK_WARN_PCT:
                     self._report_problem(
-                        "warn", f"Root disk is {pct}% full "
-                        f"(over {DISK_WARN_PCT}%)")
+                        "warn", f"Root disk is {pct}% full",
+                        "The disk is filling up — if it fills completely, "
+                        "the dashboard and Jellyfin will stop working.",
+                        "I checked disk usage.",
+                        f"{pct}% used (over the {DISK_WARN_PCT}% line) — "
+                        f"flagged for JARVIS.",
+                        handoff_key="disk-full",
+                        handoff=("JARVIS", "handoff",
+                                 f"Root disk is {pct}% full — needs a "
+                                 f"clean-up."))
             except (ValueError, IndexError) as e:
-                self.log("warn", f"Could not parse df output ({e})")
+                self.think("warn", "Disk reading didn't parse",
+                           "I checked the disk but the numbers came back in "
+                           "a shape I couldn't read.",
+                           "I ran df -h.",
+                           f"Parse failed ({e}).")
         elif rc is None:
-            self.log("warn", f"Disk check unavailable ({_short(err)})")
+            self.think("warn", "Disk check unavailable",
+                       "I couldn't run the disk check at all, so I don't "
+                       "know how full the disk is.",
+                       "I tried df -h.",
+                       f"Unavailable ({_short(err)}).")
         else:
-            self.log("warn", f"df -h failed (rc={rc})")
+            self.think("warn", f"Disk check failed (rc={rc})",
+                       "The disk check itself failed, so I don't know how "
+                       "full the disk is.",
+                       "I ran df -h.",
+                       f"It returned rc={rc}.")
         rc, out, err = self.host_command("free -m")
-        if self.ssh.enabled:
-            self.log("info", f"SSH free -m → rc={rc} {_short(out) or _short(err)}")
         if rc == 0:
             try:
                 pct = parse_free(out)
+                self.note(f"memory {pct:.0f}% used")
                 if pct > MEM_WARN_PCT:
                     self._report_problem(
-                        "warn", f"Memory is {pct:.0f}% used "
-                        f"(over {MEM_WARN_PCT}%)")
+                        "warn", f"Memory is {pct:.0f}% used",
+                        "Memory is nearly full — the server will start "
+                        "slowing down or killing things if it runs out.",
+                        "I checked memory usage.",
+                        f"{pct:.0f}% used (over the {MEM_WARN_PCT}% line) — "
+                        f"flagged for JARVIS.",
+                        handoff_key="memory-full",
+                        handoff=("JARVIS", "handoff",
+                                 f"Memory is {pct:.0f}% used — needs a "
+                                 f"human look."))
             except (ValueError, IndexError) as e:
-                self.log("warn", f"Could not parse free output ({e})")
+                self.think("warn", "Memory reading didn't parse",
+                           "I checked memory but the numbers came back in "
+                           "a shape I couldn't read.",
+                           "I ran free -m.",
+                           f"Parse failed ({e}).")
         elif rc is None:
-            self.log("warn", f"Memory check unavailable ({_short(err)})")
+            self.think("warn", "Memory check unavailable",
+                       "I couldn't run the memory check at all.",
+                       "I tried free -m.",
+                       f"Unavailable ({_short(err)}).")
         else:
-            self.log("warn", f"free -m failed (rc={rc})")
+            self.think("warn", f"Memory check failed (rc={rc})",
+                       "The memory check itself failed.",
+                       "I ran free -m.",
+                       f"It returned rc={rc}.")
         rc, out, err = self.host_command("uptime")
-        if self.ssh.enabled:
-            self.log("info", f"SSH uptime → rc={rc} {_short(out) or _short(err)}")
         if rc == 0:
             try:
                 load = parse_uptime(out)
+                self.note(f"load {load}")
                 if load > LOAD_WARN:
                     self._report_problem(
-                        "warn", f"1-min load average is {load} "
-                        f"(over {LOAD_WARN} on 4 vCPUs)")
+                        "warn", f"1-min load average is {load}",
+                        "The server is busier than usual — if the load "
+                        "stays high, things will feel slow.",
+                        "I checked the load average.",
+                        f"1-min load {load} (over {LOAD_WARN} on 4 vCPUs) — "
+                        f"flagged for JARVIS.",
+                        handoff_key="load-high",
+                        handoff=("JARVIS", "handoff",
+                                 f"1-min load average is {load} — needs a "
+                                 f"human look."))
             except (ValueError, IndexError) as e:
-                self.log("warn", f"Could not parse uptime output ({e})")
+                self.think("warn", "Load reading didn't parse",
+                           "I checked the load but the numbers came back in "
+                           "a shape I couldn't read.",
+                           "I ran uptime.",
+                           f"Parse failed ({e}).")
         elif rc is None:
-            self.log("warn", f"Load check unavailable ({_short(err)})")
+            self.think("warn", "Load check unavailable",
+                       "I couldn't run the load check at all.",
+                       "I tried uptime.",
+                       f"Unavailable ({_short(err)}).")
         else:
-            self.log("warn", f"uptime failed (rc={rc})")
+            self.think("warn", f"Load check failed (rc={rc})",
+                       "The load check itself failed.",
+                       "I ran uptime.",
+                       f"It returned rc={rc}.")
 
     def check_certs(self):
         for domain in self.cert_domains:
@@ -864,7 +1212,16 @@ class Friday:
                     error = f"{type(e).__name__}: {e}"
             if days is None:
                 self._report_problem(
-                    "warn", f"Could not check TLS cert for {domain} ({error})")
+                    "warn", f"Could not check the TLS cert for {domain}",
+                    "I couldn't read the certificate, so I can't tell "
+                    "when it expires — and an expired certificate locks "
+                    "everyone out of the site.",
+                    "I tried to read the certificate.",
+                    f"Check failed ({error}) — flagged for JARVIS.",
+                    handoff_key=f"cert-check-fail-{domain}",
+                    handoff=("JARVIS", "handoff",
+                             f"Could not check the TLS cert for {domain} "
+                             f"({error})."))
                 continue
             if days < CERT_WARN_DAYS:
                 key = (domain, _today())
@@ -872,8 +1229,18 @@ class Friday:
                     continue
                 self.cert_warned.add(key)
                 self._report_problem(
-                    "warn", f"TLS cert for {domain} expires in {days} "
-                    f"day(s) — renew soon")
+                    "warn", f"TLS cert for {domain} expires in {days} day(s)",
+                    "The certificate runs out soon — if it expires, the "
+                    "site will show a security warning and nobody will be "
+                    "able to open it.",
+                    "I checked the certificate expiry.",
+                    f"Expires in {days} day(s) — flagged for JARVIS to renew.",
+                    handoff_key=f"cert-expiry-{domain}",
+                    handoff=("JARVIS", "handoff",
+                             f"TLS cert for {domain} expires in {days} "
+                             f"day(s) — flagging for renewal."))
+            else:
+                self.note(f"{domain} cert {days}d")
 
     def check_queue(self):
         """Queue watch (5-min check).
@@ -887,7 +1254,9 @@ class Friday:
             return  # API unreachable — already logged by the API client
         if pending == 0:
             self.queue_last = (0, time.time())
+            self.note("queue empty")
             return
+        self.note(f"queue: {pending} pending")
         if self.queue_enabled:
             return  # the queue processor (below) handles these
         agents = self.api.agents()
@@ -901,8 +1270,15 @@ class Friday:
         if pending == last_count and time.time() - last_time < 3600:
             return  # already reported this count within the hour
         self.queue_last = (pending, time.time())
-        self.log("info", f"{pending} item(s) waiting in the upload queue — "
-                 f"no queue worker online, holding for JARVIS")
+        self.think(
+            "info", f"{pending} item(s) waiting in the upload queue",
+            "There are uploads waiting and no queue worker is online, "
+            "so nobody is going to pick them up unless someone is told.",
+            "I checked the queue and who's online.",
+            "Holding them for DUM-E — flagged on the conversation feed.",
+            handoff=("DUM-E", "handoff",
+                     f"{pending} item(s) waiting in the upload queue — "
+                     f"no queue worker online."))
 
     # -- queue processing (phase 2) ----------------------------------
 
@@ -1287,20 +1663,60 @@ class Friday:
                        f"analysing it ({e})")
         resolved = self.api.queue_resolve(item_id, status, summary)
         if not resolved:
-            self.log("alert", f"Upload #{item_id}: analysed as {status} "
-                     f"but the resolve call failed — item is stuck in "
-                     f"processing")
+            self.think(
+                "alert", f"Upload #{item_id}: analysed but stuck",
+                f"I analysed the upload but the dashboard wouldn't "
+                f"accept the result, so the item is stuck in 'processing' "
+                f"and would wait forever.",
+                "I analysed the photos and tried to mark the item as "
+                f"{status}.",
+                "The resolve call failed — flagged for JARVIS.",
+                handoff=("JARVIS", "handoff",
+                         f"Upload #{item_id} analysed as {status} but the "
+                         f"resolve call failed — item stuck in processing."))
             return True
         level = "info" if status == "done" else \
             "warn" if status == "needs_review" else "alert"
-        self.log(level, f"Upload #{item_id}: {summary}")
+        if status == "done":
+            self.think(
+                level, f"Upload #{item_id} analysed",
+                "A new upload came in, and it's my job to work out what "
+                "it is before it reaches the log.",
+                f"I looked at the photos with {self.vision_model}.",
+                summary)
+        elif status == "needs_review":
+            self.think(
+                level, f"Upload #{item_id} needs a human look",
+                "I looked at the photos but I'm not confident enough to "
+                "log them as fact — guessing would put wrong food or "
+                "money in the log.",
+                f"I looked at the photos with {self.vision_model}.",
+                f"{summary} — flagged for JARVIS instead of guessing.",
+                handoff=("JARVIS", "handoff",
+                         f"Upload #{item_id} needs a human look: "
+                         f"{summary}"))
+        else:
+            self.think(
+                level, f"Upload #{item_id} failed to analyse",
+                "Something went wrong while I was analysing the upload, "
+                "so I marked it failed rather than leaving it stuck.",
+                "I tried to analyse the photos.",
+                f"{summary} — flagged for JARVIS.",
+                handoff=("JARVIS", "handoff",
+                         f"Upload #{item_id} failed to analyse: {summary}"))
         return True
 
     # -- full check --------------------------------------------------
 
     def run_check(self):
-        """One full check round. Never raises; every failure is an event."""
+        """One full check round. Never raises; every failure is an event.
+
+        When nothing is wrong, the round logs exactly one calm line
+        ("All four host services are up — nothing to fix"), with the
+        round's notes as its detail — not a wall of per-check lines.
+        """
         self.issues = []
+        self._round_notes = []
         self.heartbeat("working", "Running scheduled checks…")
         for step, fn in (
             ("host services", self.check_host_services),
@@ -1315,15 +1731,263 @@ class Friday:
                 fn()
             except Exception as e:  # noqa: BLE001 — one bad check must
                 # never kill the loop or the other checks
-                self.log("warn", f"Check step '{step}' crashed ({e})")
+                self.issues.append(f"Check step '{step}' crashed")
+                self.think(
+                    "warn", f"Check step '{step}' crashed",
+                    f"The '{step}' check itself broke — I still don't "
+                    f"know whether that part of the server is healthy.",
+                    f"I ran the '{step}' check.",
+                    f"It crashed ({e}) — flagged for JARVIS.",
+                    handoff=("JARVIS", "handoff",
+                             f"FRIDAY's '{step}' check crashed ({e})."))
         if self.issues:
             self.heartbeat(
                 "warning",
                 f"{len(self.issues)} issue(s) need attention — see activity feed",
                 last_action=self.issues[-1])
         else:
+            detail = "Checked: " + "; ".join(self._round_notes) \
+                if self._round_notes else "Everything I watch is healthy."
+            self.think(
+                "info", "Health check: all clear — nothing to fix",
+                "I ran the full round of checks and nothing needs "
+                "attention, so there's nothing to do — just the calm line.",
+                "I ran the scheduled checks.",
+                detail)
             self.heartbeat("online", "All services healthy",
                            last_action="Scheduled checks passed — all services healthy")
+
+    # -- task inbox (phase 3) --------------------------------------
+
+    def _restart_service(self, name):
+        """Restart a host service via SSH and verify it. Returns
+        (ok, reply) — the reply is plain English for the requester."""
+        if not self.ssh.enabled:
+            return False, (f"I can't restart {name} — I have no SSH "
+                           f"access to the server right now.")
+        rc, _o, _e = self.ssh_logged(f"systemctl restart {name}")
+        if rc != 0:
+            return False, (f"I tried to restart {name} but the restart "
+                           f"failed (rc={rc}).")
+        rc, out, _e = self.ssh_logged(f"systemctl is-active {name}")
+        if rc == 0 and out.strip() == "active":
+            used = self._note_restart("service", name)
+            return True, (f"{name} is back up and active (restart {used} "
+                          f"of {MAX_RESTARTS_PER_DAY} today).")
+        return False, (f"I restarted {name} but it still isn't active "
+                       f"({out.strip() or 'unknown'}).")
+
+    def _restart_container(self, name):
+        """Restart a container (Docker socket first, SSH fallback).
+        Returns (ok, reply)."""
+        if self.docker is not None:
+            try:
+                self.docker.containers.get(name).restart()
+                used = self._note_restart("container", name)
+                return True, (f"{name} is running again (restart {used} "
+                              f"of {MAX_RESTARTS_PER_DAY} today).")
+            except Exception as e:  # noqa: BLE001 — missing / restart failed
+                return False, (f"I tried to restart {name} but it failed "
+                               f"({e}).")
+        if self.ssh.enabled:
+            rc, _o, _e = self.ssh_logged(f"docker restart {name}")
+            if rc == 0:
+                used = self._note_restart("container", name)
+                return True, (f"{name} is running again (restart {used} "
+                              f"of {MAX_RESTARTS_PER_DAY} today).")
+            return False, (f"I tried to restart {name} over SSH but it "
+                           f"failed (rc={rc}).")
+        return False, (f"I can't restart {name} — the Docker socket and "
+                       f"SSH are both unavailable.")
+
+    def _resources_report(self):
+        """Plain-English disk / memory / load numbers, or why they
+        couldn't be read."""
+        parts = []
+        rc, out, err = self.host_command("df -h")
+        if rc == 0:
+            try:
+                parts.append(f"disk {parse_df(out)}% used")
+            except (ValueError, IndexError):
+                parts.append("disk reading didn't parse")
+        else:
+            parts.append(f"disk check unavailable ({_short(err) or rc})")
+        rc, out, err = self.host_command("free -m")
+        if rc == 0:
+            try:
+                parts.append(f"memory {parse_free(out):.0f}% used")
+            except (ValueError, IndexError):
+                parts.append("memory reading didn't parse")
+        else:
+            parts.append(f"memory check unavailable ({_short(err) or rc})")
+        rc, out, err = self.host_command("uptime")
+        if rc == 0:
+            try:
+                parts.append(f"1-min load {parse_uptime(out)}")
+            except (ValueError, IndexError):
+                parts.append("load reading didn't parse")
+        else:
+            parts.append(f"load check unavailable ({_short(err) or rc})")
+        return "Right now: " + ", ".join(parts) + "."
+
+    def _certs_report(self):
+        """Plain-English certificate expiry for every watched domain."""
+        parts = []
+        for domain in self.cert_domains:
+            days = None
+            if self.ssh.enabled:
+                rc, out, _e = self.ssh_logged(
+                    f"openssl s_client -connect {domain}:443 "
+                    f"-servername {domain}")
+                if rc == 0:
+                    try:
+                        days = cert_days_left_openssl_output(out)
+                    except ValueError:
+                        days = None
+            else:
+                try:
+                    days = cert_days_left_python(domain)
+                except Exception:  # noqa: BLE001 — handshake/DNS failed
+                    days = None
+            parts.append(f"{domain}: {days} day(s) left"
+                         if days is not None
+                         else f"{domain}: couldn't check")
+        return "Certificates — " + "; ".join(parts) + "."
+
+    def handle_task(self, task):
+        """Claim one task, do it, reply. Returns True when handled.
+
+        Every outcome ends in a task reply, a thought-triple event and
+        a message to the requester — never a fake success, never an
+        invented result.
+        """
+        task_id = task.get("id")
+        request = (task.get("request") or "").strip()
+        requested_by = task.get("requested_by") or "Wenura"
+        if not self.api.task_claim(task_id, NAME):
+            return False  # claimed by someone else / API error
+        doing_now = self._current_task  # what she was doing before this task
+        self.heartbeat("working", f"Asked: {request[:80]}")
+        reply_to = requested_by if requested_by in CREW else "JARVIS"
+        intent, target = parse_task_request(request)
+        status = "done"
+        if intent == "unknown":
+            status = "declined"
+            reply = ("I can't do that one — here's what I can do: "
+                     + CAPABILITY_LIST)
+            reason = ("The request didn't match anything I know how to "
+                      "do, and I'd rather say so than guess.")
+            action = ("I read the request and checked it against my "
+                      "capabilities.")
+        elif target in BLOCKED_RESTARTS:
+            status = "declined"
+            reply = (f"I can't restart {target} — "
+                     f"{BLOCKED_RESTARTS[target]}, so I'd cut myself off. "
+                     f"A human has to do that one.")
+            reason = (f"You asked me to restart {target}, but "
+                      f"{BLOCKED_RESTARTS[target]}.")
+            action = "I checked whether the restart was safe to do."
+        elif intent == "restart_service":
+            if not self._restart_allowed("service", target):
+                used = self.restarts.get(("service", target, _today()), 0)
+                status = "declined"
+                reply = (f"I've already restarted {target} {used} times "
+                         f"today, so I'm not restarting it again — it "
+                         f"keeps failing and needs a human.")
+                reason = (f"{target} keeps failing even after restarts, "
+                          f"so another restart would just loop.")
+                action = "I checked how many times I've restarted it today."
+            else:
+                ok, reply = self._restart_service(target)
+                reason = (f"You asked me to restart {target}, and it's "
+                          f"one of the services I'm allowed to restart.")
+                action = f"I restarted {target} and checked it came back."
+                if not ok:
+                    self.handoff_once(
+                        f"task-restart-fail-{target}", "JARVIS", "handoff",
+                        f"Task restart of {target} failed: {reply}")
+        elif intent == "restart_container":
+            if not self._restart_allowed("container", target):
+                used = self.restarts.get(("container", target, _today()), 0)
+                status = "declined"
+                reply = (f"I've already restarted {target} {used} times "
+                         f"today, so I'm not restarting it again — it "
+                         f"keeps failing and needs a human.")
+                reason = (f"{target} keeps failing even after restarts, "
+                          f"so another restart would just loop.")
+                action = "I checked how many times I've restarted it today."
+            else:
+                ok, reply = self._restart_container(target)
+                reason = (f"You asked me to restart {target}, and it's "
+                          f"one of the containers I'm allowed to restart.")
+                action = f"I restarted {target} and checked it came back."
+                if not ok:
+                    self.handoff_once(
+                        f"task-restart-fail-{target}", "JARVIS", "handoff",
+                        f"Task restart of {target} failed: {reply}")
+        elif intent == "status":
+            self.run_check()
+            if self.issues:
+                reply = ("Not all clear — " + "; ".join(self.issues)
+                         + ". I've flagged each one on the activity feed.")
+            else:
+                reply = ("All clear — " + "; ".join(self._round_notes)
+                         + "." if self._round_notes
+                         else "All clear — everything I watch is healthy.")
+            reason = "You asked how the server is doing, so I ran the full round of checks."
+            action = "I ran the scheduled checks."
+        elif intent == "resources":
+            reply = self._resources_report()
+            reason = "You asked for the server's numbers, so I read them live."
+            action = "I checked disk, memory and load."
+        elif intent == "certs":
+            reply = self._certs_report()
+            reason = "You asked about the certificates, so I checked when each one expires."
+            action = "I read the certificate expiry for every site."
+        elif intent == "queue":
+            pending = self.api.queue_pending()
+            if pending is None:
+                reply = "I couldn't reach the dashboard to count the queue — try again in a minute."
+            elif pending == 0:
+                reply = "The upload queue is empty — nothing waiting."
+            else:
+                reply = (f"{pending} item(s) waiting in the upload queue"
+                         + (" — I'm working through them."
+                            if self.queue_enabled
+                            else " — queue processing is off, so they're "
+                            "waiting for someone to pick them up."))
+            reason = "You asked about the upload queue, so I counted what's waiting."
+            action = "I checked the queue."
+        else:  # intent == "doing"
+            reply = f"Right now I'm {doing_now}."
+            reason = "You asked what I'm doing, so I checked my current task."
+            action = "I looked at what I'm working on."
+        self.api.task_resolve(task_id, status, reply)
+        self.think("info" if status == "done" else "warn",
+                   f"Task: {request[:80]}",
+                   reason, action, f"Result: {reply}")
+        self.api.message(reply_to, "reply",
+                         f"Re: '{request[:80]}' — {reply}")
+        if self.issues:
+            self.heartbeat(
+                "warning",
+                f"{len(self.issues)} issue(s) need attention — see activity feed")
+        else:
+            self.heartbeat("online", "All services healthy")
+        return True
+
+    def poll_tasks(self):
+        """Poll the task inbox and handle each pending task. Never raises."""
+        tasks = self.api.tasks("pending")
+        if not tasks:
+            return
+        for task in tasks:
+            try:
+                self.handle_task(task)
+            except Exception as e:  # noqa: BLE001 — one bad task must
+                # never kill the loop
+                print(f"[{NAME}] task {task.get('id')} crashed ({e})",
+                      file=sys.stderr)
 
 
 def build_docker_client(dry_run):
@@ -1382,7 +2046,8 @@ def main():
 
     print(f"[{NAME}] starting — dashboard {DASHBOARD_URL}, "
           f"heartbeat {HEARTBEAT_SECONDS}s, check {CHECK_SECONDS}s, "
-          f"queue {QUEUE_SECONDS}s, ollama {OLLAMA_URL}, "
+          f"queue {QUEUE_SECONDS}s, tasks {TASK_SECONDS}s, "
+          f"ollama {OLLAMA_URL}, "
           f"SSH {'enabled' if ssh.enabled else 'disabled'}",
           flush=True)
     if not os.path.isdir(friday.data_dir):
@@ -1393,11 +2058,13 @@ def main():
     friday.heartbeat("online", "Starting up…")
     friday.run_check()
     friday.process_one_queue_item()
+    friday.poll_tasks()
     if args.once:
         print(f"[{NAME}] --once: done", flush=True)
         return
     last_check = time.monotonic()
     last_queue = time.monotonic()
+    last_task = time.monotonic()
     while not STOP:
         time.sleep(HEARTBEAT_SECONDS)
         if STOP:
@@ -1408,6 +2075,12 @@ def main():
             except Exception as e:  # noqa: BLE001 — never kill the loop
                 print(f"[{NAME}] queue poll crashed ({e})", file=sys.stderr)
             last_queue = time.monotonic()
+        if time.monotonic() - last_task >= TASK_SECONDS:
+            try:
+                friday.poll_tasks()
+            except Exception as e:  # noqa: BLE001 — never kill the loop
+                print(f"[{NAME}] task poll crashed ({e})", file=sys.stderr)
+            last_task = time.monotonic()
         if time.monotonic() - last_check >= CHECK_SECONDS:
             friday.run_check()
             last_check = time.monotonic()

@@ -258,11 +258,15 @@ From `~/stacks/dashboard/` on the VPS, after `git pull`:
 ```
 # 1. Back up the live DB
 docker cp dashboard:/data/dashboard.db ./dashboard.db.bak-YYYYMMDD
-# 2. Migrate (user_version 1 -> 3: 002 seeds the 5 agents, 003 adds the
-#    upload-queue file columns; idempotent, keeps all rows)
-docker compose exec dashboard python migrations/migrate.py
-# 3. Rebuild + restart the dashboard
+# 2. Rebuild + restart the dashboard FIRST — the code is baked into the
+#    Docker image (COPY), not volume-mounted, so migrating before the
+#    rebuild would run the OLD image's migrate.py and apply nothing
 docker compose up -d --build
+# 3. Migrate (user_version 1 -> 4: 002 seeds the 5 agents, 003 adds the
+#    upload-queue file columns, 004 adds agent_messages + agent_tasks
+#    and the agent_events reason/detail columns; idempotent, keeps
+#    all rows)
+docker compose exec dashboard python migrations/migrate.py
 # 4. Start FRIDAY (after the checklist above)
 docker compose -f agents/friday/docker-compose.yml up -d --build
 # 5. Phase 2 only: pull the vision model, then restart FRIDAY so it
@@ -360,6 +364,116 @@ docker compose -f agents/friday/docker-compose.yml up -d --build
    within ~2 min (the first vision call on CPU can take a couple of
    minutes).
 
+## Phase 3 — Thought logs, crew talk, Ask FRIDAY, Agents hub (built now)
+
+The reference images for this phase: a dark AgentOS-style dashboard
+(gauges + activity), a workflow node view, and a 3D node-graph canvas.
+The hub is designed dark-first — the dashboard's light/dark toggle
+still works, but the green glow, rounded cards and node graph are
+built for dark mode.
+
+### FRIDAY thinks out loud
+
+Every check/action now logs a thought triple on `agent_events` —
+`event` stays the short headline, `reason` is WHY she did it, `detail`
+is WHAT she did + WHAT happened, all in plain English, the way JARVIS
+explains things:
+
+- Thought: "Jellyfin hasn't answered for two checks, so it may have
+  crashed — I'll look at its recent logs before restarting it, in case
+  the logs say why." Action: "Restarted the jellyfin service."
+  Result: "Jellyfin is answering again (302)."
+- A healthy check round logs exactly **one** calm line —
+  "Health check: all clear — nothing to fix" — with the round's notes
+  as its detail ("Checked: host services active: jellyfin, nginx…;
+  disk 30% used; …"), not a wall of per-check lines.
+
+The per-command SSH lines no longer go to the feed at all: they go to
+container stdout (`docker logs friday` is the audit trail for her
+terminal access). The one-line local-LLM summary (dolphin-mistral,
+60 s timeout, template fallback) is still only for non-routine
+problems, appended to the detail — it never blocks the loop.
+
+### Agents talk to each other
+
+`agent_messages` — `id, from_agent, to_agent, kind, message, created_at`.
+FRIDAY posts a message whenever she hands something off: to JARVIS
+when she finds something she can't fix ("Certs expire in 26 days —
+flagging for renewal"), to DUM-E when queue work is waiting, to JARVIS
+when an upload needs a human look. Handoffs are deduped to once per
+key per day so a persistent problem doesn't spam the feed. JARVIS
+posts messages from chat the same way (`POST /api/agents/message`,
+key auth). Nothing is seeded — only real messages appear.
+
+### Ask FRIDAY — the task inbox
+
+`agent_tasks` — `id, agent, request, requested_by, status
+(pending / working / done / declined), reply, created_at, updated_at`.
+The Agents tab has a text box ("Ask FRIDAY…") that posts to
+`POST /api/agents/tasks` (session auth — the web form). FRIDAY polls
+the inbox every 60 s (`FRIDAY_TASK_SECONDS`) and maps the request to
+her whitelisted capabilities:
+
+- restart a service/container (jellyfin / nginx / mysql / tailscaled /
+  docker / dashboard / portainer / ollama / open-webui)
+- status/health report, disk/memory/load report, certificate report,
+  upload-queue status, "what are you doing"
+
+She executes through her existing SSH/docker paths, then replies via
+the task reply + an `agent_message` to the requester + an event with
+the thought triple. Two hard limits: **restarting docker or
+tailscaled is always declined** — either would cut her own connection
+— and restarts still respect the 3-per-day cap. Requests outside her
+capabilities get a polite decline listing what she CAN do — never a
+fake success, never an invented result.
+
+### The Agents hub (redesigned tab)
+
+- **Top:** the five agent cards (same roster), each with a status pill,
+  current task with animated thinking dots, and connector chips
+  (FRIDAY: Docker, SSH, Ollama, Dashboard API; JARVIS: Chat, Calendar,
+  Gmail; EDITH: Phone; DUM-E: Upload queue; U: —).
+- **FRIDAY health gauges:** checks run, restarts performed, queue items
+  processed, warnings — computed live from `agent_events` /
+  `agent_tasks` / `upload_queue`, simple numbers + bars, nothing faked.
+- **Middle:** a live node graph (inline SVG, fixed node positions,
+  curved edges). When a message passes between two agents, the edge
+  between them pulses/glows green for a few seconds.
+- **Bottom, two columns:** (a) the live conversation feed
+  ("FRIDAY → JARVIS: certs expire in 26 days…", newest first);
+  (b) the thought log — FRIDAY's thought → action → result cards,
+  newest first.
+- **Ask FRIDAY** box with the open tasks + their replies underneath.
+- **Dynamic:** JavaScript polls `GET /api/hub` (session auth — one
+  bundle: roster, events, messages, tasks, gauges) every 10 s and
+  updates the tab in place, no reload, with smooth CSS transitions.
+  The other five tabs are untouched.
+
+### Migration 004
+
+`migrations/004_agent_talk.sql` + `migrations/migrate.py`
+(`TARGET_VERSION = 4`, idempotent, same pattern as 001–003): creates
+`agent_messages` + `agent_tasks`, adds `agent_events.reason` and
+`agent_events.detail`. `schema.sql` is updated to v4 for fresh installs.
+
+### Deploy steps for phase 3 (on the VPS, in `~/stacks/dashboard/`, after `git pull`)
+
+```
+# 1. Back up the live DB
+docker cp dashboard:/data/dashboard.db ./dashboard.db.bak-YYYYMMDD
+# 2. Rebuild the dashboard FIRST (code is baked into the image —
+#    migrating before the rebuild runs the old migrate.py)
+docker compose up -d --build
+# 3. Migrate (user_version 3 -> 4; idempotent, keeps all rows)
+docker compose exec dashboard python migrations/migrate.py
+# 4. Rebuild + restart FRIDAY (new thought logging + task inbox)
+docker compose -f agents/friday/docker-compose.yml up -d --build
+# 5. Check: docker logs friday --tail 30 (one calm "Health check:
+#    all clear" line per healthy round, no per-command event spam);
+#    open the Agents tab, ask FRIDAY "how's the disk?" and watch the
+#    task flip to done with her reply within ~1 min.
+```
+
 ## U — the queue manager (not built yet)
 
 FRIDAY processes the queue itself now (phase 2), so U's role is open.
@@ -387,11 +501,18 @@ can chew through alongside ops.
 
 ## The Agents tab
 
-Fifth tab on the dashboard (after Groceries). Five agent cards — icon,
-name, role, host, status pill with a pulsing dot when online/working,
-current-task line (animated "thinking" dots while working), last seen,
-last action — and an activity feed underneath with the latest 20 events.
-Off agents are dimmed and say "Still off — not built yet."
+The mission-control hub (redesigned in phase 3 — see "Phase 3"
+above). Five agent cards on top — icon, name, role, status pill with a
+pulsing dot when online/working, current-task line (animated
+"thinking" dots while working), connector chips showing what each
+agent is wired to, last seen, last action — then FRIDAY's health
+gauges (checks run, restarts, queue items processed, warnings), a
+live node graph where the edge between two agents glows when a
+message passes between them, an "Ask FRIDAY" box with the open tasks
++ replies underneath, and two columns below: the live conversation
+feed and FRIDAY's thought log (why / what she did / what happened).
+The tab polls `GET /api/hub` every 10 s and updates in place. Off
+agents are dimmed and say "Still off — not built yet."
 
 ## The Uploads tab
 

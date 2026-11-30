@@ -5,7 +5,8 @@ One page, six tabs (Overview / Calories / Finance / Groceries / Agents /
 Uploads), SQLite.
 - Web UI: single-user login, password from DASHBOARD_PASSWORD, session cookie.
 - JSON API for JARVIS: all /api/* routes need X-Api-Key == DASHBOARD_API_KEY,
-  except POST /api/uploads which uses the logged-in session (browser form).
+  except POST /api/uploads, POST /api/agents/tasks and GET /api/hub,
+  which use the logged-in session (browser forms / live poller).
 - No secrets in code: everything sensitive comes from env vars.
 
 Data model (v4):
@@ -18,7 +19,11 @@ Data model (v4):
   (fresh / used / expired), optionally linked to a shopping transaction.
 - agents: the personified-agent roster (JARVIS / EDITH / FRIDAY / DUM-E /
   U). Agents heartbeat their own row (status, current_task, last_seen).
-- agent_events: the activity feed — every agent action is one plain line.
+- agent_events: the activity feed — every agent action is one plain line,
+  plus FRIDAY's thought triple (reason = why, detail = what happened).
+- agent_messages: the crew's conversation — real messages between agents.
+- agent_tasks: the Ask FRIDAY inbox — requests from the Agents tab that
+  FRIDAY claims and resolves with a reply.
 - upload_queue: items waiting to be processed into the DB. FRIDAY claims
   one pending item at a time, analyses its photos with the local vision
   model (llava on Ollama), writes the resulting rows through the API and
@@ -191,6 +196,33 @@ AGENT_SEED = [
 ]
 AGENT_ICONS = {"JARVIS": "bot", "EDITH": "phone", "FRIDAY": "server",
                "DUM-E": "wrench", "U": "inbox"}
+# What each agent is wired to — shown as connector chips on the Agents hub.
+AGENT_CONNECTORS = {
+    "JARVIS": ["Chat", "Calendar", "Gmail"],
+    "EDITH": ["Phone"],
+    "FRIDAY": ["Docker", "SSH", "Ollama", "Dashboard API"],
+    "DUM-E": ["Upload queue"],
+    "U": [],
+}
+# Fixed node positions for the Agents hub graph (viewBox 0 0 760 260).
+# JARVIS sits in the middle as orchestrator; the others orbit her.
+HUB_NODE_POSITIONS = {
+    "JARVIS": (380, 128),
+    "FRIDAY": (118, 54),
+    "EDITH": (642, 54),
+    "DUM-E": (118, 210),
+    "U": (642, 210),
+}
+# Edges between agents on the hub graph — a message between two agents
+# lights up the edge between them.
+HUB_EDGES = [
+    ("JARVIS", "FRIDAY"), ("JARVIS", "EDITH"), ("JARVIS", "DUM-E"),
+    ("JARVIS", "U"), ("FRIDAY", "DUM-E"), ("FRIDAY", "U"),
+]
+# Ask FRIDAY inbox + crew conversation (see docs/agents-design.md — phase 3).
+TASK_STATUSES = ("pending", "working", "done", "declined")
+# reply = FRIDAY answering a task; answer = answering a question.
+MESSAGE_KINDS = ("handoff", "note", "question", "answer", "reply")
 
 TX_CATEGORIES = ["Food & Drink", "Takeaway", "Groceries", "Transport",
                  "Shopping", "Entertainment", "Bills", "Rent", "Council Tax",
@@ -523,17 +555,18 @@ def dashboard():
         "ORDER BY spent DESC",
         (spend["month"],)).fetchall()
     bills = db.execute("SELECT * FROM bills ORDER BY due_day").fetchall()
-    # Agents roster + activity feed. A DB that hasn't had migration 002
-    # applied yet has no agents tables — degrade to empty lists instead
-    # of breaking the whole page (the API endpoints still need the tables).
-    try:
-        agents = [dict(r) for r in db.execute(
-            "SELECT * FROM agents ORDER BY id").fetchall()]
-        agent_events = [dict(r) for r in db.execute(
-            "SELECT * FROM agent_events ORDER BY created_at DESC, id DESC "
-            "LIMIT 20").fetchall()]
-    except sqlite3.Error:
-        agents, agent_events = [], []
+    # Agents roster + activity feed + crew conversation + task inbox +
+    # gauges. A DB that hasn't had migration 002/004 applied yet has no
+    # agent tables — degrade to empty lists / zero stats instead of
+    # breaking the whole page (the API endpoints still need the tables).
+    hub = _hub_data(db)
+    agents = hub["agents"]
+    agent_events = hub["agent_events"]
+    agent_messages = hub["agent_messages"]
+    agent_tasks = hub["agent_tasks"]
+    agent_stats = hub["agent_stats"]
+    agent_positions = hub["agent_positions"]
+    agent_edges = hub["agent_edges"]
     # Upload queue (newest first, latest 50). Same degrade rule: a DB
     # without the table (pre-migration-002) shows an empty queue.
     try:
@@ -551,6 +584,10 @@ def dashboard():
         groceries_by_purchase=groceries_by_purchase,
         groceries=groceries, expiring=expiring,
         agents=agents, agent_events=agent_events, agent_icons=AGENT_ICONS,
+        agent_connectors=AGENT_CONNECTORS,
+        agent_messages=agent_messages, agent_tasks=agent_tasks,
+        agent_stats=agent_stats,
+        agent_positions=agent_positions, agent_edges=agent_edges,
         queue_items=queue_items, upload_kinds=UPLOAD_KINDS,
         queue_statuses=UPLOAD_STATUSES,
         today=datetime.now().strftime("%Y-%m-%d"),
@@ -972,6 +1009,57 @@ def api_groceries_delete(item_id):
 
 # ---------------------------------------------------------------- agents API
 
+def _hub_data(db):
+    """Agents hub bundle: roster, events, messages, tasks, gauges.
+
+    On a DB without the agent tables (pre-migration 002/004) returns
+    empty lists / zero stats instead of raising — the dashboard route
+    degrades to an empty hub and the API endpoints still need the tables.
+    """
+    try:
+        agents = [dict(r) for r in db.execute(
+            "SELECT * FROM agents ORDER BY id").fetchall()]
+        agent_events = [dict(r) for r in db.execute(
+            "SELECT * FROM agent_events ORDER BY created_at DESC, id DESC "
+            "LIMIT 20").fetchall()]
+        agent_messages = [dict(r) for r in db.execute(
+            "SELECT * FROM agent_messages ORDER BY created_at DESC, id DESC "
+            "LIMIT 30").fetchall()]
+        agent_tasks = [dict(r) for r in db.execute(
+            "SELECT * FROM agent_tasks ORDER BY created_at DESC, id DESC "
+            "LIMIT 20").fetchall()]
+        agent_stats = {
+            # FRIDAY's calm "Health check: ..." line is logged once per
+            # healthy check round — counting those is counting check runs.
+            "checks": db.execute(
+                "SELECT COUNT(*) c FROM agent_events WHERE agent = 'FRIDAY' "
+                "AND event LIKE 'Health check:%'").fetchone()["c"],
+            "restarts": db.execute(
+                "SELECT COUNT(*) c FROM agent_events WHERE agent = 'FRIDAY' "
+                "AND event LIKE '%restarted%'").fetchone()["c"],
+            "queue_done": db.execute(
+                "SELECT COUNT(*) c FROM upload_queue WHERE status IN "
+                "('done', 'needs_review', 'failed')").fetchone()["c"],
+            "warnings": db.execute(
+                "SELECT COUNT(*) c FROM agent_events WHERE level IN "
+                "('warn', 'alert')").fetchone()["c"],
+            "messages": db.execute(
+                "SELECT COUNT(*) c FROM agent_messages").fetchone()["c"],
+        }
+    except sqlite3.Error:
+        return {"agents": [], "agent_events": [], "agent_messages": [],
+                "agent_tasks": [],
+                "agent_stats": {"checks": 0, "restarts": 0, "queue_done": 0,
+                                "warnings": 0, "messages": 0},
+                "agent_positions": HUB_NODE_POSITIONS,
+                "agent_edges": HUB_EDGES}
+    return {"agents": agents, "agent_events": agent_events,
+            "agent_messages": agent_messages, "agent_tasks": agent_tasks,
+            "agent_stats": agent_stats,
+            "agent_positions": HUB_NODE_POSITIONS,
+            "agent_edges": HUB_EDGES}
+
+
 @app.route("/api/agents", methods=["GET"])
 def api_agents_list():
     """The agent roster, seed order (JARVIS / EDITH / FRIDAY / DUM-E / U)."""
@@ -1034,8 +1122,11 @@ def api_agents_heartbeat():
 
 @app.route("/api/agents/event", methods=["POST"])
 def api_agents_event():
-    """Log one activity line: {"agent", "level", "event"}.
+    """Log one activity line: {"agent", "level", "event"
+    [, "reason", "detail"]}.
 
+    reason/detail are FRIDAY's thought triple (why she did it / what
+    happened) — both optional, stored when the DB has migration 004.
     Also updates that agent's last_action so the Agents tab card shows it.
     """
     err = api_auth()
@@ -1045,6 +1136,8 @@ def api_agents_event():
     agent = str(data.get("agent") or "").strip()
     level = str(data.get("level") or "info").strip().lower()
     event = str(data.get("event") or "").strip()
+    reason = str(data.get("reason") or "").strip() or None
+    detail = str(data.get("detail") or "").strip() or None
     if not agent or not event:
         return api_error(400, {"error": "agent and event are required"})
     if level not in AGENT_LEVELS:
@@ -1053,15 +1146,196 @@ def api_agents_event():
     row = db.execute("SELECT id FROM agents WHERE name = ?", (agent,)).fetchone()
     if row is None:
         return api_error(404, {"error": "unknown agent"})
-    cur = db.execute(
-        "INSERT INTO agent_events (agent, level, event) VALUES (?,?,?)",
-        (agent, level, event))
+    try:
+        cur = db.execute(
+            "INSERT INTO agent_events (agent, level, event, reason, detail) "
+            "VALUES (?,?,?,?,?)", (agent, level, event, reason, detail))
+    except sqlite3.Error:
+        # Pre-migration-004 DB has no reason/detail columns — the
+        # headline still lands.
+        cur = db.execute(
+            "INSERT INTO agent_events (agent, level, event) VALUES (?,?,?)",
+            (agent, level, event))
     db.execute("UPDATE agents SET last_action = ? WHERE name = ?",
                (event, agent))
     db.commit()
     row = db.execute("SELECT * FROM agent_events WHERE id = ?",
                      (cur.lastrowid,)).fetchone()
     return jsonify(dict(row)), 201
+
+
+@app.route("/api/agents/messages", methods=["GET"])
+def api_agents_messages():
+    """Latest 30 crew messages, newest first."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    return jsonify([dict(r) for r in db.execute(
+        "SELECT * FROM agent_messages ORDER BY created_at DESC, id DESC "
+        "LIMIT 30").fetchall()])
+
+
+@app.route("/api/agents/message", methods=["POST"])
+def api_agents_message():
+    """Post one crew message: {"from_agent", "to_agent", "kind", "message"}.
+
+    kind is one of: handoff / note / question / answer / reply (default
+    note). Both agents must exist in the roster — unknown names get 400,
+    so nobody can invent a conversation partner. Only real messages are
+    stored; nothing is seeded.
+    """
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    from_agent = str(data.get("from_agent") or "").strip()
+    to_agent = str(data.get("to_agent") or "").strip()
+    kind = str(data.get("kind") or "note").strip().lower()
+    message = str(data.get("message") or "").strip()
+    if not from_agent or not to_agent or not message:
+        return api_error(400, {"error": "from_agent, to_agent and message are required"})
+    if kind not in MESSAGE_KINDS:
+        return api_error(400, {"error": f"invalid kind (one of: {', '.join(MESSAGE_KINDS)})"})
+    db = get_db()
+    for name in (from_agent, to_agent):
+        row = db.execute("SELECT id FROM agents WHERE name = ?",
+                         (name,)).fetchone()
+        if row is None:
+            return api_error(400, {"error": f"unknown agent: {name}"})
+    cur = db.execute(
+        "INSERT INTO agent_messages (from_agent, to_agent, kind, message) "
+        "VALUES (?,?,?,?)", (from_agent, to_agent, kind, message))
+    db.commit()
+    row = db.execute("SELECT * FROM agent_messages WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify(dict(row)), 201
+
+
+@app.route("/api/agents/tasks", methods=["GET"])
+def api_agents_tasks():
+    """List Ask FRIDAY tasks, newest first (optional ?status= filter)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    status = (request.args.get("status") or "").strip().lower()
+    q = "SELECT * FROM agent_tasks"
+    params = []
+    if status:
+        if status not in TASK_STATUSES:
+            return api_error(400, {"error": f"invalid status (one of: {', '.join(TASK_STATUSES)})"})
+        q += " WHERE status = ?"
+        params.append(status)
+    q += " ORDER BY created_at DESC, id DESC LIMIT 50"
+    return jsonify([dict(r) for r in db.execute(q, params).fetchall()])
+
+
+@app.route("/api/agents/tasks", methods=["POST"])
+@login_required
+def api_agents_tasks_add():
+    """Ask FRIDAY something (Agents tab form — session auth, not key).
+
+    JSON or form: {"agent" (default FRIDAY), "request"}. The requester
+    is Wenura — the only person who can log into the dashboard.
+    The task starts pending; FRIDAY claims it from her inbox poll.
+    """
+    data = request.get_json(silent=True) or {}
+    agent = str(data.get("agent") or request.form.get("agent") or "FRIDAY").strip()
+    req = str(data.get("request") or request.form.get("request") or "").strip()
+    if not req:
+        return api_error(400, {"error": "request is required"})
+    db = get_db()
+    row = db.execute("SELECT id FROM agents WHERE name = ?",
+                     (agent,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": "unknown agent"})
+    cur = db.execute(
+        "INSERT INTO agent_tasks (agent, request, requested_by) "
+        "VALUES (?,?,?)", (agent, req, "Wenura"))
+    db.commit()
+    row = db.execute("SELECT * FROM agent_tasks WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify(dict(row)), 201
+
+
+@app.route("/api/agents/tasks/<int:task_id>/claim", methods=["POST"])
+def api_agents_tasks_claim(task_id):
+    """Claim one pending task: pending -> working (atomic).
+
+    Body: {"agent": "FRIDAY"}. A second claim on the same task gets 409
+    — two agents can never work the same request.
+    """
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    agent = str(data.get("agent") or "").strip() or None
+    db = get_db()
+    if agent:
+        row = db.execute("SELECT id FROM agents WHERE name = ?",
+                         (agent,)).fetchone()
+        if row is None:
+            return api_error(400, {"error": "unknown agent"})
+    cur = db.execute(
+        "UPDATE agent_tasks SET status = 'working', "
+        "updated_at = datetime('now') WHERE id = ? AND status = 'pending'",
+        (task_id,))
+    if cur.rowcount == 0:
+        row = db.execute("SELECT * FROM agent_tasks WHERE id = ?",
+                         (task_id,)).fetchone()
+        if row is None:
+            return api_error(404, {"error": "task not found"})
+        return api_error(409, {"error": f"task is {row['status']}, not pending"})
+    db.commit()
+    row = db.execute("SELECT * FROM agent_tasks WHERE id = ?",
+                     (task_id,)).fetchone()
+    return jsonify(dict(row))
+
+
+@app.route("/api/agents/tasks/<int:task_id>/resolve", methods=["POST"])
+def api_agents_tasks_resolve(task_id):
+    """Resolve a claimed task: working -> done | declined.
+
+    Body: {"status": "done", "reply": "..."}. Only a task in 'working'
+    can be resolved — anything else gets 409, so a reply can never be
+    recorded twice or for a task nobody claimed.
+    """
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    status = str(data.get("status") or "").strip().lower()
+    reply = str(data.get("reply") or "").strip() or None
+    if status not in ("done", "declined"):
+        return api_error(400, {"error": "status must be one of: done, declined"})
+    db = get_db()
+    cur = db.execute(
+        "UPDATE agent_tasks SET status = ?, reply = ?, "
+        "updated_at = datetime('now') WHERE id = ? AND status = 'working'",
+        (status, reply, task_id))
+    if cur.rowcount == 0:
+        row = db.execute("SELECT * FROM agent_tasks WHERE id = ?",
+                         (task_id,)).fetchone()
+        if row is None:
+            return api_error(404, {"error": "task not found"})
+        return api_error(409, {"error": f"task is {row['status']}, not working"})
+    db.commit()
+    row = db.execute("SELECT * FROM agent_tasks WHERE id = ?",
+                     (task_id,)).fetchone()
+    return jsonify(dict(row))
+
+
+@app.route("/api/hub", methods=["GET"])
+@login_required
+def api_hub():
+    """One bundle for the Agents tab live poller (session auth, not key).
+
+    The browser has no API key, so the tab polls this single endpoint
+    every 10 seconds and re-renders in place: roster, messages, events,
+    tasks and gauges.
+    """
+    return jsonify(_hub_data(get_db()))
 
 
 @app.route("/api/queue/pending", methods=["GET"])

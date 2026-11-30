@@ -1,19 +1,22 @@
--- Dashboard schema (SQLite) — v3
+-- Dashboard schema (SQLite) — v4
 -- Tables: calorie_entries, transactions, settings, bills, grocery_items,
--- agents, agent_events, upload_queue
+-- agents, agent_events, upload_queue, agent_messages, agent_tasks
 --
--- v3 changes vs v2:
---   * agents — the personified-agent roster (JARVIS / EDITH / FRIDAY /
---     DUM-E / U). Agents heartbeat their own row via POST /api/agents/heartbeat.
---   * agent_events — the activity feed: every agent action is one line.
---   * upload_queue — items waiting to be processed into the DB. FRIDAY
---     only watches this table; it never processes items itself.
+-- v4 changes vs v3:
+--   * agent_messages — the crew's conversation: one row per message
+--     between agents (FRIDAY -> JARVIS handoffs, queue work for
+--     DUM-E/U). Only real messages are ever stored — nothing is seeded.
+--   * agent_tasks — the Ask FRIDAY inbox: requests from the Agents tab
+--     (or JARVIS), claimed and resolved by FRIDAY with a reply.
+--   * agent_events.reason + agent_events.detail — FRIDAY's thought
+--     triple: event is the short headline, reason says WHY she did it,
+--     detail holds the evidence / what happened.
 --   * Indexes on the columns the UI/API filter on.
 --   * WAL mode is enabled by the app/seed/migrate connections (see
 --     app.py connect_db), not here — PRAGMA journal_mode is per-connection.
 --
 -- Fresh installs: run this file (app.py init_db / seed.py do it).
--- Existing v2 databases: run migrations/002_agents_queue.sql
+-- Existing v3 databases: run migrations/004_agent_talk.sql
 -- via migrate.py instead — it alters in place and keeps all rows.
 
 CREATE TABLE IF NOT EXISTS calorie_entries (
@@ -123,12 +126,43 @@ CREATE TABLE IF NOT EXISTS agents (
 
 -- Activity feed: every agent action is one plain line.
 -- level is one of: info / warn / alert.
+-- reason (why, in plain English) + detail (evidence / what happened)
+-- make up FRIDAY's thought triple with the event headline.
 CREATE TABLE IF NOT EXISTS agent_events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     agent      TEXT    NOT NULL,
     level      TEXT    NOT NULL DEFAULT 'info',
     event      TEXT    NOT NULL,
+    reason     TEXT,
+    detail     TEXT,
     created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Crew conversation: one row per message between agents.
+-- kind is one of: handoff / note / question / answer / reply.
+-- Only real messages are ever stored — nothing is seeded or faked.
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_agent TEXT    NOT NULL,
+    to_agent   TEXT    NOT NULL,
+    kind       TEXT    NOT NULL DEFAULT 'note',
+    message    TEXT    NOT NULL,
+    created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Ask FRIDAY inbox: requests from the Agents tab (requested_by is
+-- free text, "Wenura" for the web form). FRIDAY claims one, does it
+-- through her whitelisted capabilities and replies.
+-- status is one of: pending / working / done / declined.
+CREATE TABLE IF NOT EXISTS agent_tasks (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent        TEXT    NOT NULL DEFAULT 'FRIDAY',
+    request      TEXT    NOT NULL,
+    requested_by TEXT,
+    status       TEXT    NOT NULL DEFAULT 'pending',
+    reply        TEXT,
+    created_at   TEXT    NOT NULL DEFAULT (datetime('now')),
+    updated_at   TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Upload queue: items waiting to be processed into the DB. FRIDAY claims
@@ -153,3 +187,5 @@ CREATE TABLE IF NOT EXISTS upload_queue (
 
 CREATE INDEX IF NOT EXISTS idx_agent_events_created ON agent_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_upload_queue_status  ON upload_queue(status);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_created ON agent_messages(created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status);

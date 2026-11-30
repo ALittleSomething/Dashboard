@@ -14,7 +14,7 @@ the VPS only.
   with a small amount of vanilla JS (tab switching, live search, theme
   toggle). Inline SVG icons only, so it works offline on the VPS.
 
-## Data model (v3)
+## Data model (v4)
 
 - **calorie_entries** — food eaten. `purchase_id` (nullable FK to
   `transactions`) links the food to the purchase that bought it: buy a
@@ -36,8 +36,17 @@ the VPS only.
   `warning` / `off`), `current_task`, `last_action`, `last_seen`. Agents
   heartbeat their own row via `POST /api/agents/heartbeat`.
 - **agent_events** — the activity feed: `agent`, `level` (`info` / `warn` /
-  `alert`), `event` (one plain line), `created_at`. Latest 20 on the
-  Agents tab.
+  `alert`), `event` (one plain line), `reason` (why she did it),
+  `detail` (what she did + what happened), `created_at`. Latest 20 on
+  the Agents tab, shown as thought cards. A healthy FRIDAY check round
+  logs one calm line ("Health check: all clear — nothing to fix").
+- **agent_messages** — the crew's conversation: `from_agent`,
+  `to_agent`, `kind` (`handoff` / `note` / `question` / `answer`),
+  `message`, `created_at`. Only real messages — nothing is seeded.
+- **agent_tasks** — the Ask FRIDAY inbox: `agent`, `request`,
+  `requested_by`, `status` (`pending` / `working` / `done` /
+  `declined`), `reply`, `created_at`, `updated_at`. FRIDAY polls it
+  every 60 s and answers from her whitelisted capabilities.
 - **upload_queue** — items waiting to be processed into the DB: `kind`
   (`food` / `groceries` / `receipt` / `other` / `auto`), `description`,
   `files` (JSON array of relative paths — photos live on disk under
@@ -79,6 +88,22 @@ to `needs_review` — it never guesses calories, prices or expiry dates.
 FRIDAY joins Ollama's `ai-core_ai-core` network and mounts the
 dashboard data volume read-only; full flow + safety rules in
 `docs/agents-design.md` (Phase 2).
+
+**Phase 3 — thought logs, crew talk, Ask FRIDAY, Agents hub.** FRIDAY
+logs every check/action as a thought triple (why / what she did / what
+happened, in plain English) on `agent_events`; a healthy round logs one
+calm line. Agents talk on `agent_messages` — FRIDAY hands off to JARVIS
+when she can't fix something, to DUM-E when queue work is waiting. The
+Agents tab is a mission-control hub: five agent cards with connector
+chips, FRIDAY health gauges (computed live, nothing faked), a node
+graph whose edges glow when a message passes between two agents, an
+"Ask FRIDAY" box (she polls the `agent_tasks` inbox every 60 s and
+answers restarts, status, disk/memory/load, certs, queue status, or
+what she's doing — anything else gets a polite decline listing what
+she CAN do), and two columns below: the live conversation feed and
+FRIDAY's thought log. The tab polls `GET /api/hub` every 10 s and
+updates in place. Full design + deploy steps in
+`docs/agents-design.md` (Phase 3); migration 004.
 
 ## Files
 
@@ -211,8 +236,12 @@ python app.py                               # http://127.0.0.1:8080
   filterable by status (Fresh / Used / Expired) with a search box; each
   item shows a days-left badge (red = expired/today, amber = soon, green =
   comfortable) and one-click "Used" / "Expired" / delete.
-- **Agents** — five personified agents (JARVIS / EDITH / FRIDAY / DUM-E /
-  U) with live status from their own heartbeats, plus the activity feed.
+- **Agents** — mission-control hub (phase 3): five personified agents
+  (JARVIS / EDITH / FRIDAY / DUM-E / U) with live status from their own
+  heartbeats, connector chips, FRIDAY health gauges, a node graph whose
+  edges glow when a message passes, an "Ask FRIDAY" box with open tasks
+  + replies, and two columns — the live conversation feed and FRIDAY's
+  thought log. Polls every 10 s, updates in place.
 - **Uploads** — upload 1–10 photos + a description + a kind (food /
   groceries / receipt / other / auto); FRIDAY analyses them with the
   local vision model and logs the results into Calories / Finance /
@@ -246,7 +275,14 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `GET` | `/api/agents` | The agent roster |
 | `GET` | `/api/agents/events` | Latest 20 agent events |
 | `POST` | `/api/agents/heartbeat` | `{"name", "status", "current_task"}` |
-| `POST` | `/api/agents/event` | `{"agent", "level", "event"}` |
+| `POST` | `/api/agents/event` | `{"agent", "level", "event"}` — optional `reason` (why) and `detail` (what she did + what happened) |
+| `GET` | `/api/agents/messages` | Latest 30 crew messages |
+| `POST` | `/api/agents/message` | `{"from_agent", "to_agent", "kind", "message"}` — both agents must be on the roster (400 otherwise) |
+| `GET` | `/api/agents/tasks[?status=]` | List Ask FRIDAY tasks, newest first |
+| `POST` | `/api/agents/tasks` | Ask FRIDAY (session auth — the Agents tab form): `{"agent", "request"}`; unknown agent → 404 |
+| `POST` | `/api/agents/tasks/<id>/claim` | `{"agent": "FRIDAY"}` — `pending` → `working` (atomic; second claim gets 409) |
+| `POST` | `/api/agents/tasks/<id>/resolve` | `{"status": "done" \| "declined", "reply": "..."}` — only from `working` (resolve from `pending` gets 409) |
+| `GET` | `/api/hub` | Agents hub bundle for the tab's 10 s poller (session auth): roster, events, messages, tasks, gauges, graph positions + edges |
 
 Example — a burger bought and eaten (purchase linked to food):
 
@@ -329,13 +365,82 @@ compose file parses as valid YAML (service `dashboard`, port published
 only as `100.86.98.93:8080:8080`, named volume `dashboard_data`). Build it
 on the VPS (`docker compose up -d --build`) before first use.
 
-## Notes / known limits (v2)
+## Verified locally (2026-11-30, this VM — v4 / phase 3)
+
+Full suite: **93 checks, all passing** (`tests/test_phase3.py`, test
+DBs only in `/tmp`, nothing left running). Phase 2 suite re-run as
+regression: **83/83 passing** (two of its assertions updated for the
+new migration target v4 — see below).
+
+- **Migration (v3 → v4):** built a v3-shaped DB (v4 schema minus the
+  phase-3 objects, user_version 3, 3 entries / 1,599 kcal, 2 bills,
+  3 settings, 5 agents), ran `migrations/migrate.py` — user_version 4,
+  all counts preserved, `agent_messages` + `agent_tasks` created,
+  `agent_events` gained `reason` + `detail`; second run is a clean
+  no-op ("Already at user_version 4").
+- **Message API:** empty at start; unknown from/to agent → 400; bad
+  kind → 400; missing key → 401; FRIDAY → JARVIS handoff → 201 and
+  listed back.
+- **Task API:** POST without a session redirects to login; empty
+  request → 400; unknown agent → 404; valid POST (session) → 201,
+  pending, requested_by Wenura; claim with unknown agent → 400;
+  claim → working; double-claim → 409; bad resolve status → 400;
+  resolve → done with reply; resolve again → 409; resolve from
+  pending → 409; claim unknown id → 404; bad status filter → 400.
+- **Task parsing (16 cases, pure function):** restart jellyfin /
+  dashboard / portainer / open-webui (both spellings) map to the right
+  service/container; disk/memory, queue, certs, status, "what are you
+  doing?" map to their intents; "book me a flight to Paris" and "" map
+  to unknown.
+- **FRIDAY handle_task (SSH off, no Docker):** restart docker →
+  declined ("would cut my own connection"); restart tailscaled →
+  declined; unknown request → declined with the capability list;
+  "what are you doing?" / queue / disk → done with plain-English
+  replies; restart jellyfin with no SSH → done with an honest "no
+  SSH" reply (nothing executed); every handled task posted a reply
+  message to JARVIS and a thought-triple event with reason + detail;
+  `poll_tasks()` resolved two pending tasks on its own.
+- **Thought triples + calm line:** a healthy `run_check` (canned
+  healthy disk/memory/load — this VM's real memory is 92% used, which
+  correctly trips the memory warning instead) logs exactly one calm
+  line with reason + detail ("Checked: …"), no per-command SSH noise
+  in the feed, no alert-level events; the hub gauges count the calm
+  line as one check run. `POST /api/agents/event` stores reason +
+  detail.
+- **Agents hub render:** `/dashboard?tab=agents` 200 with all five
+  agents, the node graph (5 nodes, 6 edges), conversation feed,
+  thought log, Ask FRIDAY box, health gauges and connector chips;
+  `GET /api/hub` (session auth) returns the full bundle; without a
+  session it redirects to login. Inline JS passes `node --check`.
+- **Phase 1–2 regression:** Uploads tab renders, `/api/summary`
+  returns 3 entries / 1,599 kcal, phase-2 suite 83/83.
+
+Two real bugs were caught by these tests and fixed: FRIDAY posted
+task replies with `kind="reply"`, which the message endpoint rejected
+(400) because `MESSAGE_KINDS` didn't include it — `"reply"` is now a
+valid kind. And the phase-2 suite's migration assertions still
+expected user_version 3 — updated to 4.
+
+**Not tested here:** the FRIDAY Docker build (`docker compose -f
+agents/friday/docker-compose.yml up -d --build`) and the real
+llava/dolphin-mistral models — no Docker on this VM. Build FRIDAY on
+the VPS at deploy time. Host-service/container restarts were exercised
+only as far as their guard paths here (declined / unavailable); the
+live restart paths were hand-tested on the VPS in phases 1–2.
+
+## Notes / known limits (v4)
 
 - No 2FA — single password + Tailscale-only access is the boundary.
   (Tailscale is the network-level gate; the password is the app-level gate.)
 - The upload queue (user uploads photos on the site for FRIDAY to
   analyse) is live in phase 2 — see the Uploads tab and
   `docs/agents-design.md` (Phase 2).
+- The Agents hub (phase 3) polls `GET /api/hub` every 10 s while the
+  Agents tab is open; the other tabs never poll. FRIDAY's task inbox is
+  polled by FRIDAY herself every 60 s — a task asked from the tab takes
+  up to a minute to be picked up, plus execution time.
+- FRIDAY never restarts `docker` or `tailscaled` on request — either
+  would cut her own connection. Those two need a human.
 - "Money this month" uses the server's current calendar month.
 - Weekday is auto-derived from the date when not supplied.
 - Expiry urgency uses the server's current date; items with no expiry date

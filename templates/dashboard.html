@@ -450,10 +450,10 @@
 
   <!-- ================= AGENTS ================= -->
   <section id="tab-agents" class="tab-panel {{ 'active' if tab == 'agents' else '' }}">
-    <div class="sec-head"><h2>{{ icon('bot', 17) }} Agents</h2><span class="hint">Live status — each agent heartbeats its own row; nothing here is faked</span></div>
+    <div class="sec-head"><h2>{{ icon('bot', 17) }} Agents</h2><span class="hint">Mission control — live status, live talk, live thoughts. Nothing here is faked</span></div>
 
     {% if agents %}
-    <div class="agent-grid">
+    <div class="agent-grid" id="hub-agents">
       {% for a in agents %}
       {% set st = a['status'] %}
       {% if st == 'online' %}{% set pill = 'b-green' %}{% set label = 'Online' %}
@@ -461,17 +461,24 @@
       {% elif st == 'standby' %}{% set pill = 'b-accent' %}{% set label = 'Standby' %}
       {% elif st == 'warning' %}{% set pill = 'b-amber' %}{% set label = 'Warning' %}
       {% else %}{% set pill = 'b-neutral' %}{% set label = 'Off' %}{% endif %}
-      <div class="card hoverable agent-card {{ 'off' if st == 'off' else '' }}">
+      <div class="card hoverable agent-card {{ 'off' if st == 'off' else '' }}" data-agent="{{ a['name'] }}">
         <div class="agent-top">
           <div class="ic-chip {{ 'green' if st in ('online', 'working') else 'amber' if st == 'warning' else '' }}">{{ icon(agent_icons.get(a['name'], 'bot'), 19) }}</div>
-          <span class="badge {{ pill }}"><span class="status-dot {{ 'on' if st in ('online', 'working') else 'warn' if st == 'warning' else 'off' }}"></span>{{ label }}</span>
+          <span class="badge {{ pill }}" data-pill><span class="status-dot {{ 'on' if st in ('online', 'working') else 'warn' if st == 'warning' else 'off' }}"></span>{{ label }}</span>
         </div>
         <div class="agent-name">{{ a['name'] }}</div>
         <div class="agent-role">{{ a['role'] }}</div>
-        <div class="agent-task">{{ a['current_task'] or '—' }}{% if st == 'working' %}<span class="thinking-dots"><span></span><span></span><span></span></span>{% endif %}</div>
+        <div class="agent-task" data-task>{{ a['current_task'] or '—' }}{% if st == 'working' %}<span class="thinking-dots"><span></span><span></span><span></span></span>{% endif %}</div>
+        <div class="agent-connectors">
+          {% for c in agent_connectors.get(a['name'], []) %}
+          <span class="conn-chip">{{ c }}</span>
+          {% else %}
+          <span class="conn-chip muted">—</span>
+          {% endfor %}
+        </div>
         <div class="agent-meta">
           <span>{{ icon('server', 13) }} {{ a['host'] or '—' }}</span>
-          <span>{{ icon('clock', 13) }} Last seen {{ a['last_seen'] or 'never' }}</span>
+          <span data-lastseen>{{ icon('clock', 13) }} Last seen {{ a['last_seen'] or 'never' }}</span>
         </div>
         {% if a['last_action'] %}<div class="agent-meta"><span>Last action: {{ a['last_action'] }}</span></div>{% endif %}
         {% if st == 'off' %}<div class="agent-off-note">Still off — not built yet.</div>{% endif %}
@@ -482,22 +489,114 @@
     <p class="empty">{{ icon('bot', 26) }}No agents in the roster yet — run migration 002 to seed them.</p>
     {% endif %}
 
-    <div class="sec-head"><h2>{{ icon('clock', 17) }} Activity</h2><span class="hint">Latest 20 events, newest first</span></div>
-    <div class="card">
-    {% if agent_events %}
-      <div class="event-list">
-      {% for ev in agent_events %}
-        <div class="event-row">
-          <span class="badge {{ 'b-red' if ev['level'] == 'alert' else 'b-amber' if ev['level'] == 'warn' else 'b-accent' }}">{{ ev['level'] }}</span>
-          <span class="ev-agent">{{ ev['agent'] }}</span>
-          <span class="ev-text">{{ ev['event'] }}</span>
-          <span class="ev-time">{{ ev['created_at'] }}</span>
-        </div>
-      {% endfor %}
+    <div class="sec-head"><h2>{{ icon('activity', 17) }} FRIDAY health</h2><span class="hint">Computed live from her events — not faked</span></div>
+    <div class="gauge-grid" id="hub-gauges">
+      <div class="card gauge-card" data-gauge="checks">
+        <div class="gauge-num num">{{ agent_stats['checks'] }}</div>
+        <div class="gauge-label">Checks run</div>
+        <div class="gauge-bar"><span style="width: {{ [agent_stats['checks'] * 5, 100] | min }}%"></span></div>
       </div>
-    {% else %}
-      <p class="empty" style="border:0; padding: 6px 0;">{{ icon('check', 24) }}No activity yet — FRIDAY's first check will show up here.</p>
-    {% endif %}
+      <div class="card gauge-card" data-gauge="restarts">
+        <div class="gauge-num num">{{ agent_stats['restarts'] }}</div>
+        <div class="gauge-label">Restarts performed</div>
+        <div class="gauge-bar"><span style="width: {{ [agent_stats['restarts'] * 20, 100] | min }}%"></span></div>
+      </div>
+      <div class="card gauge-card" data-gauge="queue_done">
+        <div class="gauge-num num">{{ agent_stats['queue_done'] }}</div>
+        <div class="gauge-label">Queue items processed</div>
+        <div class="gauge-bar"><span style="width: {{ [agent_stats['queue_done'] * 5, 100] | min }}%"></span></div>
+      </div>
+      <div class="card gauge-card" data-gauge="warnings">
+        <div class="gauge-num num">{{ agent_stats['warnings'] }}</div>
+        <div class="gauge-label">Warnings</div>
+        <div class="gauge-bar warn"><span style="width: {{ [agent_stats['warnings'] * 20, 100] | min }}%"></span></div>
+      </div>
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('nodes', 17) }} Who's talking to who</h2><span class="hint">A line glows when a message passes between two agents</span></div>
+    <div class="card hub-graph-card">
+      <svg id="hub-graph" viewBox="0 0 760 260" role="img" aria-label="Agent network graph">
+        {% for e in agent_edges %}
+        {% set p1 = agent_positions[e[0]] %}{% set p2 = agent_positions[e[1]] %}
+        {% set mx = (p1[0] + p2[0]) / 2 - (p2[1] - p1[1]) * 0.18 %}
+        {% set my = (p1[1] + p2[1]) / 2 + (p2[0] - p1[0]) * 0.18 %}
+        {% set pair = [e[0], e[1]] | sort %}
+        <path class="hub-edge" data-edge="{{ pair[0] }}|{{ pair[1] }}" d="M {{ p1[0] }} {{ p1[1] }} Q {{ mx | round(1) }} {{ my | round(1) }} {{ p2[0] }} {{ p2[1] }}"/>
+        {% endfor %}
+        {% for a in agents %}
+        {% if a['name'] in agent_positions %}
+        {% set pos = agent_positions[a['name']] %}
+        {% set st = a['status'] %}
+        <g class="hub-node" data-agent="{{ a['name'] }}" transform="translate({{ pos[0] }}, {{ pos[1] }})">
+          <circle r="24" class="hub-node-dot {{ 'on' if st in ('online', 'working') else 'warn' if st == 'warning' else 'off' }}"/>
+          <text y="6" class="hub-node-initial">{{ a['name'][0] }}</text>
+          <text y="42" class="hub-node-label">{{ a['name'] }}</text>
+        </g>
+        {% endif %}
+        {% endfor %}
+      </svg>
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('message', 17) }} Ask FRIDAY</h2><span class="hint">She checks the inbox every minute</span></div>
+    <div class="card">
+      <form id="ask-friday-form" class="ask-form">
+        <input id="ask-friday-input" type="text" placeholder="Ask FRIDAY… e.g. restart jellyfin, how's the disk, what's the queue like?" autocomplete="off" maxlength="500">
+        <button type="submit" class="btn">Ask</button>
+      </form>
+      <p id="ask-friday-error" class="upload-error"></p>
+      <div id="hub-tasks" class="task-list">
+      {% if agent_tasks %}
+        {% for t in agent_tasks %}
+        <div class="task-row">
+          <span class="badge {{ 'b-green' if t['status'] == 'done' else 'b-red' if t['status'] == 'declined' else 'b-accent' }}">{{ t['status'] }}</span>
+          <span class="task-text">{{ t['request'] }}</span>
+          {% if t['reply'] %}<span class="task-reply">FRIDAY: {{ t['reply'] }}</span>{% endif %}
+          <span class="task-meta">{{ t['requested_by'] or 'Wenura' }} · {{ t['created_at'] }}</span>
+        </div>
+        {% endfor %}
+      {% else %}
+        <p class="empty" style="border:0; padding: 6px 0;">No tasks yet — ask FRIDAY something above.</p>
+      {% endif %}
+      </div>
+    </div>
+
+    <div class="hub-cols">
+      <div>
+        <div class="sec-head"><h2>{{ icon('message', 17) }} Conversation</h2><span class="hint">Newest first — only real messages</span></div>
+        <div class="card">
+          <div id="hub-messages" class="msg-list">
+          {% if agent_messages %}
+            {% for m in agent_messages %}
+            <div class="msg-row" data-id="{{ m['id'] }}">
+              <span class="msg-from">{{ m['from_agent'] }}</span><span class="msg-arrow">→</span><span class="msg-to">{{ m['to_agent'] }}</span>
+              <span class="msg-text">{{ m['message'] }}</span>
+              <span class="msg-time">{{ m['created_at'] }}</span>
+            </div>
+            {% endfor %}
+          {% else %}
+            <p class="empty" style="border:0; padding: 6px 0;">No messages yet — the crew talks here when something happens.</p>
+          {% endif %}
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="sec-head"><h2>{{ icon('bulb', 17) }} FRIDAY's thoughts</h2><span class="hint">Why she did it, what she did, what happened</span></div>
+        <div class="card">
+          <div id="hub-thoughts" class="thought-list">
+          {% if agent_events %}
+            {% for ev in agent_events %}
+            <div class="thought-card">
+              <div class="thought-head"><span class="badge {{ 'b-red' if ev['level'] == 'alert' else 'b-amber' if ev['level'] == 'warn' else 'b-accent' }}">{{ ev['level'] }}</span><span class="thought-title">{{ ev['event'] }}</span><span class="thought-time">{{ ev['created_at'] }}</span></div>
+              {% if ev.get('reason') %}<div class="thought-line"><span class="thought-k">Why</span>{{ ev['reason'] }}</div>{% endif %}
+              {% if ev.get('detail') %}<div class="thought-line"><span class="thought-k">What happened</span>{{ ev['detail'] }}</div>{% endif %}
+            </div>
+            {% endfor %}
+          {% else %}
+            <p class="empty" style="border:0; padding: 6px 0;">{{ icon('check', 24) }}No activity yet — FRIDAY's first check will show up here.</p>
+          {% endif %}
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -635,6 +734,204 @@
       if (search && search.value) search.dispatchEvent(new Event('input'));
     });
   });
+  // ---- Agents hub — live poller (phase 3) ----
+  // GET /api/hub (session auth, one bundle: roster, events, messages,
+  // tasks, gauges) every 10 s while the Agents tab is open; updates the
+  // tab in place, no reload. A new message lights up the edge between
+  // its two agents for a few seconds.
+  (function () {
+    var hub = document.getElementById('tab-agents');
+    if (!hub) return;
+    function el(tag, cls, text) {
+      var n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text != null) n.textContent = text;
+      return n;
+    }
+    function emptyMsg(text) {
+      var p = el('p', 'empty');
+      p.style.border = '0'; p.style.padding = '6px 0';
+      p.textContent = text;
+      return p;
+    }
+    function badgeFor(level) {
+      return 'badge ' + (level === 'alert' ? 'b-red' : level === 'warn' ? 'b-amber' : 'b-accent');
+    }
+    function statusLabel(st) {
+      return st === 'online' ? 'Online' : st === 'working' ? 'Working' :
+        st === 'standby' ? 'Standby' : st === 'warning' ? 'Warning' : 'Off';
+    }
+    function statusPill(st) {
+      return st === 'online' || st === 'working' ? 'b-green' :
+        st === 'standby' ? 'b-accent' : st === 'warning' ? 'b-amber' : 'b-neutral';
+    }
+    function statusDot(st) {
+      return st === 'online' || st === 'working' ? 'on' : st === 'warning' ? 'warn' : 'off';
+    }
+    var lastMsgId = 0;
+    var seeded = document.querySelector('#hub-messages .msg-row');
+    if (seeded && seeded.dataset.id) lastMsgId = parseInt(seeded.dataset.id, 10) || 0;
+
+    function renderMessages(list) {
+      var box = document.getElementById('hub-messages');
+      if (!box) return;
+      box.innerHTML = '';
+      if (!list.length) { box.appendChild(emptyMsg('No messages yet — the crew talks here when something happens.')); return; }
+      list.forEach(function (m) {
+        var row = el('div', 'msg-row');
+        row.dataset.id = m.id;
+        row.appendChild(el('span', 'msg-from', m.from_agent));
+        row.appendChild(el('span', 'msg-arrow', '→'));
+        row.appendChild(el('span', 'msg-to', m.to_agent));
+        row.appendChild(el('span', 'msg-text', m.message));
+        row.appendChild(el('span', 'msg-time', m.created_at));
+        box.appendChild(row);
+      });
+    }
+    function renderThoughts(list) {
+      var box = document.getElementById('hub-thoughts');
+      if (!box) return;
+      box.innerHTML = '';
+      if (!list.length) { box.appendChild(emptyMsg('No activity yet — FRIDAY\u2019s first check will show up here.')); return; }
+      list.forEach(function (ev) {
+        var card = el('div', 'thought-card');
+        var head = el('div', 'thought-head');
+        head.appendChild(el('span', badgeFor(ev.level), ev.level));
+        head.appendChild(el('span', 'thought-title', ev.event));
+        head.appendChild(el('span', 'thought-time', ev.created_at));
+        card.appendChild(head);
+        if (ev.reason) {
+          var why = el('div', 'thought-line');
+          why.appendChild(el('span', 'thought-k', 'Why'));
+          why.appendChild(document.createTextNode(ev.reason));
+          card.appendChild(why);
+        }
+        if (ev.detail) {
+          var what = el('div', 'thought-line');
+          what.appendChild(el('span', 'thought-k', 'What happened'));
+          what.appendChild(document.createTextNode(ev.detail));
+          card.appendChild(what);
+        }
+        box.appendChild(card);
+      });
+    }
+    function renderTasks(list) {
+      var box = document.getElementById('hub-tasks');
+      if (!box) return;
+      box.innerHTML = '';
+      if (!list.length) { box.appendChild(emptyMsg('No tasks yet — ask FRIDAY something above.')); return; }
+      list.forEach(function (t) {
+        var row = el('div', 'task-row');
+        row.appendChild(el('span', 'badge ' + (t.status === 'done' ? 'b-green' : t.status === 'declined' ? 'b-red' : 'b-accent'), t.status));
+        row.appendChild(el('span', 'task-text', t.request));
+        if (t.reply) row.appendChild(el('span', 'task-reply', 'FRIDAY: ' + t.reply));
+        row.appendChild(el('span', 'task-meta', (t.requested_by || 'Wenura') + ' · ' + t.created_at));
+        box.appendChild(row);
+      });
+    }
+    function updateCards(agents) {
+      agents.forEach(function (a) {
+        var card = document.querySelector('#hub-agents [data-agent="' + a.name + '"]');
+        if (!card) return;
+        var pill = card.querySelector('[data-pill]');
+        if (pill) {
+          pill.className = 'badge ' + statusPill(a.status);
+          pill.innerHTML = '';
+          var dot = el('span', 'status-dot ' + statusDot(a.status));
+          pill.appendChild(dot);
+          pill.appendChild(document.createTextNode(statusLabel(a.status)));
+        }
+        var task = card.querySelector('[data-task]');
+        if (task) {
+          task.textContent = a.current_task || '—';
+          if (a.status === 'working') {
+            var dots = el('span', 'thinking-dots');
+            dots.appendChild(el('span')); dots.appendChild(el('span')); dots.appendChild(el('span'));
+            task.appendChild(dots);
+          }
+        }
+        var seen = card.querySelector('[data-lastseen]');
+        if (seen) seen.textContent = 'Last seen ' + (a.last_seen || 'never');
+        card.classList.toggle('off', a.status === 'off');
+      });
+    }
+    function updateGauges(stats) {
+      if (!stats) return;
+      var scale = { checks: 5, restarts: 20, queue_done: 5, warnings: 20 };
+      Object.keys(scale).forEach(function (key) {
+        var card = document.querySelector('#hub-gauges [data-gauge="' + key + '"]');
+        if (!card) return;
+        var num = card.querySelector('.gauge-num');
+        if (num) num.textContent = stats[key];
+        var bar = card.querySelector('.gauge-bar span');
+        if (bar) bar.style.width = Math.min(stats[key] * scale[key], 100) + '%';
+      });
+    }
+    function glowEdge(from, to) {
+      var key = [from, to].sort().join('|');
+      var edge = document.querySelector('#hub-graph [data-edge="' + key + '"]');
+      if (!edge) return;
+      edge.classList.add('lit');
+      setTimeout(function () { edge.classList.remove('lit'); }, 6000);
+    }
+    function updateGraph(agents, messages) {
+      agents.forEach(function (a) {
+        var node = document.querySelector('#hub-graph [data-agent="' + a.name + '"] circle');
+        if (!node) return;
+        node.setAttribute('class', 'hub-node-dot ' + (a.status === 'online' || a.status === 'working' ? 'on' : a.status === 'warning' ? 'warn' : 'off'));
+      });
+      if (messages.length && messages[0].id > lastMsgId) {
+        glowEdge(messages[0].from_agent, messages[0].to_agent);
+        lastMsgId = messages[0].id;
+      }
+    }
+    function refreshHub() {
+      if (!hub.classList.contains('active')) return;
+      fetch('/api/hub', { credentials: 'same-origin' })
+        .then(function (r) { if (!r.ok) throw new Error('hub ' + r.status); return r.json(); })
+        .then(function (d) {
+          updateCards(d.agents || []);
+          updateGauges(d.agent_stats);
+          renderMessages(d.agent_messages || []);
+          renderThoughts(d.agent_events || []);
+          renderTasks(d.agent_tasks || []);
+          updateGraph(d.agents || [], d.agent_messages || []);
+        })
+        .catch(function () { /* session gone or server down — retry next round */ });
+    }
+    setInterval(refreshHub, 10000);
+    document.querySelectorAll('nav.tabs button').forEach(function (btn) {
+      btn.addEventListener('click', function () { if (btn.dataset.tab === 'agents') refreshHub(); });
+    });
+    // Ask FRIDAY form — POST /api/agents/tasks (session auth)
+    var askForm = document.getElementById('ask-friday-form');
+    if (askForm) {
+      askForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var input = document.getElementById('ask-friday-input');
+        var errBox = document.getElementById('ask-friday-error');
+        var btn = askForm.querySelector('button[type="submit"]');
+        var text = input.value.trim();
+        if (!text) return;
+        errBox.style.display = 'none';
+        btn.disabled = true;
+        btn.textContent = 'Asking…';
+        fetch('/api/agents/tasks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ agent: 'FRIDAY', request: text })
+        })
+          .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+          .then(function (res) {
+            if (!res.ok) throw new Error((res.j && res.j.error) || 'Could not ask FRIDAY');
+            input.value = '';
+            refreshHub();
+          })
+          .catch(function (e) { errBox.textContent = e.message; errBox.style.display = 'block'; })
+          .finally(function () { btn.disabled = false; btn.textContent = 'Ask'; });
+      });
+    }
+  })();
 </script>
 </body>
 </html>
