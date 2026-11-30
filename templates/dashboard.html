@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dashboard</title>
+<style>
+  :root { color-scheme: light dark; --accent: #2f6fed; --accent-ink: #fff;
+          --card: #ffffff; --muted: #666; --line: #e3e3e3; --chip: #f0f0f0; }
+  @media (prefers-color-scheme: dark) {
+    :root { --card: #1c1c1e; --muted: #a1a1a6; --line: #38383a; --chip: #2c2c2e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: Canvas; color: CanvasText; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 1rem 1rem 3rem; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+  header h1 { margin: .25rem 0; font-size: 1.6rem; }
+  header a { color: var(--accent); text-decoration: none; font-size: .9rem; }
+  nav.tabs { display: flex; gap: .5rem; margin: 1rem 0 1.5rem; flex-wrap: wrap; }
+  nav.tabs button { padding: .55rem 1.1rem; border: 1px solid var(--line); border-radius: 999px;
+                    background: var(--card); color: CanvasText; font-size: .95rem; cursor: pointer; }
+  nav.tabs button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  h2 { font-size: 1.15rem; margin: 1.5rem 0 .75rem; }
+  h3 { font-size: 1rem; margin: 1.25rem 0 .5rem; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .75rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; }
+  .card .big { font-size: 1.7rem; font-weight: 700; line-height: 1.2; }
+  .card .label { color: var(--muted); font-size: .85rem; }
+  .card .sub { color: var(--muted); font-size: .85rem; margin-top: .35rem; }
+  .muted { color: var(--muted); }
+  .chart { display: flex; align-items: flex-end; gap: .5rem; height: 140px;
+           padding: .75rem; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+  .chart .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 0; }
+  .chart .bar { width: 100%; max-width: 56px; background: var(--accent); border-radius: 6px 6px 0 0; min-height: 4px; }
+  .chart .bar-val { font-size: .75rem; font-weight: 600; margin-bottom: .2rem; white-space: nowrap; }
+  .chart .bar-date { font-size: .72rem; color: var(--muted); margin-top: .3rem; white-space: nowrap; }
+  table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+  th, td { text-align: left; padding: .5rem .4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: .82rem; }
+  .day-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;
+              border-bottom: 2px solid var(--line); padding-bottom: .3rem; margin: 1.5rem 0 .5rem; }
+  .day-head h3 { margin: 0; }
+  .entry-card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+                padding: .75rem 1rem; margin-bottom: .6rem; }
+  .entry-head { display: flex; justify-content: space-between; gap: .75rem; flex-wrap: wrap; align-items: baseline; }
+  .entry-head .title { font-weight: 650; }
+  .entry-head .kcal { font-weight: 700; }
+  .entry-head .meta { color: var(--muted); font-size: .85rem; }
+  details { margin-top: .4rem; }
+  details summary { cursor: pointer; color: var(--accent); font-size: .88rem; }
+  .detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: .25rem .1.25rem; margin-top: .6rem; font-size: .88rem; }
+  .detail-grid div b { color: var(--muted); font-weight: 600; }
+  .actions { display: flex; gap: .4rem; margin-top: .5rem; }
+  .btn { display: inline-block; padding: .45rem .8rem; border-radius: 8px; border: 1px solid var(--line);
+         background: var(--chip); color: CanvasText; font-size: .88rem; cursor: pointer; text-decoration: none; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn.danger { background: transparent; color: #d93025; border-color: #d9302555; }
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: .6rem .75rem; }
+  .field label { display: block; font-size: .82rem; color: var(--muted); margin-bottom: .25rem; }
+  .field input, .field textarea, .field select { width: 100%; padding: .5rem .6rem; font-size: .95rem;
+         border: 1px solid var(--line); border-radius: 8px; background: Canvas; color: CanvasText; }
+  .field.wide { grid-column: 1 / -1; }
+  .entry-form { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin: .75rem 0; }
+  .entry-form .btn { margin-top: .9rem; }
+  .inline-form { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  .inline-form input, .inline-form select { padding: .5rem .6rem; font-size: .95rem;
+         border: 1px solid var(--line); border-radius: 8px; background: Canvas; color: CanvasText; }
+  .search { width: 100%; padding: .6rem .8rem; font-size: 1rem; border: 1px solid var(--line);
+            border-radius: 10px; background: var(--card); color: CanvasText; margin-bottom: .75rem; }
+  .empty { color: var(--muted); padding: 1rem 0; }
+  .pill { display: inline-block; padding: .1rem .55rem; border-radius: 999px; background: var(--chip);
+          font-size: .8rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Dashboard</h1>
+    <a href="/logout">Sign out</a>
+  </header>
+
+  <nav class="tabs">
+    <button type="button" data-tab="overview" class="{{ 'active' if tab == 'overview' else '' }}">Overview</button>
+    <button type="button" data-tab="calories" class="{{ 'active' if tab == 'calories' else '' }}">Calories</button>
+    <button type="button" data-tab="finance" class="{{ 'active' if tab == 'finance' else '' }}">Finance</button>
+  </nav>
+
+  <!-- ================= OVERVIEW ================= -->
+  <section id="tab-overview" class="tab-panel {{ 'active' if tab == 'overview' else '' }}">
+    {% if latest %}
+    <h2>Latest day — {{ latest['entry_date'] }}</h2>
+    <div class="cards">
+      <div class="card"><div class="big">{{ fmt_num(latest['kcal']) }} kcal</div>
+        <div class="label">{{ latest['entries'] }} {{ 'entry' if latest['entries'] == 1 else 'entries' }}</div>
+        {% if target %}<div class="sub">Target {{ fmt_num(target) }} kcal — {{ fmt_num(latest['kcal'] - target) }} vs target</div>
+        {% else %}<div class="sub">Daily target not set</div>{% endif %}
+      </div>
+      <div class="card"><div class="big">{{ fmt_num(latest['protein']) }}g / {{ fmt_num(latest['carbs']) }}g / {{ fmt_num(latest['fat']) }}g</div>
+        <div class="label">Protein / Carbs / Fat</div>
+        <div class="sub">Sugars {{ fmt_num(latest['sugars']) }}g · Sodium {{ fmt_num(latest['sodium']) }}mg</div>
+      </div>
+      <div class="card"><div class="big">{{ fmt_money(latest['listed']) }}</div>
+        <div class="label">Listed price</div>
+        <div class="sub">Paid {{ fmt_money(latest['paid']) }}</div>
+      </div>
+    </div>
+    {% else %}
+    <p class="empty">No calorie entries yet.</p>
+    {% endif %}
+
+    <h2>Recent days</h2>
+    {% if days %}
+    {% set maxkcal = days | map(attribute='kcal') | max %}
+    <div class="chart">
+      {% for d in days[:14] | reverse %}
+      <div class="bar-col">
+        <div class="bar-val">{{ fmt_num(d['kcal']) }}</div>
+        <div class="bar" style="height: {{ (d['kcal'] / maxkcal * 100) | round(0) if maxkcal else 0 }}%"></div>
+        <div class="bar-date">{{ d['entry_date'][5:] }}</div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}<p class="empty">Nothing to chart yet.</p>{% endif %}
+
+    <h2>Money this month — {{ spend['month'] }}</h2>
+    <div class="cards">
+      <div class="card"><div class="big">{{ fmt_money(spend['total']) }}</div>
+        <div class="label">Spent ({{ spend['count'] }} {{ 'transaction' if spend['count'] == 1 else 'transactions' }})</div>
+        {% if budget %}<div class="sub">Monthly budget {{ fmt_money(budget) }} — {{ fmt_money(budget - spend['total']) }} left</div>
+        {% else %}<div class="sub">Monthly budget not set</div>{% endif %}
+      </div>
+    </div>
+    {% if transactions %}
+    <h3>Recent transactions</h3>
+    <table>
+      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Account</th><th>Amount</th></tr>
+      {% for t in transactions[:5] %}
+      <tr><td>{{ t['tx_date'] }}</td><td>{{ t['merchant'] }}</td><td>{{ t['category'] or '—' }}</td><td>{{ t['account'] or '—' }}</td><td>{{ fmt_money(t['amount']) }}</td></tr>
+      {% endfor %}
+    </table>
+    {% endif %}
+
+    <h2>Recurring bills</h2>
+    {% if bills %}
+    <table>
+      <tr><th>Bill</th><th>Payee</th><th>Due</th><th>Amount</th></tr>
+      {% for b in bills %}
+      <tr><td>{{ b['name'] }}</td><td>{{ b['payee'] or '—' }}</td><td>{{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }} of month</td>
+          <td>{{ fmt_money(b['amount']) if b['amount'] is not none else 'Not set' }}</td></tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="empty">No bills set up.</p>{% endif %}
+  </section>
+
+  <!-- ================= CALORIES ================= -->
+  <section id="tab-calories" class="tab-panel {{ 'active' if tab == 'calories' else '' }}">
+    <h2>Calories</h2>
+    <input class="search" id="cal-search" type="search" placeholder="Search brand, item, place, notes…">
+    <details>
+      <summary><span class="btn primary">+ Add entry</span></summary>
+      {% set entry = {} %}
+      {% set action = '/calories/add' %}
+      {% set submit_label = 'Add entry' %}
+      {% include 'entry_form.html' with context %}
+    </details>
+
+    {% if grouped %}
+      {% for date, group in grouped.items() %}
+      {% set totals = days | selectattr('entry_date', 'equalto', date) | first %}
+      <div class="day-head">
+        <h3>{{ date }}{% if totals %} — {{ fmt_num(totals['kcal']) }} kcal · {{ totals['entries'] }} {{ 'entry' if totals['entries'] == 1 else 'entries' }}{% endif %}</h3>
+        {% if totals %}<span class="muted">P {{ fmt_num(totals['protein']) }}g · C {{ fmt_num(totals['carbs']) }}g · F {{ fmt_num(totals['fat']) }}g · Listed {{ fmt_money(totals['listed']) }} · Paid {{ fmt_money(totals['paid']) }}</span>{% endif %}
+      </div>
+      {% for e in group %}
+      <div class="entry-card" data-search="{{ ((e['brand'] or '') ~ ' ' ~ (e['item'] or '') ~ ' ' ~ (e['outlet'] or '') ~ ' ' ~ (e['notes'] or '') ~ ' ' ~ (e['category'] or '')) | lower }}">
+        <div class="entry-head">
+          <span class="title">{{ e['time_eaten'] or '' }} {{ e['brand'] or '' }} — {{ e['item'] }}</span>
+          <span class="kcal">{{ fmt_num(e['kcal']) }} kcal</span>
+        </div>
+        <div class="meta">{{ e['meal'] or '' }}{% if e['outlet'] %} · {{ e['outlet'] }}{% endif %}{% if e['size_portion'] %} · {{ e['size_portion'] }}{% endif %}{% if e['amount_paid'] is not none %} · Paid {{ fmt_money(e['amount_paid']) }}{% endif %}</div>
+        <details>
+          <summary>Details</summary>
+          <div class="detail-grid">
+            {% for key, label, kind in cal_fields %}
+              {% if e[key] is not none and (e[key] | string) != '' and key not in ('entry_date','time_eaten','brand','item','kcal') %}
+              <div><b>{{ label }}:</b>
+                {% if key in ('price_listed','discount','amount_paid') %}{{ fmt_money(e[key]) }}
+                {% else %}{{ e[key] }}{% endif %}
+              </div>
+              {% endif %}
+            {% endfor %}
+          </div>
+          <div class="actions">
+            <a class="btn" href="/calories/{{ e['id'] }}/edit">Edit</a>
+            <form method="post" action="/calories/{{ e['id'] }}/delete" onsubmit="return confirm('Delete this entry?')">
+              <button class="btn danger" type="submit">Delete</button>
+            </form>
+          </div>
+        </details>
+      </div>
+      {% endfor %}
+      {% endfor %}
+    {% else %}
+      <p class="empty">No calorie entries yet — add your first one above.</p>
+    {% endif %}
+  </section>
+
+  <!-- ================= FINANCE ================= -->
+  <section id="tab-finance" class="tab-panel {{ 'active' if tab == 'finance' else '' }}">
+    <h2>Finance</h2>
+    <h3>Add payment</h3>
+    <form method="post" action="/transactions/add" class="inline-form">
+      <input name="merchant" type="text" placeholder="Merchant" required>
+      <input name="amount" type="number" step="any" min="0" placeholder="Amount (£)" required>
+      <input name="tx_date" type="date">
+      <select name="category">
+        {% for c in tx_categories %}<option>{{ c }}</option>{% endfor %}
+      </select>
+      <select name="account">
+        {% for a in tx_accounts %}<option>{{ a }}</option>{% endfor %}
+      </select>
+      <input name="note" type="text" placeholder="Note (optional)">
+      <button class="btn primary" type="submit">Add</button>
+    </form>
+
+    <h3>Transactions</h3>
+    {% if transactions %}
+    <table>
+      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Account</th><th>Note</th><th>Amount</th><th></th></tr>
+      {% for t in transactions %}
+      <tr><td>{{ t['tx_date'] }}</td><td>{{ t['merchant'] }}</td><td>{{ t['category'] or '—' }}</td>
+          <td>{{ t['account'] or '—' }}</td><td>{{ t['note'] or '' }}</td><td>{{ fmt_money(t['amount']) }}</td>
+          <td><form method="post" action="/transactions/{{ t['id'] }}/delete" onsubmit="return confirm('Delete this transaction?')">
+            <button class="btn danger" type="submit">Delete</button></form></td></tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="empty">No transactions yet.</p>{% endif %}
+
+    <h3>Budgets by category — {{ spend['month'] }}</h3>
+    <table>
+      <tr><th>Category</th><th>Spent</th><th>Budget</th><th>Left</th></tr>
+      {% for row in cat_spend %}
+      <tr><td>{{ row['category'] }}</td><td>{{ fmt_money(row['spent']) }}</td>
+          <td>{{ fmt_money(cat_budgets.get(row['category'])) if cat_budgets.get(row['category']) is not none else '—' }}</td>
+          <td>{{ fmt_money(cat_budgets[row['category']] - row['spent']) if row['category'] in cat_budgets else '—' }}</td></tr>
+      {% endfor %}
+      {% for c in tx_categories %}
+        {% if c not in (cat_spend | map(attribute='category') | list) and c in cat_budgets %}
+        <tr><td>{{ c }}</td><td>{{ fmt_money(0) }}</td><td>{{ fmt_money(cat_budgets[c]) }}</td><td>{{ fmt_money(cat_budgets[c]) }}</td></tr>
+        {% endif %}
+      {% endfor %}
+    </table>
+
+    <h3>Settings</h3>
+    <form method="post" action="/settings" class="entry-form">
+      <div class="form-grid">
+        <div class="field"><label for="s-target">Daily calorie target (kcal)</label>
+          <input id="s-target" name="daily_calorie_target" type="number" step="any" min="0"
+                 value="{{ target if target is not none else '' }}" placeholder="Not set"></div>
+        <div class="field"><label for="s-budget">Monthly budget (£)</label>
+          <input id="s-budget" name="monthly_budget" type="number" step="any" min="0"
+                 value="{{ budget if budget is not none else '' }}" placeholder="Not set"></div>
+        {% for c in tx_categories %}
+        <div class="field"><label for="s-b-{{ loop.index }}">Budget — {{ c }} (£)</label>
+          <input id="s-b-{{ loop.index }}" name="budget_{{ c }}" type="number" step="any" min="0"
+                 value="{{ cat_budgets.get(c) if cat_budgets.get(c) is not none else '' }}" placeholder="—"></div>
+        {% endfor %}
+      </div>
+      <button class="btn primary" type="submit">Save settings</button>
+    </form>
+
+    <h3>Bills</h3>
+    <table>
+      <tr><th>Bill</th><th>Payee</th><th>Due</th><th>Amount</th><th></th></tr>
+      {% for b in bills %}
+      <tr><td>{{ b['name'] }}</td><td>{{ b['payee'] or '—' }}</td><td>{{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }}</td>
+        <td><form method="post" action="/bills/{{ b['id'] }}?tab=finance" class="inline-form">
+          <input name="amount" type="number" step="any" min="0" placeholder="Not set"
+                 value="{{ b['amount'] if b['amount'] is not none else '' }}" style="width: 7rem">
+          <button class="btn" type="submit">Save</button></form></td>
+        <td class="muted">{{ b['notes'] or '' }}</td></tr>
+      {% endfor %}
+    </table>
+  </section>
+</div>
+
+<script>
+  // Tabs
+  document.querySelectorAll('nav.tabs button').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('nav.tabs button').forEach(function (b) { b.classList.remove('active'); });
+      document.querySelectorAll('.tab-panel').forEach(function (p) { p.classList.remove('active'); });
+      btn.classList.add('active');
+      document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+      history.replaceState(null, '', '/dashboard?tab=' + btn.dataset.tab);
+    });
+  });
+  // Calories search
+  var search = document.getElementById('cal-search');
+  if (search) {
+    search.addEventListener('input', function () {
+      var q = search.value.trim().toLowerCase();
+      document.querySelectorAll('.entry-card').forEach(function (card) {
+        card.style.display = (!q || (card.dataset.search || '').indexOf(q) !== -1) ? '' : 'none';
+      });
+    });
+  }
+</script>
+</body>
+</html>

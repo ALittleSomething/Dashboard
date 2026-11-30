@@ -1,0 +1,23 @@
+{# Shared calorie-entry form. Expects: action (url), entry (dict, may be empty),
+   cal_fields (list of (key, label, kind)), submit_label. #}
+<form method="post" action="{{ action }}" class="entry-form">
+  <div class="form-grid">
+    {% for key, label, kind in cal_fields %}
+    <div class="field{% if kind == 'textarea' %} wide{% endif %}">
+      <label for="f-{{ key }}">{{ label }}{% if key in ('entry_date','item','kcal') %} *{% endif %}</label>
+      {% if kind == 'textarea' %}
+      <textarea id="f-{{ key }}" name="{{ key }}" rows="2">{{ entry.get(key) or '' }}</textarea>
+      {% elif kind == 'date' %}
+      <input id="f-{{ key }}" name="{{ key }}" type="date" value="{{ entry.get(key) or '' }}" {% if key == 'entry_date' %}required{% endif %}>
+      {% elif kind == 'time' %}
+      <input id="f-{{ key }}" name="{{ key }}" type="time" value="{{ entry.get(key) or '' }}">
+      {% elif kind == 'number' %}
+      <input id="f-{{ key }}" name="{{ key }}" type="number" step="any" value="{{ entry.get(key) if entry.get(key) is not none else '' }}" {% if key == 'kcal' %}required{% endif %}>
+      {% else %}
+      <input id="f-{{ key }}" name="{{ key }}" type="text" value="{{ entry.get(key) or '' }}" {% if key == 'item' %}required{% endif %}>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  <button type="submit" class="btn primary">{{ submit_label }}</button>
+</form>

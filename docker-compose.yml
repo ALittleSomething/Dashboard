@@ -1,0 +1,23 @@
+# Dashboard — deploy copy for ~/stacks/dashboard/ on the VPS.
+# The port is published ONLY on the Tailscale IP: never on 0.0.0.0.
+# Copy this file plus app.py, schema.sql, seed.py, templates/ and
+# requirements.txt into ~/stacks/dashboard/, create a .env (see .env.example),
+# then:  docker compose up -d --build
+services:
+  dashboard:
+    build: .
+    container_name: dashboard
+    restart: unless-stopped
+    ports:
+      - "100.86.98.93:8080:8080"
+    environment:
+      DASHBOARD_API_KEY: "${DASHBOARD_API_KEY:?set DASHBOARD_API_KEY in .env}"
+      DASHBOARD_PASSWORD: "${DASHBOARD_PASSWORD:?set DASHBOARD_PASSWORD in .env}"
+      DASHBOARD_SECRET_KEY: "${DASHBOARD_SECRET_KEY:-}"
+      DASHBOARD_DB: /data/dashboard.db
+      PORT: "8080"
+    volumes:
+      - dashboard_data:/data
+
+volumes:
+  dashboard_data:
