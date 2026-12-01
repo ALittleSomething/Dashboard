@@ -67,7 +67,7 @@
     <h3>Transactions</h3>
     {% if transactions %}
     <div class="tbl-wrap scrollable scroll-list"><table>
-      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Paid from</th><th>How paid</th><th>Note</th><th class="num">Amount</th><th></th></tr>
+      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Paid from</th><th>How paid</th><th class="num">Rewards</th><th>Note</th><th class="num">Amount</th><th></th></tr>
       {% for t in transactions %}
       <tr><td class="num">{{ t['tx_date'] }}</td>
           <td>{{ t['merchant'] }}
@@ -80,7 +80,8 @@
           </td>
           <td>{{ t['category'] or '—' }}</td>
           <td>{{ account_by_id[t['account_id']]['name'] if t['account_id'] in account_by_id else (t['account'] or '—') }}</td>
-          <td>{% if t['payment_method'] or t['payment_path'] or t['reward_rate'] is not none %}{{ t['payment_method'] or '—' }}{% if t['payment_path'] %}<div class="sub-line">{{ t['payment_path'] }}</div>{% endif %}{% if t['reward_rate'] is not none %}<div class="sub-line">Rewards {{ fmt_money(t['amount'] * t['reward_rate'] / 100) }} ({{ fmt_num(t['reward_rate']) }}%)</div>{% endif %}{% else %}—{% endif %}</td>
+          <td>{% if t['payment_method'] or t['payment_path'] %}{{ t['payment_method'] or '—' }}{% if t['payment_path'] %}<div class="sub-line">{{ t['payment_path'] }}</div>{% endif %}{% else %}—{% endif %}</td>
+          <td class="num">{% if t['reward_rate'] is not none %}{{ fmt_money(t['amount'] * t['reward_rate'] / 100) }} ({{ fmt_num(t['reward_rate']) }}%){% else %}—{% endif %}</td>
           <td>{{ t['note'] or '' }}</td><td class="num">{{ fmt_money(t['amount']) }}</td>
           <td style="white-space:nowrap"><button class="btn sm" type="button" title="Edit" data-edit-tx
                   data-tx-id="{{ t['id'] }}" data-merchant="{{ t['merchant'] }}"

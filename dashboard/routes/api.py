@@ -139,6 +139,19 @@ def api_calories_delete(entry_id):
     return jsonify({"deleted": entry_id})
 
 
+def tx_dict(row):
+    """One transaction as JSON, with the earned rewards amount computed
+    live from amount x reward_rate (never stored — it is derived, so it
+    can never go stale when either input changes)."""
+    d = dict(row)
+    rate = d.get("reward_rate")
+    amt = d.get("amount")
+    d["reward_earned"] = (
+        round(amt * rate / 100, 2)
+        if rate is not None and amt is not None else None)
+    return d
+
+
 @app.route("/api/transactions", methods=["GET"])
 def api_transactions_list():
     err = api_auth()
@@ -151,7 +164,7 @@ def api_transactions_list():
         q += " WHERE substr(tx_date,1,7) = ?"
         params.append(request.args["month"])
     q += " ORDER BY tx_date DESC, id DESC"
-    return jsonify([dict(r) for r in db.execute(q, params).fetchall()])
+    return jsonify([tx_dict(r) for r in db.execute(q, params).fetchall()])
 
 
 @app.route("/api/transactions", methods=["POST"])
@@ -179,7 +192,7 @@ def api_transactions_add():
             reward_rate=num(data.get("reward_rate")))
     except ValueError as e:
         return api_error(400, {"error": str(e)})
-    return jsonify(dict(row)), 201
+    return jsonify(tx_dict(row)), 201
 
 
 @app.route("/api/transactions/<int:tx_id>", methods=["PATCH"])
@@ -223,7 +236,7 @@ def api_transactions_update(tx_id):
         return api_error(404, {"error": copy.ERR_TRANSACTION_NOT_FOUND_API})
     except ValueError as e:
         return api_error(400, {"error": str(e)})
-    return jsonify(dict(row))
+    return jsonify(tx_dict(row))
 
 
 @app.route("/api/transactions/<int:tx_id>", methods=["DELETE"])

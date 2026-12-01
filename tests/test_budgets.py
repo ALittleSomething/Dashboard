@@ -23,7 +23,7 @@ Covers:
 - transaction creation deducting from the named account, and the
   web delete giving the money back
 - payment method / path / reward rate: API + web form round-trip,
-  negative rate -> 400, How paid column + earned amount on the page
+  negative rate -> 400, Rewards column + earned amount on the page
 - /api/summary accounts + budgets blocks
 - Finance tab rendering (balances, budgets, transfers, Paid from)
 - UI redesign: no manual balance editing anywhere (web route gone,
@@ -557,7 +557,8 @@ def main():
     check("GET /api/transactions includes the payment fields",
           len(zt) == 1 and zt[0]["payment_method"] == "Zilch"
           and zt[0]["payment_path"] == "Zilch → PayPal+ → Revolut Savings"
-          and zt[0]["reward_rate"] == 2.0, str(zt))
+          and zt[0]["reward_rate"] == 2.0
+          and zt[0]["reward_earned"] == 2.0, str(zt))
     plain = [t for t in txs if t["merchant"] == "Cash"][0]
     check("transactions without the new fields store NULLs",
           plain["payment_method"] is None
@@ -653,12 +654,14 @@ def main():
     fin = s.get(base + "/dashboard?tab=finance").text
     check("Finance tab has a How paid column",
           "How paid" in fin, "")
+    check("Finance tab has a Rewards column",
+          '<th class="num">Rewards</th>' in fin, "")
     check("Finance tab shows the Zilch payment path + earned £2.00 (2%)",
           "Zilch → PayPal+ → Revolut Savings" in fin
-          and "Rewards £2.00 (2%)" in fin, "")
+          and "£2.00 (2%)" in fin, "")
     check("Finance tab shows the Curve row + earned £0.05 (0.5%)",
           "Curve → Revolut Metal" in fin
-          and "Rewards £0.05 (0.5%)" in fin, "")
+          and "£0.05 (0.5%)" in fin, "")
     check("Add-record Payment tab has Card / Path / Cashback fields",
           'name="payment_method"' in fin and 'name="payment_path"' in fin
           and 'name="reward_rate"' in fin, "")
