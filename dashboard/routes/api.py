@@ -89,6 +89,25 @@ def api_calories_add():
     return jsonify(dict(row)), 201
 
 
+@app.route("/api/calories/<int:entry_id>", methods=["GET"])
+@login_required
+def api_calories_get(entry_id):
+    """One calorie entry, for the linked-record pop-up (browser session
+    auth, not the API key — the browser has no key)."""
+    db = get_db()
+    row = db.execute("SELECT * FROM calorie_entries WHERE id = ?",
+                     (entry_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_ENTRY_NOT_FOUND_API})
+    d = dict(row)
+    if d.get("purchase_id"):
+        p = db.execute(
+            "SELECT id, merchant, amount, tx_date, account "
+            "FROM transactions WHERE id = ?", (d["purchase_id"],)).fetchone()
+        d["purchase"] = dict(p) if p else None
+    return jsonify(d)
+
+
 @app.route("/api/calories/<int:entry_id>", methods=["PATCH"])
 def api_calories_update(entry_id):
     """Edit one calorie entry. Only the keys present change; required
@@ -193,6 +212,29 @@ def api_transactions_add():
     except ValueError as e:
         return api_error(400, {"error": str(e)})
     return jsonify(tx_dict(row)), 201
+
+
+@app.route("/api/transactions/<int:tx_id>", methods=["GET"])
+@login_required
+def api_transactions_get(tx_id):
+    """One transaction plus the food and grocery rows bought on it,
+    for the linked-record pop-up (browser session auth, not the API
+    key). The linked rows are fetched live — nothing is baked in."""
+    db = get_db()
+    row = db.execute("SELECT * FROM transactions WHERE id = ?",
+                     (tx_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_TRANSACTION_NOT_FOUND_API})
+    d = tx_dict(row)
+    d["linked_calories"] = [dict(r) for r in db.execute(
+        "SELECT id, item, kcal, entry_date, time_eaten FROM calorie_entries "
+        "WHERE purchase_id = ? ORDER BY entry_date DESC, id DESC",
+        (tx_id,)).fetchall()]
+    d["linked_groceries"] = [dict(r) for r in db.execute(
+        "SELECT id, name, quantity, unit, price, status FROM grocery_items "
+        "WHERE purchase_id = ? ORDER BY id",
+        (tx_id,)).fetchall()]
+    return jsonify(d)
 
 
 @app.route("/api/transactions/<int:tx_id>", methods=["PATCH"])
@@ -718,6 +760,25 @@ def api_groceries_expiring():
         "groups": groups,
         "counts": {k: len(v) for k, v in groups.items()},
     })
+
+
+@app.route("/api/groceries/<int:item_id>", methods=["GET"])
+@login_required
+def api_groceries_get(item_id):
+    """One grocery item (with days_left), for the linked-record pop-up
+    (browser session auth, not the API key)."""
+    db = get_db()
+    row = db.execute("SELECT * FROM grocery_items WHERE id = ?",
+                     (item_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_ITEM_NOT_FOUND_API})
+    d = grocery_with_days(row)
+    if d.get("purchase_id"):
+        p = db.execute(
+            "SELECT id, merchant, amount, tx_date, account "
+            "FROM transactions WHERE id = ?", (d["purchase_id"],)).fetchone()
+        d["purchase"] = dict(p) if p else None
+    return jsonify(d)
 
 
 @app.route("/api/groceries/<int:item_id>", methods=["PATCH"])

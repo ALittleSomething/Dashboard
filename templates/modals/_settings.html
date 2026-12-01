@@ -50,6 +50,18 @@
                        value="{{ cat_budgets.get(c) if cat_budgets.get(c) is not none else '' }}" placeholder="—"></div>
               {% endfor %}
             </div>
+            {% if budgets_sum['budgets'] %}
+            <div class="settings-sub-block">
+              <h5>Daily budgets</h5>
+              {% for b in budgets_sum['budgets'] %}
+              <div class="settings-budget-row">
+                <div class="settings-budget-main"><b>{{ b['name'] }}</b>
+                  <span class="muted">{{ b['categories'] | join(', ') }} · {{ fmt_money(b['daily_target']) }} / day</span></div>
+                <button class="edit-btn" type="button" data-open-modal="modal-budget-{{ b['id'] }}">{{ icon('edit', 13) }} Edit target</button>
+              </div>
+              {% endfor %}
+            </div>
+            {% endif %}
             <p class="panel-sub" style="margin-top:14px">{{ copy.settings_finance_note }}</p>
           </div>
           <div class="settings-panel" data-settings-panel="groceries">

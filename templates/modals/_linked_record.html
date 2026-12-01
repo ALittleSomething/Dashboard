@@ -1,0 +1,13 @@
+{# Linked-record pop-up: one shared modal for every link between
+   calories, groceries and finance. JS fetches the record
+   (GET /api/<kind>/<id>, session auth) and renders it here — the
+   full record, not just an id or a link out. #}
+<div class="modal-overlay" id="modal-linked-record" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Linked record">
+    <div class="modal-head">
+      <div><h3 id="linked-title">{{ copy.linked_title }}</h3><p id="linked-sub"></p></div>
+      <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <div id="linked-body"></div>
+  </div>
+</div>

@@ -63,8 +63,10 @@ def budget_summary(db, today=None):
     Returns {"today", "anchor_day", "period_start", "period_end",
     "budgets": [...]} where each budget carries daily_target,
     spent_today / spent_period (by transaction category),
-    remaining_today, days_left (full days after today until the period
-    ends), and rollover_due — for completed days in the period
+    remaining_today, remaining_period (daily_target x the days left
+    in the period including today, minus what today already spent),
+    days_left (full days after today until the period ends), and
+    rollover_due — for completed days in the period
     (period start .. yesterday), the sum of max(0, daily_target -
     spent that day); None when the budget has no rollover account.
     On a DB without the v6 tables returns an empty summary instead
@@ -132,6 +134,9 @@ def budget_summary(db, today=None):
             "spent_period": round(spent_period, 2),
             "remaining_today": (round(daily - spent_today, 2)
                                 if daily is not None else None),
+            "remaining_period": (
+                round(daily * ((end - today).days + 1) - spent_today, 2)
+                if daily is not None else None),
             "days_left": (end - today).days,
             "rollover_due": rollover_due,
             "notes": row["notes"],

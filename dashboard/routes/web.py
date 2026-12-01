@@ -83,6 +83,11 @@ def dashboard():
     db = get_db()
     days = day_summaries(db)
     latest = days[0] if days else None
+    _today = datetime.now().strftime("%Y-%m-%d")
+    cal_today = next((d for d in days if d["entry_date"] == _today), None)
+    cal_month_days = [d for d in days if d["entry_date"][:7] == _today[:7]]
+    cal_month = {"kcal": round(sum(d["kcal"] for d in cal_month_days), 2),
+                 "entries": sum(d["entries"] for d in cal_month_days)}
     entries = db.execute(
         "SELECT * FROM calorie_entries ORDER BY entry_date DESC, time_eaten DESC, id DESC"
     ).fetchall()
@@ -226,6 +231,7 @@ def dashboard():
         "dashboard.html",
         tab=request.args.get("tab", "overview"),
         days=days, latest=latest, grouped=grouped,
+        cal_today=cal_today, cal_month=cal_month,
         entries=[dict(e) for e in entries],
         transactions=tx_list, tx_by_id=tx_by_id, linked=linked,
         payment_methods=payment_methods,
@@ -656,8 +662,8 @@ def settings_save():
 @app.route("/budgets/<int:budget_id>", methods=["POST"])
 @login_required
 def budgets_save(budget_id):
-    """Edit a daily budget's target + notes (edit panel on the Finance
-    tab). Only the daily target and notes change here — the pot, the
+    """Edit a daily budget's target + notes (edit panel in the Finance
+    settings). Only the daily target and notes change here — the pot, the
     categories and the period are managed by the budget itself."""
     db = get_db()
     row = db.execute("SELECT * FROM budgets WHERE id = ?",

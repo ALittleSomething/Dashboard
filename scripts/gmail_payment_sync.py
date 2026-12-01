@@ -296,19 +296,60 @@ def decide_actions(candidates, existing_transactions, state):
     return out
 
 
+# Source labels never match the dashboard account names exactly
+# ("Revolut" the app vs "Revolut Main" the pot), so resolve through
+# aliases. Only unambiguous mappings live here: the money for a
+# Revolut or Zilch payment ultimately leaves Revolut Main (Zilch
+# charges PayPal+, which he tops up from Main), HSBC/Monzo/PayPal
+# are his only accounts of that name. Anything ambiguous — Uber
+# Money, Curve, Aqua — stays unresolved and is held for review
+# rather than guessed.
+ACCOUNT_ALIASES = {
+    "revolut": "Revolut Main",
+    "revolut metal": "Revolut Main",
+    "zilch": "Revolut Main",
+    "hsbc": "HSBC Advance",
+    "monzo": "Monzo",
+    "paypal": "PayPal",
+}
+
+
 def resolve_account_id(payment, accounts):
     """Map the account the SOURCE names to a dashboard account id, so
-    the balance is deducted from the right pot. Returns None when the
-    source names no account or it does not resolve — the transaction
-    is then posted with the text label only and no deduction, rather
-    than guessing a pot."""
+    the balance is deducted from the right pot. Exact name first,
+    then the alias map above. Returns None when the source names no
+    account or it does not resolve — the caller must then hold the
+    payment for review (no spending without an account), never post
+    it account-less and never guess a pot."""
     name = (payment.get("account") or "").strip()
     if not name:
         return None
-    for a in accounts:
-        if a.get("name", "").lower() == name.lower():
-            return a["id"]
+    by_name = {a.get("name", "").lower(): a["id"] for a in accounts}
+    key = name.lower()
+    if key in by_name:
+        return by_name[key]
+    target = ACCOUNT_ALIASES.get(key)
+    if target and target.lower() in by_name:
+        return by_name[target.lower()]
     return None
+
+
+def split_postable(to_post, accounts):
+    """No spending without an account: money-out payments whose
+    account cannot be resolved are held for review instead of
+    posting. £0 payments (e.g. promo train tickets) move no money,
+    so they post as-is."""
+    postable, held = [], []
+    for p in to_post:
+        if (p.get("amount") or 0) > 0 and \
+                resolve_account_id(p, accounts) is None:
+            p = dict(p)
+            p["note"] = ((p.get("note") or "") + " [no account found]"
+                         ).strip()
+            held.append(p)
+        else:
+            postable.append(p)
+    return postable, held
 
 
 # ---------------------------------------------------------------- main
@@ -360,6 +401,12 @@ def main(argv=None):
 
     state = load_state(args.state)
     actions = decide_actions(candidates, existing_norm, state)
+
+    # No spending without an account: hold unresolvable money-out
+    # payments for review instead of posting them account-less.
+    actions["to_post"], held = split_postable(actions["to_post"],
+                                              accounts)
+    actions["needs_review"].extend(held)
 
     for p in actions["to_post"]:
         aid = resolve_account_id(p, accounts)

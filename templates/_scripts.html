@@ -50,6 +50,138 @@
       openModal('modal-edit-bill');
     });
   });
+  // ---- Linked-record pop-up ----
+  // Any [data-linked] button fetches its record (GET /api/<kind>/<id>,
+  // session auth) and renders the full record in the shared modal.
+  // Delegated, so buttons rendered inside the pop-up work too — a
+  // linked purchase opens its own pop-up in place.
+  var linkedModal = document.getElementById('modal-linked-record');
+  var linkedTitle = document.getElementById('linked-title');
+  var linkedSub = document.getElementById('linked-sub');
+  var linkedBody = document.getElementById('linked-body');
+  function escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function fmtGBP(n) {
+    return n == null ? '—' : '£' + Number(n).toFixed(2);
+  }
+  function fmtKcal(n) {
+    return n == null ? '—' : (Math.round(Number(n) * 10) / 10) + ' kcal';
+  }
+  function kvRows(rows) {
+    var html = '<div class="detail-grid">';
+    rows.forEach(function (r) {
+      if (r[1] == null || r[1] === '') return;
+      html += '<div><b>' + escHtml(r[0]) + '</b>' + escHtml(r[1]) + '</div>';
+    });
+    return html + '</div>';
+  }
+  function linkedBtn(kind, id, text) {
+    return '<button type="button" class="link-btn" data-linked="' + kind +
+      '" data-linked-id="' + id + '">' + escHtml(text) + '</button>';
+  }
+  function linkedSection(heading, inner) {
+    return '<div class="pop-sec"><h4>' + escHtml(heading) + '</h4>' + inner + '</div>';
+  }
+  function purchaseBtn(p) {
+    if (!p) return '';
+    var text = 'Bought as ' + (p.merchant || '') + ' · ' + fmtGBP(p.amount) +
+      (p.tx_date ? ' · ' + p.tx_date : '');
+    return linkedBtn('transactions', p.id, text);
+  }
+  function renderLinked(kind, d) {
+    var html = '';
+    if (kind === 'transactions') {
+      linkedTitle.textContent = d.merchant || 'Transaction';
+      linkedSub.textContent = [d.tx_date, d.category].filter(Boolean).join(' · ');
+      html = kvRows([
+        ['Amount', fmtGBP(d.amount)],
+        ['Paid from', d.account || '—'],
+        ['How paid', [d.payment_method, d.payment_path].filter(Boolean).join(' · ') || '—'],
+        ['Rewards', d.reward_rate != null ? fmtGBP(d.reward_earned) + ' (' + d.reward_rate + '%)' : '—'],
+        ['Note', d.note || '']
+      ]);
+      var cals = d.linked_calories || [];
+      var grocs = d.linked_groceries || [];
+      if (cals.length) {
+        html += linkedSection('{{ copy.linked_food }}', cals.map(function (e) {
+          return linkedBtn('calories', e.id, e.item + ' — ' + fmtKcal(e.kcal));
+        }).join(''));
+      }
+      if (grocs.length) {
+        html += linkedSection('{{ copy.linked_groceries }}', grocs.map(function (g) {
+          return linkedBtn('groceries', g.id, g.name + (g.price != null ? ' — ' + fmtGBP(g.price) : ''));
+        }).join(''));
+      }
+      if (!cals.length && !grocs.length) {
+        html += '<p class="empty" style="margin-top:12px">{{ copy.linked_none }}</p>';
+      }
+    } else if (kind === 'calories') {
+      linkedTitle.textContent = d.item || 'Entry';
+      linkedSub.textContent = [d.brand, d.entry_date, d.time_eaten].filter(Boolean).join(' · ');
+      html = kvRows([
+        ['Energy', fmtKcal(d.kcal)],
+        ['Protein', d.protein_g != null ? d.protein_g + ' g' : ''],
+        ['Carbs', d.carbs_g != null ? d.carbs_g + ' g' : ''],
+        ['Fat', d.fat_g != null ? d.fat_g + ' g' : ''],
+        ['Meal', d.meal || ''],
+        ['Place', d.outlet || ''],
+        ['Size', d.size_portion || ''],
+        ['Paid', d.amount_paid != null ? fmtGBP(d.amount_paid) : ''],
+        ['Listed', d.price_listed != null ? fmtGBP(d.price_listed) : ''],
+        ['How paid', d.how_paid || '']
+      ]);
+      if (d.purchase_id) {
+        html += linkedSection('{{ copy.linked_purchase }}', purchaseBtn(d.purchase));
+      }
+    } else if (kind === 'groceries') {
+      linkedTitle.textContent = d.name || 'Item';
+      linkedSub.textContent = [d.store, d.status].filter(Boolean).join(' · ');
+      var expiry = d.expiry_date || '';
+      if (d.days_left != null && d.expiry_date) {
+        expiry += d.days_left < 0 ? ' (expired ' + (-d.days_left) + 'd ago)'
+          : d.days_left === 0 ? ' (expires today)'
+          : ' (in ' + d.days_left + ' days)';
+      }
+      html = kvRows([
+        ['Quantity', d.quantity != null ? d.quantity + (d.unit ? ' ' + d.unit : '') : ''],
+        ['Price', d.price != null ? fmtGBP(d.price) : ''],
+        ['Expiry', expiry],
+        ['Storage', d.storage || ''],
+        ['Notes', d.notes || '']
+      ]);
+      if (d.purchase_id) {
+        html += linkedSection('{{ copy.linked_purchase }}', purchaseBtn(d.purchase));
+      }
+    }
+    linkedBody.innerHTML = html;
+  }
+  function openLinked(kind, id) {
+    if (!linkedModal) return;
+    linkedTitle.textContent = '{{ copy.linked_loading }}';
+    linkedSub.textContent = '';
+    linkedBody.innerHTML = '';
+    openModal('modal-linked-record');
+    fetch('/api/' + kind + '/' + id, { credentials: 'same-origin' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('not found');
+        return r.json();
+      })
+      .then(function (d) { renderLinked(kind, d); })
+      .catch(function () {
+        linkedTitle.textContent = '{{ copy.linked_title }}';
+        linkedSub.textContent = '';
+        linkedBody.innerHTML = '<p class="empty">{{ copy.linked_error }}</p>';
+      });
+  }
+  document.addEventListener('click', function (ev) {
+    var b = ev.target && ev.target.closest ? ev.target.closest('[data-linked]') : null;
+    if (!b) return;
+    ev.preventDefault();
+    openLinked(b.dataset.linked, b.dataset.linkedId);
+  });
   document.querySelectorAll('[data-close-modal]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       closeModal(btn.closest('.modal-overlay'));
@@ -138,7 +270,7 @@
       });
     });
   }
-  bindSearch('cal-search', '.entry-card');
+  bindSearch('cal-search', '.day-entry');
   bindSearch('groc-search', '.groc-row');
   // Upload form — posts FormData to /api/uploads (session cookie auth)
   var upForm = document.getElementById('upload-form');

@@ -265,7 +265,7 @@ TEMPLATE = {
     "settings_overview_sub": "What the front page shows for money.",
     "settings_calories_sub": "Daily target shown next to each day's total.",
     "settings_finance_sub": "Category budgets, and the salary date periods anchor to.",
-    "settings_finance_note": "Edit daily targets and bill amounts from their cards on the Finance tab.",
+    "settings_finance_note": "Bill amounts are edited from their cards on the Finance tab.",
     "settings_groceries_sub": "Nothing to set here — expiry reminders run at 08:30, only when something is expiring.",
     "settings_groceries_note": "Add groceries from the Groceries tab, or send JARVIS a photo.",
     "settings_work_sub": "Contract hours — weeks compare against this.",
@@ -276,6 +276,14 @@ TEMPLATE = {
     "edit_tx_sub": "Change any field — balances update themselves.",
     "add_bill_sub": "Name, amount, due day and how it is paid.",
     "edit_bill_sub": "Change any field — nothing else is touched.",
+    # linked-record pop-up (one shared modal, fetched live)
+    "linked_title": "Linked record",
+    "linked_loading": "Loading…",
+    "linked_error": "Could not load this record.",
+    "linked_food": "Food from this purchase",
+    "linked_groceries": "Groceries from this purchase",
+    "linked_purchase": "Linked purchase",
+    "linked_none": "Nothing linked yet.",
     # misc labels
     "login_sub": "Sign in to view the dashboard.",
     "balances_caption": "Where the money sits",

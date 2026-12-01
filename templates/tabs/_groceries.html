@@ -30,7 +30,7 @@
             {% if g['store'] %}<span>{{ icon('store', 13) }} {{ g['store'] }}</span>{% endif %}
             {% if g['storage'] %}<span class="pill">{{ g['storage'] }}</span>{% endif %}
             {% if g['price'] is not none %}<span>{{ fmt_money(g['price']) }}</span>{% endif %}
-            {% if g['purchase_id'] and g['purchase_id'] in tx_by_id %}<span>{{ icon('link', 13) }} {{ tx_by_id[g['purchase_id']]['merchant'] }}</span>{% endif %}
+            {% if g['purchase_id'] and g['purchase_id'] in tx_by_id %}<span><button type="button" class="link-btn" data-linked="transactions" data-linked-id="{{ g['purchase_id'] }}">{{ icon('link', 13) }} {{ tx_by_id[g['purchase_id']]['merchant'] }}</button></span>{% endif %}
             {% if g['notes'] %}<span>· {{ g['notes'] }}</span>{% endif %}
           </div>
         </div>

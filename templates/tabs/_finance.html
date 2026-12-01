@@ -5,19 +5,22 @@
       <button class="icon-btn gear-btn" type="button" title="Finance settings" aria-label="Finance settings" data-open-settings="finance">{{ icon('gear', 16) }}</button>
       <button class="btn primary add-record-btn" type="button" data-open-modal="modal-add-record">{{ icon('plus', 15) }} Add record</button></span></div>
 
-    {# ---- Hero: left to spend today ---- #}
+    {# ---- Hero: left to spend today + left in the period ---- #}
     {% if budgets_sum['budgets'] %}
     <div class="hero-grid">
       {% for b in budgets_sum['budgets'] | sort(attribute='daily_target', reverse=True) %}
       {% set pct = ([(b['spent_today'] / b['daily_target'] * 100), 100] | min) if b['daily_target'] else 0 %}
       <div class="card hoverable hero-card {{ 'over' if b['daily_target'] is not none and b['spent_today'] > b['daily_target'] else '' }}">
-        <div class="hero-label">{{ icon('wallet', 15) }} {{ b['name'] }} — left today</div>
+        <div class="hero-label">{{ icon('wallet', 15) }} {{ b['name'] }}</div>
         {% if b['daily_target'] is not none and b['spent_today'] > b['daily_target'] %}
           <div class="hero-amount">{{ fmt_money(b['spent_today'] - b['daily_target']) }} <small>over</small></div>
         {% else %}
-          <div class="hero-amount">{{ fmt_money(b['remaining_today']) }} <small>left</small></div>
+          <div class="hero-amount">{{ fmt_money(b['remaining_today']) }} <small>left today</small></div>
         {% endif %}
-        <div class="hero-sub">Spent {{ fmt_money(b['spent_today']) }} of {{ fmt_money(b['daily_target']) }} today · {{ b['days_left'] }} days left in the period</div>
+        {% if b['remaining_period'] is not none %}
+        <div class="hero-period">{{ icon('calendar', 13) }} <b>{{ fmt_money(b['remaining_period']) }}</b> left in the period · {{ b['days_left'] }} days left</div>
+        {% endif %}
+        <div class="hero-sub">Spent {{ fmt_money(b['spent_today']) }} of {{ fmt_money(b['daily_target']) }} today</div>
         <div class="hero-bar"><span class="{{ 'over' if b['daily_target'] is not none and b['spent_today'] > b['daily_target'] else 'full' if b['remaining_today'] == 0 and b['spent_today'] else '' }}" style="width: {{ pct | round(0) }}%"></span></div>
         <div class="hero-pot">{{ icon('chart', 13) }} Pot: {{ b['pot_account'] or '—' }}{% if b['pot_balance'] is not none %} · {{ fmt_money(b['pot_balance']) }}{% endif %}</div>
         {% if b['rollover_due'] is not none and b['rollover_due'] > 0 %}
@@ -29,30 +32,6 @@
     {% endif %}
 
 {% include 'tabs/_finance_balances.html' %}
-    <h3>Budgets — {{ period_label }}</h3>
-    {% if budgets_sum['budgets'] %}
-    <div class="kpi-grid">
-      {% for b in budgets_sum['budgets'] %}
-      <div class="card hoverable display-card">
-        <div class="label">{{ b['name'] }}</div>
-        <div class="big">{{ fmt_money(b['spent_today']) }} <span class="muted" style="font-size: 16px;">/ {{ fmt_money(b['daily_target']) }} today</span></div>
-        <div class="sub">
-          {% if b['daily_target'] is not none %}
-            {% if b['spent_today'] > b['daily_target'] %}<span class="badge b-red">{{ fmt_money(b['spent_today'] - b['daily_target']) }} over today</span>
-            {% else %}<span class="badge b-green">{{ fmt_money(b['remaining_today']) }} left today</span>{% endif %}
-          {% endif %}
-        </div>
-        <div class="sub">Period spent: {{ fmt_money(b['spent_period']) }} · {{ b['days_left'] }} days left</div>
-        <div class="sub">Pot: {{ b['pot_account'] or '—' }}{% if b['pot_balance'] is not none %} ({{ fmt_money(b['pot_balance']) }}){% endif %}</div>
-        {% if b['rollover_due'] is not none %}
-        <div class="sub">Rollover due to {{ b['rollover_account'] }}: <b>{{ fmt_money(b['rollover_due']) }}</b></div>
-        {% endif %}
-        <div class="sub muted">{{ b['categories'] | join(', ') }}</div>
-        <div style="margin-top: 12px"><button class="edit-btn" type="button" data-open-modal="modal-budget-{{ b['id'] }}">{{ icon('edit', 13) }} Edit daily target</button></div>
-      </div>
-      {% endfor %}
-    </div>
-    {% else %}<p class="empty">{{ copy.budgets_empty }}</p>{% endif %}
 
     <h3>Transfers</h3>
     {% if transfers %}
@@ -67,22 +46,23 @@
     <h3>Transactions</h3>
     {% if transactions %}
     <div class="tbl-wrap scrollable scroll-list"><table>
-      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Paid from</th><th>How paid</th><th class="num">Rewards</th><th>Note</th><th class="num">Amount</th><th></th></tr>
+      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Paid from</th><th>How paid</th><th class="num">Rewards</th><th class="num">Amount</th><th>Note</th><th></th></tr>
       {% for t in transactions %}
       <tr><td class="num">{{ t['tx_date'] }}</td>
           <td>{{ t['merchant'] }}
             {% if linked.get(t['id']) %}
-            <div class="sub-line">{{ icon('link', 13) }} Eaten from this: {% for e in linked[t['id']] %}{{ e['item'] }} ({{ fmt_num(e['kcal']) }} kcal){% if not loop.last %}, {% endif %}{% endfor %}</div>
+            <div class="sub-line">{% for e in linked[t['id']] %}<button type="button" class="link-btn" data-linked="calories" data-linked-id="{{ e['id'] }}">{{ icon('link', 13) }} {{ e['item'] }} ({{ fmt_num(e['kcal']) }} kcal)</button>{% if not loop.last %} · {% endif %}{% endfor %}</div>
             {% endif %}
             {% if groceries_by_purchase.get(t['id']) %}
-            <div class="sub-line">{{ icon('basket', 13) }} Groceries: {{ groceries_by_purchase[t['id']]|length }} {{ 'item' if groceries_by_purchase[t['id']]|length == 1 else 'items' }}</div>
+            <div class="sub-line">{{ icon('basket', 13) }} {% for g in groceries_by_purchase[t['id']] %}<button type="button" class="link-btn" data-linked="groceries" data-linked-id="{{ g['id'] }}">{{ g['name'] }}</button>{% if not loop.last %} · {% endif %}{% endfor %}</div>
             {% endif %}
           </td>
           <td>{{ t['category'] or '—' }}</td>
           <td>{{ account_by_id[t['account_id']]['name'] if t['account_id'] in account_by_id else (t['account'] or '—') }}</td>
           <td>{% if t['payment_method'] or t['payment_path'] %}{{ t['payment_method'] or '—' }}{% if t['payment_path'] %}<div class="sub-line">{{ t['payment_path'] }}</div>{% endif %}{% else %}—{% endif %}</td>
           <td class="num">{% if t['reward_rate'] is not none %}{{ fmt_money(t['amount'] * t['reward_rate'] / 100) }} ({{ fmt_num(t['reward_rate']) }}%){% else %}—{% endif %}</td>
-          <td>{{ t['note'] or '' }}</td><td class="num">{{ fmt_money(t['amount']) }}</td>
+          <td class="num">{{ fmt_money(t['amount']) }}</td>
+          <td>{{ t['note'] or '' }}</td>
           <td style="white-space:nowrap"><button class="btn sm" type="button" title="Edit" data-edit-tx
                   data-tx-id="{{ t['id'] }}" data-merchant="{{ t['merchant'] }}"
                   data-amount="{{ t['amount'] }}" data-tx-date="{{ t['tx_date'] }}"

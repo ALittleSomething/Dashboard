@@ -250,12 +250,54 @@ class TestDecideActions(unittest.TestCase):
 
     def test_resolve_account_id(self):
         accounts = [{"id": 8, "name": "Lloyds Bank"},
-                    {"id": 4, "name": "Revolut Savings"}]
+                    {"id": 4, "name": "Revolut Savings"},
+                    {"id": 1, "name": "Revolut Main"},
+                    {"id": 22, "name": "HSBC Advance"},
+                    {"id": 23, "name": "Monzo"},
+                    {"id": 10, "name": "PayPal"}]
         self.assertEqual(
             resolve_account_id({"account": "Lloyds Bank"}, accounts), 8)
+        # aliases: the source names the app, the dashboard has the pot
+        self.assertEqual(
+            resolve_account_id({"account": "Revolut"}, accounts), 1)
+        self.assertEqual(
+            resolve_account_id({"account": "Revolut Metal"}, accounts),
+            1)
+        self.assertEqual(
+            resolve_account_id({"account": "Zilch"}, accounts), 1)
+        self.assertEqual(
+            resolve_account_id({"account": "HSBC"}, accounts), 22)
+        self.assertEqual(
+            resolve_account_id({"account": "Monzo"}, accounts), 23)
+        self.assertEqual(
+            resolve_account_id({"account": "PayPal"}, accounts), 10)
+        # ambiguous sources stay unresolved — never guessed
+        self.assertIsNone(
+            resolve_account_id({"account": "Uber Money"}, accounts))
+        self.assertIsNone(
+            resolve_account_id({"account": "Curve"}, accounts))
+        self.assertIsNone(
+            resolve_account_id({"account": "Aqua"}, accounts))
         self.assertIsNone(
             resolve_account_id({"account": "Mystery Bank"}, accounts))
         self.assertIsNone(resolve_account_id({"account": None}, accounts))
+
+    def test_unresolvable_spending_held_for_review(self):
+        from gmail_payment_sync import split_postable
+        accounts = [{"id": 1, "name": "Revolut Main"},
+                    {"id": 8, "name": "Lloyds Bank"}]
+        postable, held = split_postable([
+            {"merchant": "Revolut Shop", "amount": 10.0,
+             "account": "Revolut"},
+            {"merchant": "Mystery Shop", "amount": 10.0,
+             "account": "Mystery Bank"},
+            {"merchant": "Uber (Merseyrail)", "amount": 0.0,
+             "account": None},
+        ], accounts)
+        self.assertEqual(len(postable), 2)  # Revolut + the £0 ticket
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0]["merchant"], "Mystery Shop")
+        self.assertIn("[no account found]", held[0]["note"])
 
 
 class TestSmsSynthetic(unittest.TestCase):

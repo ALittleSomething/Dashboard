@@ -29,7 +29,10 @@ Covers:
 - UI redesign: no manual balance editing anywhere (web route gone,
   no balance inputs on the page), Add-record modal with Payment /
   Transfer tabs, Settings pop-up with one sub-panel per page,
-  budget + bill edit panels, scrollable lists, daily-remaining hero
+  budget + bill edit panels, scrollable lists, daily + period-left
+  hero, single budgets section, Note last in the transactions table,
+  linked-record pop-ups (GET single endpoints, session auth),
+  calories summary strip + day cards
 
 NOT tested here: `docker build` / `docker compose up` — Docker is not
 installed on this VM; the image build must be done on the VPS at deploy time.
@@ -332,12 +335,13 @@ def main():
           "also holds the 1–2 Dec rows; live it is £5.00)",
           c30["spent_today"] == 5.00 and c30["remaining_today"] == 0.00
           and c30["spent_period"] == 10.00 and c30["days_left"] == 27
-          and c30["rollover_due"] == 0.0, str(c30))
+          and c30["rollover_due"] == 0.0
+          and c30["remaining_period"] == 135.00, str(c30))
     p30 = by_name["Personal Budget"]
     check("30 Nov: Personal today £2.00 of £2.50, £0.50 left, no rollover",
           p30["spent_today"] == 2.00 and p30["remaining_today"] == 0.50
-          and p30["spent_period"] == 2.00 and p30["rollover_due"] is None,
-          str(p30))
+          and p30["spent_period"] == 2.00 and p30["rollover_due"] is None
+          and p30["remaining_period"] == 68.00, str(p30))
     s3 = app_mod.budget_summary(conn, date(2026, 12, 3))
     by_name3 = {b["name"]: b for b in s3["budgets"]}
     c3 = by_name3["Combined Budget"]
@@ -345,7 +349,8 @@ def main():
           "(0 on 30 Nov + £3 on 1 Dec + £2 on 2 Dec), today £0, 24 days left",
           c3["spent_period"] == 10.00 and c3["rollover_due"] == 5.00
           and c3["spent_today"] == 0.00 and c3["remaining_today"] == 5.00
-          and c3["days_left"] == 24, str(c3))
+          and c3["days_left"] == 24 and c3["remaining_period"] == 125.00,
+          str(c3))
     check("3 Dec: Personal period £2.00, still no rollover account",
           by_name3["Personal Budget"]["spent_period"] == 2.00
           and by_name3["Personal Budget"]["rollover_due"] is None)
@@ -692,6 +697,20 @@ def main():
           and 'action="/transfers/add"' in fin)
     check("Finance tab hero shows left-to-spend today",
           "left today" in fin)
+    check("Finance tab hero shows period left as its own line",
+          "left in the period" in fin)
+    check("Finance tab has no duplicate budgets section",
+          "Edit daily target" not in fin)
+    check("Finance settings panel lists daily budgets to edit",
+          "Daily budgets" in fin and "Edit target" in fin
+          and "Combined Budget" in fin)
+    tx_head = fin.index("<h3>Transactions</h3>")
+    tx_table = fin[tx_head:]
+    check("Transactions table has Note last, before the actions",
+          tx_table.index('<th class="num">Amount</th>')
+          < tx_table.index("<th>Note</th>"))
+    check("Finance tab has the linked-record pop-up modal",
+          'id="modal-linked-record"' in fin)
     check("Finance tab shows the balances allocation bar",
           'class="bal-bar"' in fin and "Where the money sits" in fin)
     check("Finance tab has the Settings pop-up with a panel per page",
@@ -746,6 +765,40 @@ def main():
     check("Calories tab has the Add-entry modal, not an inline form",
           'id="modal-add-entry"' in r.text
           and 'action="/calories/add"' in r.text)
+    check("Calories tab has the summary strip (today / this month / latest)",
+          "cal-strip" in r.text and "Today" in r.text
+          and "This month" in r.text and "Latest day" in r.text)
+    check("Calories tab groups entries into day cards",
+          "day-card" in r.text and "Coffee Shake" in r.text
+          and "Cream Éclair" in r.text)
+    # single-record GETs for the linked-record pop-up (session auth)
+    r = s.get(base + "/api/transactions/7")
+    tx7 = r.json()
+    check("GET /api/transactions/<id> returns the row + linked groceries",
+          r.status_code == 200 and tx7["merchant"] == "SpiceMarket"
+          and tx7["reward_earned"] is None
+          and len(tx7["linked_groceries"]) == 1
+          and tx7["linked_groceries"][0]["name"] == "Delight Dosa batter"
+          and tx7["linked_calories"] == [], str(tx7)[:300])
+    r = s.get(base + "/api/transactions/999999")
+    check("GET /api/transactions/<missing id> -> 404",
+          r.status_code == 404, str(r.status_code))
+    r = s.get(base + "/api/calories/1")
+    check("GET /api/calories/<id> returns the entry",
+          r.status_code == 200 and r.json()["item"] == "Coffee Shake",
+          str(r.status_code))
+    r = s.get(base + "/api/calories/999999")
+    check("GET /api/calories/<missing id> -> 404",
+          r.status_code == 404, str(r.status_code))
+    r = s.get(base + "/api/groceries/1")
+    gr1 = r.json()
+    check("GET /api/groceries/<id> returns the item + linked purchase",
+          r.status_code == 200 and gr1["name"] == "Delight Dosa batter"
+          and gr1.get("purchase", {}).get("merchant") == "SpiceMarket",
+          str(gr1)[:300])
+    r = s.get(base + "/api/groceries/999999")
+    check("GET /api/groceries/<missing id> -> 404",
+          r.status_code == 404, str(r.status_code))
     r = s.get(base + "/dashboard?tab=groceries")
     check("Groceries tab has the Add-item modal",
           'id="modal-add-grocery"' in r.text

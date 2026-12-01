@@ -34,11 +34,14 @@ the live DB — the Gmail sync was run once in **dry-run** mode only
 - **Reward rate is never guessed.** The Zilch 2% vs 0.5% rate appears
   in no email or notification, so auto-logged rows leave
   `reward_rate` NULL.
-- **Funding account is never guessed.** The sync only passes
-  `account_id` when the source names the account AND it resolves
-  against `GET /api/accounts` (e.g. Lloyds notification -> Lloyds
-  Bank). Otherwise the transaction posts with the text label only and
-  no balance deduction.
+- **Funding account is never guessed — and no spending posts
+  without one.** The sync resolves the source's account label
+  against `GET /api/accounts`, exact name first, then a small alias
+  map (Revolut / Revolut Metal / Zilch -> Revolut Main, HSBC ->
+  HSBC Advance, Monzo -> Monzo, PayPal -> PayPal). A money-out
+  payment whose account does not resolve is held for review, never
+  posted account-less. £0 payments (e.g. promo train tickets) move
+  no money, so they post as-is.
 
 ## (a) Gmail receipts / transfers — BUILT, dry-run verified
 
