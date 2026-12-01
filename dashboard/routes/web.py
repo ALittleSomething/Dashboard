@@ -8,7 +8,7 @@ import hmac
 import json
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from flask import (
     redirect,
@@ -30,9 +30,11 @@ from ..services.bills import bill_dict, bill_from_input
 from ..services.calories import day_summaries, entry_from_input, month_spend
 from ..services.finance import (
     add_transaction,
+    allocation_total,
     budget_from_input,
     budget_summary,
     create_transfer,
+    delete_transaction,
     transfer_dict,
     update_transaction,
 )
@@ -49,6 +51,13 @@ from ..services.work import (
     work_summary,
 )
 from ..util import as_int, fmt_money, fmt_num, num
+
+
+# Rows shown in the Finance transactions list and the purchase-link
+# dropdowns. 500 keeps a year's worth of auto-logged rows visible
+# without the page slowing down; the totals never depended on it
+# (they are computed from the whole table), so nothing else changes.
+TX_LIST_LIMIT = 500
 
 
 @app.route("/")
@@ -95,7 +104,7 @@ def dashboard():
     for e in entries:
         grouped.setdefault(e["entry_date"], []).append(e)
     txs = db.execute(
-        "SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT 100"
+        f"SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT {TX_LIST_LIMIT}"
     ).fetchall()
     tx_by_id = {t["id"]: dict(t) for t in txs}
     # dicts (not Rows) so the template can safely read account_id even
@@ -108,6 +117,18 @@ def dashboard():
         d.setdefault("payment_path", None)
         d.setdefault("reward_rate", None)
         tx_list.append(d)
+    # Spending per day for the last 14 days (Overview area chart) —
+    # computed from the transactions already fetched above; days with
+    # no spending show £0, so the chart is honest, never invented.
+    _spend_by_day = {}
+    for _t in tx_list:
+        _spend_by_day[_t["tx_date"]] = round(
+            _spend_by_day.get(_t["tx_date"], 0) + (_t["amount"] or 0), 2)
+    spend_days = []
+    for _i in range(13, -1, -1):
+        _d = (datetime.now() - timedelta(days=_i)).strftime("%Y-%m-%d")
+        spend_days.append({"date": _d, "label": _d[5:],
+                           "amount": _spend_by_day.get(_d, 0.0)})
     # cards used before, for the Add-record datalist — a pre-v7 DB has
     # no payment_method column, so degrade to an empty list.
     try:
@@ -142,11 +163,11 @@ def dashboard():
         cat_budgets = json.loads(get_setting(db, "category_budgets") or "{}")
     except json.JSONDecodeError:
         cat_budgets = {}
-    cat_spend = db.execute(
+    cat_spend = [dict(r) for r in db.execute(
         "SELECT COALESCE(category,'Other') AS category, COALESCE(SUM(amount),0) AS spent "
         "FROM transactions WHERE substr(tx_date,1,7) = ? GROUP BY category "
         "ORDER BY spent DESC",
-        (spend["month"],)).fetchall()
+        (spend["month"],)).fetchall()]
     bills = [bill_dict(r) for r in db.execute(
         "SELECT * FROM bills ORDER BY due_day").fetchall()]
     # Agents roster + activity feed + crew conversation + task inbox +
@@ -211,6 +232,9 @@ def dashboard():
         accounts = []
     account_by_id = {a["id"]: a for a in accounts}
     accounts_total = round(sum(a["balance"] or 0 for a in accounts), 2)
+    # Denominator for the balances allocation bar — the sum of the
+    # absolute values, so a negative account does not skew the slices.
+    alloc_total = allocation_total(accounts)
     budgets_sum = budget_summary(db)
     # period label, e.g. "30 Nov – 27 Dec 2026 (salary 28th)"
     try:
@@ -249,13 +273,14 @@ def dashboard():
         queue_items=queue_items, upload_kinds=config.UPLOAD_KINDS,
         queue_statuses=config.UPLOAD_STATUSES,
         today=datetime.now().strftime("%Y-%m-%d"),
-        spend=spend, target=target, budget=budget,
+        spend=spend, target=target, budget=budget, spend_days=spend_days,
         cat_budgets=cat_budgets, cat_spend=cat_spend, bills=bills,
         cal_fields=CAL_FIELDS, tx_categories=config.TX_CATEGORIES,
         grocery_statuses=config.GROCERY_STATUSES,
         grocery_storage=config.GROCERY_STORAGE,
         accounts=accounts, account_by_id=account_by_id,
-        accounts_total=accounts_total, budgets_sum=budgets_sum,
+        accounts_total=accounts_total, alloc_total=alloc_total,
+        budgets_sum=budgets_sum,
         period_label=period_label, transfers=transfers,
         account_types=config.ACCOUNT_TYPES,
         account_type_labels=ACCOUNT_TYPE_LABELS,
@@ -292,7 +317,7 @@ def calories_edit(entry_id):
     if row is None:
         return copy.ERR_ENTRY_NOT_FOUND, 404
     txs = db.execute(
-        "SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT 100"
+        f"SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT {TX_LIST_LIMIT}"
     ).fetchall()
     if request.method == "POST":
         entry = entry_from_input(request.form, lambda d, k: d.get(k))
@@ -351,19 +376,14 @@ def transactions_add():
 @app.route("/transactions/<int:tx_id>/delete", methods=["POST"])
 @login_required
 def transactions_delete(tx_id):
+    # One implementation of the refund rule: delete_transaction gives
+    # the money back to the account that paid, or plain-deletes an
+    # account-less / £0 row. Do not inline the UPDATE again here.
     db = get_db()
     try:
-        row = db.execute("SELECT * FROM transactions WHERE id = ?",
-                         (tx_id,)).fetchone()
-        if row is not None and row["account_id"] is not None:
-            # give the money back to the account that paid
-            db.execute("UPDATE accounts SET balance = balance + ? "
-                       "WHERE id = ?",
-                       (row["amount"], row["account_id"]))
-    except sqlite3.Error:
-        pass  # pre-v6 DB: no account_id column — plain delete below
-    db.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
-    db.commit()
+        delete_transaction(db, tx_id)
+    except LookupError:
+        return copy.ERR_TRANSACTION_NOT_FOUND, 404
     return redirect(url_for("dashboard", tab="finance"))
 
 
@@ -406,7 +426,11 @@ def transactions_save(tx_id):
 def transfers_add():
     db = get_db()
     try:
-        create_transfer(db,
+        # create_transfer returns (row, warning); the warning says
+        # when the transfer took an account below zero. The web form
+        # has no flash channel, so it is not shown here — the API
+        # returns it, and the negative balance is visible on the tab.
+        _row, _warning = create_transfer(db,
                         as_int(request.form.get("from_account_id")),
                         as_int(request.form.get("to_account_id")),
                         num(request.form.get("amount")),
@@ -529,7 +553,7 @@ def work_days_edit(day_id):
     if row is None:
         return copy.ERR_WORK_DAY_NOT_FOUND, 404
     txs = db.execute(
-        "SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT 100"
+        f"SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT {TX_LIST_LIMIT}"
     ).fetchall()
     return render_template("edit_workday.html", day=work_day_dict(row),
                            transactions=txs, work_statuses=config.WORK_STATUSES,

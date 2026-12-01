@@ -62,6 +62,26 @@ CATEGORY_BY_MERCHANT = {
     "spicemarket": "Groceries",
 }
 
+# Account labels a source can name -> the dashboard account the money
+# actually leaves. THE shared home for this map: the Gmail sync and
+# FRIDAY's client both import it from here, so a label resolves the
+# same way everywhere and the two can never drift apart.
+# ("Revolut" the app vs "Revolut Main" the pot), so resolve through
+# aliases. Only unambiguous mappings live here: the money for a
+# Revolut or Zilch payment ultimately leaves Revolut Main (Zilch
+# charges PayPal+, which he tops up from Main), HSBC/Monzo/PayPal
+# are his only accounts of that name. Anything ambiguous — Uber
+# Money, Curve, Aqua — stays unresolved and is held for review
+# rather than guessed.
+ACCOUNT_ALIASES = {
+    "revolut": "Revolut Main",
+    "revolut metal": "Revolut Main",
+    "zilch": "Revolut Main",
+    "hsbc": "HSBC Advance",
+    "monzo": "Monzo",
+    "paypal": "PayPal",
+}
+
 AMOUNT_RE = re.compile(r"£\s?([\d,]+(?:\.\d{2})?)")
 
 

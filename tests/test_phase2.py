@@ -104,7 +104,7 @@ CANNED = {
             {"name": "Chicken breasts", "quantity": 1, "unit": "pack",
              "price": 4.50, "expiry_date": _exp(3), "notes": ""}],
         "total_price": 6.15, "receipt_date": None, "dish": None,
-        "calories_visible": None,
+        "calories_visible": None, "account": "Revolut Main",
         "summary": "Two grocery items from Tesco"}),
     "receipt": lambda: json.dumps({
         "type": "receipt", "confidence": 95, "store": "Tesco",
@@ -114,14 +114,23 @@ CANNED = {
             {"name": "Bread", "quantity": 1, "unit": "loaf",
              "price": 1.20, "expiry_date": None, "notes": ""}],
         "total_price": 2.85, "receipt_date": TODAY.strftime("%Y-%m-%d"),
-        "dish": None, "calories_visible": None,
+        "dish": None, "calories_visible": None, "payment_method": "Zilch",
         "summary": "Tesco receipt, 2 items"}),
+    "receipt-no-account": lambda: json.dumps({
+        "type": "receipt", "confidence": 95, "store": "Tesco",
+        "items": [
+            {"name": "Milk", "quantity": 1, "unit": "bottle",
+             "price": 1.65, "expiry_date": None, "notes": ""}],
+        "total_price": 1.65, "receipt_date": TODAY.strftime("%Y-%m-%d"),
+        "dish": None, "calories_visible": None,
+        "summary": "Tesco receipt, account not readable"}),
     "food-no-kcal": lambda: json.dumps({
         "type": "food", "confidence": 88, "store": "Five Guys",
         "items": [{"name": "Cheeseburger", "quantity": 1, "unit": None,
                    "price": 9.95, "expiry_date": None, "notes": ""}],
         "total_price": 9.95, "receipt_date": None, "dish": "Cheeseburger",
         "calories_visible": None,
+        "payment_path": "Zilch -> PayPal+ -> Revolut",
         "summary": "A cheeseburger from Five Guys"}),
     "food-label-kcal": lambda: json.dumps({
         "type": "food", "confidence": 90, "store": None,
@@ -202,11 +211,12 @@ def main():
         "SELECT COUNT(*) FROM calorie_entries").fetchone()[0] == 3)
     check("1,599 kcal preserved", conn.execute(
         "SELECT SUM(kcal) FROM calorie_entries").fetchone()[0] == 1599)
-    check("2 bills / 7 settings preserved "
+    check("2 bills / 5 settings preserved "
           "(3 + contract_hours_per_week from migration 005 + "
-          "3 budget settings from migration 006)",
+          "1 budget setting — anchor day only — from migration 006; "
+          "the old period start/end settings are no longer seeded)",
           conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0] == 2
-          and conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 7)
+          and conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 5)
     check("5 agents seeded", conn.execute(
         "SELECT COUNT(*) FROM agents").fetchone()[0] == 5)
     check("10 work days seeded by migration 005", conn.execute(
@@ -402,6 +412,22 @@ def main():
     check("receipt adds 2 more grocery rows + 1 transaction",
           g == 4 and t == 2, f"groceries={g} tx={t}")
 
+    # 5b2. receipt with no readable account -> needs_review, nothing
+    # written (no spending without an account — FRIDAY never guesses)
+    before = counts()
+    r = upload([("noacct.png", PNG_1X1, "image/png")], kind="receipt")
+    nid = r.json()["id"]
+    StubOllama.mode = "receipt-no-account"
+    make_friday(ollama_url).process_one_queue_item()
+    row = queue_row(nid)
+    check("receipt with no readable account -> needs_review",
+          row["status"] == "needs_review", json.dumps(row)[:300])
+    check("unresolvable-account receipt says the account isn't readable",
+          "account that paid isn't readable" in (row["result_summary"] or ""),
+          row["result_summary"])
+    check("unresolvable-account receipt wrote nothing",
+          counts() == before, f"{before} -> {counts()}")
+
     # 5c. food, no calories anywhere -> needs_review, no calorie row
     r = upload([("burger.png", PNG_1X1, "image/png")],
                description="Lunch at Five Guys", kind="food")
@@ -514,6 +540,24 @@ def main():
           friday_mod._clean_expiry("2030-01-01") is None)
     check("_clean_expiry accepts a near date",
           friday_mod._clean_expiry(_exp(5)) == _exp(5))
+    _accts = [{"id": 1, "name": "Revolut Main"},
+              {"id": 2, "name": "HSBC Advance"},
+              {"id": 3, "name": "Monzo"}]
+    check("FRIDAY resolver: exact account name wins",
+          friday_mod._resolve_account_id({"account": "Revolut Main"},
+                                         _accts) == 1)
+    check("FRIDAY resolver: Zilch card resolves via the alias map",
+          friday_mod._resolve_account_id({"payment_method": "Zilch"},
+                                         _accts) == 1)
+    check("FRIDAY resolver: last leg of the payment path is the funder",
+          friday_mod._resolve_account_id(
+              {"payment_path": "Zilch -> PayPal+ -> Revolut"}, _accts) == 1)
+    check("FRIDAY resolver: ambiguous label stays unresolved (never guessed)",
+          friday_mod._resolve_account_id({"account": "Curve"}, _accts) is None
+          and friday_mod._resolve_account_id({}, _accts) is None)
+    check("FRIDAY alias map matches the shared payment_parsers map",
+          friday_mod.ACCOUNT_ALIASES["zilch"] == "Revolut Main"
+          and friday_mod.ACCOUNT_ALIASES["hsbc"] == "HSBC Advance")
 
     # -- 7. phase 1 regression: ops run_check --------------------------
     fr = make_friday(ollama_url)

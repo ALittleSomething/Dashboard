@@ -16,6 +16,7 @@ from .seeds import (
     AGENT_SEED,
     BUDGET_SEED,
     BUDGET_SETTINGS,
+    DROPPED_SETTINGS,
     WORK_SEED,
 )
 
@@ -127,6 +128,11 @@ def init_db():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value))
+            # Drop settings that used to be seeded but nothing reads
+            # (budget_period_start/end): a stale period must not
+            # survive anywhere after 28 Dec.
+            for key in DROPPED_SETTINGS:
+                conn.execute("DELETE FROM settings WHERE key = ?", (key,))
         except sqlite3.Error:
             pass  # pre-v6 DB: tables appear with the migration instead
         conn.commit()

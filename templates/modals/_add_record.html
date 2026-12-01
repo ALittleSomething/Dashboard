@@ -26,7 +26,8 @@
             <select id="ar-account" name="account_id">
               <option value="">Paid from…</option>
               {% for a in accounts %}<option value="{{ a['id'] }}">{{ a['name'] }}</option>{% endfor %}
-            </select></div>
+            </select>
+            <div class="sub-line">This is what moves the pot — pick the account the money leaves.</div></div>
           <div class="field"><label for="ar-card">Card</label>
             <input id="ar-card" name="payment_method" type="text" list="card-list" placeholder="e.g. Zilch">
             <datalist id="card-list">

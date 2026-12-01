@@ -103,8 +103,16 @@ BUDGET_SEED = [
      "Revolut Combined Budget", "Revolut Combined Extra",
      "2026-11-30", "2026-12-27", BUDGET_NOTES["Combined Budget"]),
 ]
+# The budget period is derived from the anchor day (28th) at runtime
+# (see services/finance.py); no period is stored. The old
+# budget_period_start / budget_period_end settings were seeded but
+# nothing read them, and they went stale after 28 Dec — they are
+# deliberately NOT seeded here, and init_db deletes them from any
+# DB that still has them (see DROPPED_SETTINGS below).
 BUDGET_SETTINGS = [
     ("budget_anchor_day", "28"),
-    ("budget_period_start", "2026-11-30"),
-    ("budget_period_end", "2026-12-27"),
 ]
+
+# Settings keys that used to be seeded and are now dropped: init_db
+# deletes these on startup so no stale value survives anywhere.
+DROPPED_SETTINGS = ("budget_period_start", "budget_period_end")

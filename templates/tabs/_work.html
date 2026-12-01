@@ -13,7 +13,17 @@
 
     <div class="kpi-grid">
       <div class="card hoverable">
-        <div class="ic-chip">{{ icon('clock', 19) }}</div>
+        {% set _pct = ([(this_week['work_hours'] / this_week['target_hours'] * 100), 100] | min) if this_week['target_hours'] else 0 %}
+        <div style="display:flex; justify-content: space-between; align-items: flex-start;">
+          <div class="ic-chip">{{ icon('clock', 19) }}</div>
+          <div class="ring-wrap" role="img" aria-label="{{ _pct | round(0) | int }}% of contract hours">
+            <svg width="58" height="58" viewBox="0 0 58 58">
+              <circle cx="29" cy="29" r="24" fill="none" stroke-width="6" style="stroke: var(--bg-soft);" />
+              <circle cx="29" cy="29" r="24" fill="none" stroke-width="6" stroke-linecap="round" style="stroke: var(--teal); stroke-dasharray: {{ (_pct / 100 * 150.8) | round(1) }} 150.8;" />
+            </svg>
+            <span class="ring-num">{{ _pct | round(0) | int }}%</span>
+          </div>
+        </div>
         <div class="big num">{{ fmt_num(this_week['work_hours']) }}h work</div>
         <div class="label">This week · {{ this_week['days'] }} {{ 'day' if this_week['days'] == 1 else 'days' }}</div>
         <div class="sub">Contract {{ fmt_num(this_week['target_hours']) }}h —

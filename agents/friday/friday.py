@@ -188,6 +188,7 @@ Look at the photo(s) and reply with ONLY a JSON object, no other text, no markdo
   "total_price": 12.34,
   "receipt_date": "YYYY-MM-DD or null",
   "payment_method": "card or account the receipt shows was used (e.g. Zilch), or null",
+  "account": "account or pot the receipt shows the money came from (e.g. Revolut Main, HSBC), or null",
   "payment_path": "full payment route if shown (e.g. Zilch -> PayPal+ -> Revolut), or null",
   "reward_rate": "cashback % if shown on the receipt, or null",
   "dish": "name of the dish if this is a cooked meal, or null",
@@ -199,9 +200,60 @@ Rules:
 - Only report what you can actually see or read in the photo. Never guess a price, expiry date or calorie number.
 - calories_visible: only fill in when a calorie number is printed on packaging, a menu or a receipt in the photo.
 - payment_method / payment_path / reward_rate: only fill in when the receipt or photo shows them — never guess which card was used.
+- account: only when the receipt or photo shows which account or pot the money came from — never guess.
 - expiry_date: only when printed on packaging and readable.
 - Numbers must be plain numbers, not strings.
 - If you cannot identify anything, return confidence 0 and an empty items list."""
+
+# Account labels a receipt can name -> the dashboard account the money
+# actually leaves. LOCAL COPY of the map in scripts/payment_parsers.py
+# (ACCOUNT_ALIASES): FRIDAY's Docker build context is agents/friday/
+# only, so it cannot import scripts/ — keep the two in sync by hand
+# (same keys, same values). Only unambiguous mappings live here:
+# Revolut / Zilch money ultimately leaves Revolut Main (Zilch charges
+# PayPal+, which he tops up from Main). Anything ambiguous — Uber
+# Money, Curve, Aqua — stays unresolved and is held for review
+# rather than guessed.
+ACCOUNT_ALIASES = {
+    "revolut": "Revolut Main",
+    "revolut metal": "Revolut Main",
+    "zilch": "Revolut Main",
+    "hsbc": "HSBC Advance",
+    "monzo": "Monzo",
+    "paypal": "PayPal",
+}
+
+
+def _resolve_account_id(result, accounts):
+    """Map the account a receipt names to a dashboard account id, so
+    the balance is deducted from the right pot. Tries, in order:
+    the vision `account` field, the `payment_method` (a card whose
+    funding account is unambiguous, e.g. Zilch), and the last leg of
+    the `payment_path` (the funding account, e.g. Revolut in
+    "Zilch -> PayPal+ -> Revolut"). Exact name first, then the alias
+    map above. Returns None when nothing resolves — the caller must
+    then hold the upload for review, never post it account-less and
+    never guess a pot."""
+    by_name = {a.get("name", "").lower(): a["id"] for a in accounts or []}
+    labels = []
+    if result.get("account"):
+        labels.append(str(result.get("account")))
+    if result.get("payment_method"):
+        labels.append(str(result.get("payment_method")))
+    path = str(result.get("payment_path") or "")
+    if "->" in path:
+        labels.append(path.split("->")[-1])
+    for label in labels:
+        key = label.strip().lower()
+        if not key:
+            continue
+        if key in by_name:
+            return by_name[key]
+        target = ACCOUNT_ALIASES.get(key)
+        if target and target.lower() in by_name:
+            return by_name[target.lower()]
+    return None
+
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -332,12 +384,21 @@ class DashboardAPI:
     def add_transaction(self, tx):
         return self.call("POST", "/api/transactions", tx)
 
+    def accounts(self):
+        """All dashboard accounts (GET /api/accounts), or [] on
+        failure — used to resolve an account id before posting a
+        transaction (no spending without an account)."""
+        rows = self.call("GET", "/api/accounts")
+        return rows if isinstance(rows, list) else []
+
     def add_transfer(self, transfer):
         """Move money between accounts (POST /api/transfers).
 
         transfer: {"from_account_id", "to_account_id", "amount"
         [, "transfer_date", "note"]}. The API validates both accounts
-        exist, differ, and the from-account can cover the amount."""
+        exist and differ; it never blocks for insufficient balance —
+        a transfer that takes an account below zero goes through and
+        comes back with a "warning" instead."""
         return self.call("POST", "/api/transfers", transfer)
 
     def add_grocery(self, item):
@@ -1515,14 +1576,24 @@ class Friday:
                     f"Upload #{item_id}: looks like groceries but no "
                     f"item names are readable — needs a human look", [])
         purchase_id = None
+        spend_unlogged = None
         if store and total:
-            tx = self.api.add_transaction({
-                "merchant": store, "amount": total,
-                "category": "Groceries", "date": _today(),
-                "note": f"Shopping — upload #{item_id}",
-                **_payment_fields(result)})
-            if tx:
-                purchase_id = tx.get("id")
+            # No spending without an account: if the receipt does not
+            # say which account paid, skip the transaction (the
+            # grocery items below are still real and get logged) and
+            # flag the upload for review so the spend is not lost.
+            account_id = _resolve_account_id(result, self.api.accounts())
+            if account_id is None:
+                spend_unlogged = total
+            else:
+                tx = self.api.add_transaction({
+                    "merchant": store, "amount": total,
+                    "category": "Groceries", "date": _today(),
+                    "account_id": account_id,
+                    "note": f"Shopping — upload #{item_id}",
+                    **_payment_fields(result)})
+                if tx:
+                    purchase_id = tx.get("id")
         written, skipped = [], 0
         for it in named:
             row = self.api.add_grocery(
@@ -1543,6 +1614,14 @@ class Friday:
             parts.append(f"as a £{total:.2f} shopping trip")
         if skipped:
             parts.append(f"({skipped} item(s) could not be saved)")
+        if spend_unlogged:
+            # The items are logged but the money is not — surface it
+            # as needs_review so a human records the spend.
+            return ("needs_review",
+                    f"Upload #{item_id}: " + " ".join(parts) +
+                    f" — but the £{spend_unlogged:.2f} spend was NOT "
+                    f"logged: the account that paid isn't readable — "
+                    f"needs a human look", written)
         return ("done", f"Upload #{item_id}: " + " ".join(parts) + ".",
                 written)
 
@@ -1561,9 +1640,19 @@ class Friday:
         kind = (item.get("kind") or "auto").lower()
         category = "Takeaway" if kind == "food" else \
             "Groceries" if named else "Other"
+        # No spending without an account: if the receipt does not say
+        # which account paid, hold for review instead of posting a
+        # spend that moves no pot.
+        account_id = _resolve_account_id(result, self.api.accounts())
+        if account_id is None:
+            return ("needs_review",
+                    f"Upload #{item_id}: receipt from {store} "
+                    f"£{total:.2f} but the account that paid isn't "
+                    f"readable — needs a human look", [])
         tx = self.api.add_transaction({
             "merchant": store, "amount": total, "category": category,
             "date": _clean_past_date(result.get("receipt_date")) or _today(),
+            "account_id": account_id,
             "note": f"Receipt — upload #{item_id}",
             **_payment_fields(result)})
         if not tx:
@@ -1636,14 +1725,24 @@ class Friday:
         store = _clean_str(result.get("store"))
         total = _clean_price(result.get("total_price"))
         purchase_id = None
+        spend_unlogged = None
         if store and total:
-            tx = self.api.add_transaction({
-                "merchant": store, "amount": total,
-                "category": "Takeaway", "date": _today(),
-                "note": f"Food — upload #{item_id}",
-                **_payment_fields(result)})
-            if tx:
-                purchase_id = tx.get("id")
+            # No spending without an account: if the receipt does not
+            # say which account paid, skip the transaction (the food
+            # below is still real and gets logged) and flag the upload
+            # for review so the spend is not lost.
+            account_id = _resolve_account_id(result, self.api.accounts())
+            if account_id is None:
+                spend_unlogged = total
+            else:
+                tx = self.api.add_transaction({
+                    "merchant": store, "amount": total,
+                    "category": "Takeaway", "date": _today(),
+                    "account_id": account_id,
+                    "note": f"Food — upload #{item_id}",
+                    **_payment_fields(result)})
+                if tx:
+                    purchase_id = tx.get("id")
         entry = {
             "entry_date": _today(),
             "item": dish,
@@ -1670,6 +1769,14 @@ class Friday:
         summary = f"Logged {dish}, {kcal} kcal (calories {kcal_source})"
         if purchase_id and total:
             summary += f", bought at {store} for £{total:.2f}"
+        if spend_unlogged:
+            # The food is logged but the money is not — surface it as
+            # needs_review so a human records the spend.
+            return ("needs_review",
+                    f"Upload #{item_id}: {summary} — but the "
+                    f"£{spend_unlogged:.2f} spend was NOT logged: the "
+                    f"account that paid isn't readable — needs a human "
+                    f"look", [dish])
         return ("done", f"Upload #{item_id}: {summary}.", [dish])
 
     def process_one_queue_item(self):

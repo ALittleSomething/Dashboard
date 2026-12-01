@@ -510,4 +510,121 @@
       });
     }
   })();
+  // ---- Charts (Chart.js, vendored in dashboard/static/vendor/ — no CDN) ----
+  // Spending area chart (Overview) + category donut (Finance), both
+  // from data already on the page — never invented. Tick/grid colours
+  // follow the light/dark tokens, so they re-tint on theme toggle.
+  var spendChart = null, catChart = null;
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+  function chartColours() {
+    return {
+      tick: cssVar('--muted') || '#9aa1ad',
+      grid: cssVar('--line') || 'rgba(128, 128, 128, .15)',
+      ink: cssVar('--ink') || '#111111',
+      card: cssVar('--card') || '#ffffff',
+      font: cssVar('--font') || 'sans-serif'
+    };
+  }
+  function initCharts() {
+    if (typeof Chart === 'undefined') return;
+    var c = chartColours();
+    Chart.defaults.font.family = c.font;
+    Chart.defaults.color = c.tick;
+    // Spending over time — area chart, last 14 days.
+    var spendEl = document.getElementById('spend-chart');
+    var spendDataEl = document.getElementById('spend-days-data');
+    if (spendEl && spendDataEl) {
+      var sd = JSON.parse(spendDataEl.textContent);
+      var sctx = spendEl.getContext('2d');
+      var fill = sctx.createLinearGradient(0, 0, 0, 230);
+      fill.addColorStop(0, 'rgba(45, 212, 191, .35)');
+      fill.addColorStop(1, 'rgba(139, 92, 246, .02)');
+      spendChart = new Chart(sctx, {
+        type: 'line',
+        data: {
+          labels: sd.map(function (d) { return d.label; }),
+          datasets: [{
+            label: 'Spent', data: sd.map(function (d) { return d.amount; }),
+            borderColor: '#2dd4bf', backgroundColor: fill, fill: true,
+            tension: 0.4, borderWidth: 2, pointRadius: 0,
+            pointHoverRadius: 4, pointBackgroundColor: '#2dd4bf'
+          }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          interaction: { intersect: false, mode: 'index' },
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: function (t) { return '£' + Number(t.parsed.y).toFixed(2); } } }
+          },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: c.tick, maxTicksLimit: 7 } },
+            y: { beginAtZero: true, grid: { color: c.grid }, ticks: { color: c.tick, callback: function (v) { return '£' + v; } } }
+          }
+        }
+      });
+    }
+    // Spending by category — donut, current month.
+    var donutEl = document.getElementById('cat-donut');
+    var donutDataEl = document.getElementById('cat-spend-data');
+    if (donutEl && donutDataEl) {
+      var dd = JSON.parse(donutDataEl.textContent);
+      catChart = new Chart(donutEl.getContext('2d'), {
+        type: 'doughnut',
+        data: {
+          labels: dd.labels,
+          datasets: [{ data: dd.values, backgroundColor: dd.colors, borderWidth: 2, borderColor: c.card, hoverOffset: 6 }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false, cutout: '68%',
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: function (t) { return ' ' + t.label + ': £' + Number(t.parsed).toFixed(2); } } }
+          }
+        },
+        plugins: [{
+          id: 'donutCenter',
+          afterDraw: function (chart) {
+            var total = donutEl.dataset.total;
+            if (!total) return;
+            var cc = chartColours();
+            var ctx2 = chart.ctx;
+            var x = (chart.chartArea.left + chart.chartArea.right) / 2;
+            var y = (chart.chartArea.top + chart.chartArea.bottom) / 2;
+            ctx2.save();
+            ctx2.textAlign = 'center'; ctx2.textBaseline = 'middle';
+            ctx2.fillStyle = cc.tick;
+            ctx2.font = '12px ' + cc.font;
+            ctx2.fillText('Total', x, y - 13);
+            ctx2.fillStyle = cc.ink;
+            ctx2.font = 'bold 17px ' + cc.font;
+            ctx2.fillText('£' + Number(total).toFixed(2), x, y + 8);
+            ctx2.restore();
+          }
+        }]
+      });
+    }
+  }
+  function refreshChartTheme() {
+    if (typeof Chart === 'undefined') return;
+    var c = chartColours();
+    Chart.defaults.color = c.tick;
+    [spendChart, catChart].forEach(function (ch) {
+      if (!ch) return;
+      if (ch.config.type === 'line') {
+        ch.options.scales.x.ticks.color = c.tick;
+        ch.options.scales.y.ticks.color = c.tick;
+        ch.options.scales.y.grid.color = c.grid;
+      } else {
+        ch.data.datasets[0].borderColor = c.card;
+      }
+      ch.update();
+    });
+  }
+  initCharts();
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () { setTimeout(refreshChartTheme, 60); });
+  }
 </script>

@@ -334,11 +334,19 @@ BUDGET_SEED = [
      "Groceries, restaurants and online food orders"),
 ]
 
+# The budget period is derived from the anchor day (28th) at runtime
+# (see dashboard/services/finance.py); no period is stored. The old
+# budget_period_start / budget_period_end settings were seeded but
+# nothing read them, and they went stale after 28 Dec — they are
+# deliberately NOT seeded here, and seed_budgets deletes them from
+# any DB that still has them (see DROPPED_SETTINGS below).
 BUDGET_SETTINGS = [
     ("budget_anchor_day", "28"),
-    ("budget_period_start", "2026-11-30"),
-    ("budget_period_end", "2026-12-27"),
 ]
+
+# Settings keys that used to be seeded and are now dropped:
+# seed_budgets deletes these so no stale value survives anywhere.
+DROPPED_SETTINGS = ("budget_period_start", "budget_period_end")
 
 
 def seed_accounts(conn):
@@ -378,6 +386,11 @@ def seed_budgets(conn):
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
             (key, value))
+    # Drop settings that used to be seeded but nothing reads
+    # (budget_period_start/end): a stale period must not survive
+    # anywhere after 28 Dec.
+    for key in DROPPED_SETTINGS:
+        conn.execute("DELETE FROM settings WHERE key = ?", (key,))
     return n
 
 
@@ -498,11 +511,12 @@ def main():
             "transactions row count changed!"
         assert before["bills"] == after["bills"], "bills row count changed!"
         # settings grows by exactly one row when migration 005 seeds
-        # contract_hours_per_week, and by three rows when migration 006
-        # seeds the budget settings (anchor day + period start/end);
-        # anything else is a real change.
+        # contract_hours_per_week, and by one more row when migration
+        # 006 seeds the budget anchor day; the old period start/end
+        # settings are no longer seeded (and are deleted if present).
+        # Anything else is a real change.
         _sb = before["settings"] if isinstance(before["settings"], int) else 0
-        assert after["settings"] in (_sb, _sb + 1, _sb + 3, _sb + 4), \
+        assert after["settings"] in (_sb, _sb + 1, _sb + 2), \
             f"settings row count changed unexpectedly: {_sb} -> {after['settings']}"
         assert after["agents"] == 5, \
             f"expected 5 agents after seeding, got {after['agents']}"

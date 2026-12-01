@@ -58,7 +58,7 @@
             {% endif %}
           </td>
           <td>{{ t['category'] or '—' }}</td>
-          <td>{{ account_by_id[t['account_id']]['name'] if t['account_id'] in account_by_id else (t['account'] or '—') }}</td>
+          <td>{% if t['account_id'] is none %}<span class="muted">No account</span>{% elif t['account_id'] in account_by_id %}{{ account_by_id[t['account_id']]['name'] }}{% else %}{{ t['account'] or '—' }}{% endif %}</td>
           <td>{% if t['payment_method'] or t['payment_path'] %}{{ t['payment_method'] or '—' }}{% if t['payment_path'] %}<div class="sub-line">{{ t['payment_path'] }}</div>{% endif %}{% else %}—{% endif %}</td>
           <td class="num">{% if t['reward_rate'] is not none %}{{ fmt_money(t['amount'] * t['reward_rate'] / 100) }} ({{ fmt_num(t['reward_rate']) }}%){% else %}—{% endif %}</td>
           <td class="num">{{ fmt_money(t['amount']) }}</td>
@@ -76,6 +76,23 @@
       {% endfor %}
     </table></div>
     {% else %}<p class="empty">{{ copy.transactions_empty }}</p>{% endif %}
+
+    {% if cat_spend %}
+    <h3>Spending by category — {{ spend['month'] }}</h3>
+    <div class="card chart-card">
+      <div class="donut-wrap">
+        <div class="donut-canvas"><canvas id="cat-donut" data-total="{{ spend['total'] }}"></canvas></div>
+        <div class="donut-legend">
+          {% for row in cat_spend %}
+          <div class="donut-item"><span class="legend-dot" style="background: {{ donut_colors[loop.index0 % donut_colors | length] }};"></span><span class="donut-cat">{{ row['category'] }}</span><b class="num">{{ fmt_money(row['spent']) }}</b><span class="muted num">{{ (row['spent'] / spend['total'] * 100) | round(0) | int if spend['total'] else 0 }}%</span></div>
+          {% endfor %}
+        </div>
+      </div>
+      {% set _donut = {'labels': cat_spend | map(attribute='category') | list, 'values': cat_spend | map(attribute='spent') | list, 'colors': []} %}
+      {% for row in cat_spend %}{% set _ = _donut['colors'].append(donut_colors[loop.index0 % donut_colors | length]) %}{% endfor %}
+      <script type="application/json" id="cat-spend-data">{{ _donut | tojson }}</script>
+    </div>
+    {% endif %}
 
     <h3>Budgets by category — {{ spend['month'] }}</h3>
     <div class="tbl-wrap scrollable scroll-list scroll-med"><table>

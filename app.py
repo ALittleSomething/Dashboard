@@ -10,6 +10,7 @@ from dashboard import app
 from dashboard import config
 from dashboard.db import connect_db, get_db, init_db
 from dashboard.services.finance import (
+    allocation_total,
     anchor_period,
     budget_period_for,
     budget_summary,
@@ -18,6 +19,7 @@ from dashboard.services.work import work_summary
 
 __all__ = [
     "app",
+    "allocation_total",
     "anchor_period",
     "budget_period_for",
     "budget_summary",

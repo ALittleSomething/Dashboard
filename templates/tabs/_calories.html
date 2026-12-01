@@ -7,7 +7,7 @@
 
     {% if days %}
     <div class="kpi-grid cal-strip">
-      <div class="card display-card">
+      <div class="card display-card grad">
         <div class="label">Today</div>
         <div class="big">{{ fmt_num(cal_today['kcal']) if cal_today else 0 }} <span class="muted" style="font-size: 16px;">kcal</span></div>
         <div class="sub">{{ cal_today['entries'] if cal_today else 0 }} {{ 'entry' if cal_today and cal_today['entries'] == 1 else 'entries' }}</div>

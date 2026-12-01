@@ -8,7 +8,7 @@ Error strings come from copy.py.
 import json
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from flask import jsonify, request
 from werkzeug.utils import secure_filename
@@ -32,6 +32,7 @@ from ..services.finance import (
     create_transfer,
     delete_transaction,
     delete_transfer,
+    rollover_day,
     transfer_dict,
     update_transaction,
 )
@@ -341,6 +342,15 @@ def api_accounts_add():
 
 @app.route("/api/accounts/<int:account_id>", methods=["PATCH"])
 def api_accounts_update(account_id):
+    """Rename / retype / re-note an account. The balance field is
+    deliberately NOT accepted here: a balance is the running total
+    of the account's transactions and transfers, and setting it
+    outright would break that record (an earlier rent bug came from
+    exactly this kind of silent drift). Corrections path when a
+    balance is genuinely wrong: post a transfer (or a transaction)
+    for the difference, with a note saying what it corrects — the
+    history then shows why the balance moved. Initial balances are
+    set only at creation (POST /api/accounts)."""
     err = api_auth()
     if err:
         return api_error(*err)
@@ -350,6 +360,8 @@ def api_accounts_update(account_id):
                      (account_id,)).fetchone()
     if row is None:
         return api_error(404, {"error": copy.ERR_ACCOUNT_NOT_FOUND})
+    if "balance" in data:
+        return api_error(400, {"error": copy.ERR_BALANCE_NOT_SETTABLE})
     updates = {}
     if "name" in data:
         name = str(data.get("name") or "").strip()
@@ -361,11 +373,6 @@ def api_accounts_update(account_id):
         if type_ not in config.ACCOUNT_TYPES:
             return api_error(400, {"error": copy.ERR_INVALID_TYPE})
         updates["type"] = type_
-    if "balance" in data:
-        balance = num(data.get("balance"))
-        if balance is None:
-            return api_error(400, {"error": copy.ERR_BALANCE_NUMBER})
-        updates["balance"] = balance
     if "currency" in data:
         updates["currency"] = str(data.get("currency") or "GBP").strip() or "GBP"
     if "notes" in data:
@@ -521,6 +528,28 @@ def api_budgets_summary():
     return jsonify(budget_summary(db, today))
 
 
+@app.route("/api/budgets/rollover", methods=["POST"])
+def api_budgets_rollover():
+    """Run the daily auto-rollover for one day: move each budget's
+    unspent for that day into its rollover pot. `day` defaults to
+    yesterday (the completed day); pass {"day": "2026-12-01"} to
+    roll a specific day. Idempotent — re-running for the same day
+    moves nothing twice. Intended for the scheduler, not the UI.
+    Returns {"day": ..., "results": [...]}."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    day = str(data.get("day") or "").strip()
+    if day:
+        if not valid_date(day):
+            return api_error(400, {"error": copy.ERR_INVALID_DATE})
+    else:
+        day = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    return jsonify({"day": day, "results": rollover_day(db, day)})
+
+
 @app.route("/api/bills", methods=["GET"])
 def api_bills_list():
     """List bills & subscriptions, due-day order. Every row carries
@@ -667,7 +696,7 @@ def api_transfers_add():
     data = request.get_json(silent=True) or {}
     db = get_db()
     try:
-        row = create_transfer(
+        row, warning = create_transfer(
             db,
             as_int(data.get("from_account_id")),
             as_int(data.get("to_account_id")),
@@ -679,7 +708,10 @@ def api_transfers_add():
         return api_error(400, {"error": str(e)})
     accounts = {r["id"]: dict(r) for r in db.execute(
         "SELECT * FROM accounts").fetchall()}
-    return jsonify(transfer_dict(row, accounts)), 201
+    out = transfer_dict(row, accounts)
+    if warning:
+        out["warning"] = warning
+    return jsonify(out), 201
 
 
 @app.route("/api/transfers/<int:transfer_id>", methods=["DELETE"])

@@ -67,6 +67,9 @@
 {% include 'modals/_edit_budget.html' %}
 {% include 'modals/_edit_transaction.html' %}
 {% include 'modals/_linked_record.html' %}
+{# Chart.js, vendored in dashboard/static/vendor/ — the dashboard is
+   Tailscale-only and must work with no internet, so no CDN. #}
+<script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
 {% include '_scripts.html' %}
 </body>
 </html>

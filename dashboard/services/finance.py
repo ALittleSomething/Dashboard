@@ -2,9 +2,16 @@
 """Money: accounts, daily budgets, transfers, transactions.
 
 Balance rules live here and nowhere else:
+- every money-out transaction (amount > 0) needs an account — the
+  account is the pot the money leaves, and the rule is enforced here
+  so no caller (API, web form, FRIDAY, sync) can post a spend that
+  moves no pot. £0 rows (e.g. promo tickets) need no account;
 - creating a transaction deducts from its account (a negative amount adds);
 - deleting one gives the money back (routes/web.py);
-- a transfer moves money between two accounts atomically;
+- a transfer moves money between two accounts atomically. A transfer
+  is never blocked for insufficient balance — this is a spending
+  tracker, not a money manager — but when it takes an account below
+  zero the caller gets a warning saying so;
 - updating a transaction refunds the old deduction and applies the new one.
 """
 import sqlite3
@@ -57,6 +64,88 @@ def budget_period_for(row, today, anchor_day=28):
     return anchor_period(today, anchor_day)
 
 
+def _rollover_due(db, budget, day):
+    """Unspent of one budget on one day, minus what already moved.
+
+    `spent` is the day's transactions in the budget's categories
+    (same sum the hero cards use). `moved` is what the rollover job
+    already transferred into the rollover account for that budget
+    on that day — a transfer for a day IS the rollover for that day,
+    so subtracting it keeps the daily hero card and any re-run of
+    the job from double-counting.
+    """
+    categories = [c.strip() for c in
+                  (budget["categories"] or "").split(",") if c.strip()]
+    if not categories:
+        return 0.0
+    marks = ",".join("?" for _ in categories)
+    spent = db.execute(
+        "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
+        f"WHERE tx_date = ? AND category IN ({marks})",
+        [day] + categories).fetchone()["s"]
+    moved = 0.0
+    if budget["rollover_account_id"]:
+        moved = db.execute(
+            "SELECT COALESCE(SUM(amount),0) AS m FROM transfers "
+            "WHERE to_account_id = ? AND transfer_date = ? "
+            "AND note LIKE 'Rollover: %'",
+            (budget["rollover_account_id"], day)).fetchone()["m"]
+    return max(0.0, (budget["daily_target"] or 0) - spent - moved)
+
+
+def rollover_day(db, day):
+    """Move every budget's completed day's unspent into its rollover
+    pot. For each budget with a rollover account, creates one
+    transfer pot -> rollover account for `day`, dated that day, with
+    note "Rollover: <budget name>". Idempotent by date: a transfer
+    for that budget and day already exists (from a previous run),
+    `_rollover_due` subtracts what already moved, so a re-run
+    computes £0 and skips instead of inserting again. A pot that is
+    short never fails silently: create_transfer allows the transfer
+    and flags the shortfall in the result, and a transfer that
+    cannot be made at all is reported with its reason so the next
+    run retries it.
+    Returns a list of per-budget dicts: {budget, day, amount,
+    transfer_id or None, skipped_reason or None, warning or None}."""
+    results = []
+    for row in db.execute("SELECT * FROM budgets ORDER BY id").fetchall():
+        if not row["rollover_account_id"]:
+            continue
+        amount = _rollover_due(db, row, day)
+        if amount <= 0:
+            results.append({"budget": row["name"], "day": day,
+                            "amount": 0.0, "transfer_id": None,
+                            "skipped_reason": "nothing left to move "
+                            "for this day", "warning": None})
+            continue
+        try:
+            new_row, warning = create_transfer(
+                db, row["pot_account_id"],
+                row["rollover_account_id"], round(amount, 2), day,
+                f"Rollover: {row['name']}")
+        except ValueError as exc:
+            results.append({"budget": row["name"], "day": day,
+                            "amount": round(amount, 2),
+                            "transfer_id": None,
+                            "skipped_reason": str(exc), "warning": None})
+            continue
+        results.append({"budget": row["name"], "day": day,
+                        "amount": round(amount, 2),
+                        "transfer_id": new_row["id"],
+                        "skipped_reason": None, "warning": warning})
+    return results
+
+
+def allocation_total(accounts):
+    """Denominator for the balances allocation bar: the sum of the
+    absolute values of every account balance. Positive-only totals
+    skew the percentages whenever an account is below zero (a -£5
+    account would shrink the bar's scale and overstate every other
+    account's share); absolute values keep each slice proportional
+    to the money it represents, whichever side of zero it is on."""
+    return sum(abs(a["balance"] or 0) for a in accounts)
+
+
 def budget_summary(db, today=None):
     """Daily-budget state for the current period, per budget.
 
@@ -68,7 +157,8 @@ def budget_summary(db, today=None):
     days_left (full days after today until the period ends), and
     rollover_due — for completed days in the period
     (period start .. yesterday), the sum of max(0, daily_target -
-    spent that day); None when the budget has no rollover account.
+    spent that day) minus what the rollover job already moved for
+    those days; None when the budget has no rollover account.
     On a DB without the v6 tables returns an empty summary instead
     of raising.
     """
@@ -114,8 +204,8 @@ def budget_summary(db, today=None):
             rollover_due = 0.0
             day = start
             while day < today:
-                rollover_due += max(
-                    0.0, daily - per_day.get(day.strftime("%Y-%m-%d"), 0.0))
+                rollover_due += _rollover_due(
+                    db, row, day.strftime("%Y-%m-%d"))
                 day += timedelta(days=1)
             rollover_due = round(rollover_due, 2)
         pot = accounts.get(row["pot_account_id"] or -1)
@@ -180,6 +270,11 @@ def add_transaction(db, merchant, amount, tx_date, category, account,
         raise ValueError(copy.ERR_MERCHANT_AMOUNT_REQUIRED)
     if reward_rate is not None and reward_rate < 0:
         raise ValueError(copy.ERR_REWARD_RATE_NEGATIVE)
+    if amount is not None and amount > 0 and account_id is None:
+        # No spending without an account: a money-out row with no
+        # account deducts from nothing, so the pots never move while
+        # the spend still counts. £0 rows need no account.
+        raise ValueError(copy.ERR_ACCOUNT_REQUIRED)
     if account_id is not None:
         account_row = db.execute("SELECT * FROM accounts WHERE id = ?",
                                  (account_id,)).fetchone()
@@ -204,7 +299,12 @@ def add_transaction(db, merchant, amount, tx_date, category, account,
 def create_transfer(db, from_id, to_id, amount, transfer_date, note):
     """Validate + apply a transfer atomically: the INSERT and both
     balance updates commit together. Raises ValueError with a plain
-    message on any bad input. Returns the new transfer row."""
+    message on any bad input. Returns (row, warning): warning is None
+    unless the transfer took the from-account below zero — a transfer
+    is never blocked for insufficient balance (this is a spending
+    tracker, not a money manager), but the shortfall is flagged so a
+    wrong balance cannot hide. A negative balance is the honest
+    record that the pot is short, e.g. after past account-less rows."""
     if from_id is None or to_id is None:
         raise ValueError(copy.ERR_ACCOUNTS_REQUIRED)
     if from_id == to_id:
@@ -219,10 +319,6 @@ def create_transfer(db, from_id, to_id, amount, transfer_date, note):
                         (to_id,)).fetchone()
     if from_row is None or to_row is None:
         raise ValueError(copy.ERR_ACCOUNT_NOT_FOUND)
-    if from_row["balance"] < amount:
-        raise ValueError(
-            copy.ERR_INSUFFICIENT_BALANCE.format(name=from_row["name"],
-                                          balance=from_row["balance"]))
     cur = db.execute(
         "INSERT INTO transfers (from_account_id, to_account_id, amount, "
         "transfer_date, note) VALUES (?,?,?,?,?)",
@@ -232,8 +328,14 @@ def create_transfer(db, from_id, to_id, amount, transfer_date, note):
     db.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?",
                (amount, to_id))
     db.commit()
-    return db.execute("SELECT * FROM transfers WHERE id = ?",
-                      (cur.lastrowid,)).fetchone()
+    row = db.execute("SELECT * FROM transfers WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    new_balance = (from_row["balance"] or 0) - amount
+    warning = None
+    if new_balance < 0:
+        warning = copy.WARN_TRANSFER_NEGATIVE.format(
+            name=from_row["name"], amount=abs(new_balance))
+    return row, warning
 
 
 def update_transaction(db, tx_id, fields):
@@ -269,6 +371,13 @@ def update_transaction(db, tx_id, fields):
         if new["amount"] is None:
             raise ValueError(copy.ERR_AMOUNT_REQUIRED)
         new["amount"] = float(new["amount"])
+    if ("amount" in fields or "account_id" in fields) \
+            and new["amount"] is not None and new["amount"] > 0 \
+            and new.get("account_id") is None:
+        # An edit that touches the money may not leave a spend with
+        # no account. Edits to other fields (note, category) leave
+        # an old account-less row as it is.
+        raise ValueError(copy.ERR_ACCOUNT_REQUIRED)
     if "reward_rate" in fields:
         if (new["reward_rate"] is not None
                 and new["reward_rate"] < 0):

@@ -5,7 +5,7 @@
       <span class="sec-actions"><button class="icon-btn gear-btn" type="button" title="Overview settings" aria-label="Overview settings" data-open-settings="overview">{{ icon('gear', 16) }}</button></span>
     </div>
     <div class="kpi-grid">
-      <div class="card hoverable">
+      <div class="card hoverable grad">
         <div class="ic-chip">{{ icon('flame', 19) }}</div>
         <div class="big num">{{ fmt_num(latest['kcal']) }} kcal</div>
         <div class="label">{{ latest['entries'] }} {{ 'entry' if latest['entries'] == 1 else 'entries' }}</div>
@@ -105,34 +105,59 @@
 
     <div class="sec-head"><h2>{{ icon('wallet', 17) }} Money this month — {{ spend['month'] }}</h2></div>
     <div class="kpi-grid">
-      <div class="card hoverable">
-        <div class="ic-chip amber">{{ icon('wallet', 19) }}</div>
+      <div class="card hoverable grad">
+        <div class="ic-chip">{{ icon('wallet', 19) }}</div>
         <div class="big num">{{ fmt_money(spend['total']) }}</div>
         <div class="label">Spent ({{ spend['count'] }} {{ 'transaction' if spend['count'] == 1 else 'transactions' }})</div>
         {% if budget %}<div class="sub">Monthly budget {{ fmt_money(budget) }} — {{ fmt_money(budget - spend['total']) }} left</div>
         {% else %}<div class="sub">Monthly budget not set</div>{% endif %}
       </div>
     </div>
-    {% if transactions %}
-    <h3>Recent transactions</h3>
-    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
-      <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Account</th><th class="num">Amount</th></tr>
-      {% for t in transactions[:5] %}
-      <tr><td class="num">{{ t['tx_date'] }}</td><td>{{ t['merchant'] }}</td><td>{{ t['category'] or '—' }}</td><td>{{ t['account'] or '—' }}</td><td class="num">{{ fmt_money(t['amount']) }}</td></tr>
-      {% endfor %}
-    </table></div>
-    {% endif %}
+    <div class="ov-money-grid" style="margin-top: 14px">
+      <div class="card chart-card">
+        <h3>Spending — last 14 days</h3>
+        <div class="chart-sub">Daily spend, from your transactions</div>
+        <div class="chart-box"><canvas id="spend-chart"></canvas></div>
+        <script type="application/json" id="spend-days-data">{{ spend_days | tojson }}</script>
+      </div>
+      <div class="card chart-card">
+        <h3>Recent activity</h3>
+        <div class="chart-sub">Latest transactions</div>
+        {% if transactions %}
+        <div class="act-list">
+          {% for t in transactions[:5] %}
+          <div class="act-row">
+            <span class="act-ic">{{ icon('wallet', 17) }}</span>
+            <div class="act-main">
+              <div class="act-name">{{ t['merchant'] }}</div>
+              <div class="act-sub">{{ t['tx_date'] }}{% if t['category'] %} · {{ t['category'] }}{% endif %}</div>
+            </div>
+            <span class="act-amount num">{{ fmt_money(t['amount']) }}</span>
+          </div>
+          {% endfor %}
+        </div>
+        {% else %}<p class="empty" style="border:0; padding: 6px 0;">{{ copy.transactions_empty }}</p>{% endif %}
+      </div>
+    </div>
 
     <div class="sec-head"><h2>{{ icon('receipt', 17) }} Recurring bills</h2></div>
     {% if bills %}
-    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
-      <tr><th>Bill</th><th>Payee</th><th>Due</th><th>How paid</th><th class="num">Amount</th></tr>
-      {% for b in bills %}
-      <tr><td>{{ b['name'] }}</td><td>{{ b['payee'] or '—' }}</td><td>{{ b['due_day'] }}{{ 'st' if b['due_day'] == 1 else 'th' }} of month</td>
-          <td>{{ b['payment_method'] or '—' }}</td>
-          <td class="num">{{ fmt_money(b['amount']) if b['amount'] is not none else 'Not set' }}</td></tr>
-      {% endfor %}
-    </table></div>
+    <div class="card chart-card">
+      <div class="act-list">
+        {% for b in bills %}
+        {% set _d = b['due_day'] %}
+        {% set _suf = 'st' if _d in (1, 21, 31) else 'nd' if _d in (2, 22) else 'rd' if _d in (3, 23) else 'th' %}
+        <div class="act-row">
+          <span class="act-ic">{{ icon('receipt', 17) }}</span>
+          <div class="act-main">
+            <div class="act-name">{{ b['name'] }}</div>
+            <div class="act-sub">Due {{ _d }}{{ _suf }} of month{% if b['payee'] %} · {{ b['payee'] }}{% endif %} · How paid: {{ b['payment_method'] or '—' }}</div>
+          </div>
+          <span class="act-amount num">{{ fmt_money(b['amount']) if b['amount'] is not none else 'Not set' }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
     {% else %}<p class="empty">{{ copy.bills_empty }}</p>{% endif %}
   </section>
 

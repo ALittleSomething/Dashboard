@@ -59,7 +59,8 @@ from datetime import date, datetime, timedelta
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from payment_parsers import parse_gmail_message, same_payment  # noqa: E402
+from payment_parsers import (  # noqa: E402
+    ACCOUNT_ALIASES, parse_gmail_message, same_payment)
 
 GMAIL_CLI = "/opt/hatch/bin/hatch_gws_cli"
 SSH_HOST = "ubuntu@100.86.98.93"
@@ -297,21 +298,14 @@ def decide_actions(candidates, existing_transactions, state):
 
 
 # Source labels never match the dashboard account names exactly
-# ("Revolut" the app vs "Revolut Main" the pot), so resolve through
-# aliases. Only unambiguous mappings live here: the money for a
-# Revolut or Zilch payment ultimately leaves Revolut Main (Zilch
-# charges PayPal+, which he tops up from Main), HSBC/Monzo/PayPal
-# are his only accounts of that name. Anything ambiguous — Uber
-# Money, Curve, Aqua — stays unresolved and is held for review
-# rather than guessed.
-ACCOUNT_ALIASES = {
-    "revolut": "Revolut Main",
-    "revolut metal": "Revolut Main",
-    "zilch": "Revolut Main",
-    "hsbc": "HSBC Advance",
-    "monzo": "Monzo",
-    "paypal": "PayPal",
-}
+# The alias map lives in payment_parsers (ACCOUNT_ALIASES) and is
+# imported above — the sync and FRIDAY's client share the one map,
+# so a label resolves the same way everywhere. Only unambiguous
+# mappings live there: the money for a Revolut or Zilch payment
+# ultimately leaves Revolut Main (Zilch charges PayPal+, which he
+# tops up from Main), HSBC/Monzo/PayPal are his only accounts of
+# that name. Anything ambiguous — Uber Money, Curve, Aqua — stays
+# unresolved and is held for review rather than guessed.
 
 
 def resolve_account_id(payment, accounts):

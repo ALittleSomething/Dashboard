@@ -9,8 +9,9 @@ Covers:
 - migration 5 -> 8 on a v5-shaped DB (rows kept, bills amounts kept,
   10 accounts seeded with the consolidated balances — everything in
   the one Savings pot, £2,195.71 — 2 budgets seeded, 0 transfers,
-  3 budget settings, second run is a no-op; the v7 payment columns
-  land on transactions, NULL for existing rows)
+  1 budget setting (anchor day only — the old period start/end
+  settings are no longer seeded), second run is a no-op; the v7
+  payment columns land on transactions, NULL for existing rows)
 - budget period math (anchor day 28; first period 2026-11-30 ->
   2026-12-27; later periods 28th -> 27th)
 - budget summary math, incl. the dosa case (Combined today £5.00 of
@@ -18,8 +19,15 @@ Covers:
 - accounts CRUD + delete-blocked-when-referenced
 - transfers: the two planned top-ups (£67.50 Savings -> Personal,
   £135.00 Savings -> Combined), balance math, and the 400s
-  (same account, zero/negative amount, insufficient balance,
-  unknown account)
+  (same account, zero/negative amount, unknown account); a transfer
+  from an empty pot is never blocked — it goes through with a warning
+  and the pot goes below zero
+- no spending without an account: a money-out transaction without
+  account_id -> 400 (API + web form), £0 rows still post without one
+- daily auto-rollover (POST /api/budgets/rollover): the known case
+  (Combined £5/day, £2 spent on 1 Dec -> £3 moves to Extra),
+  idempotent on re-run, and rollover_due drops to what is still
+  outstanding after the move
 - transaction creation deducting from the named account, and the
   web delete giving the money back
 - payment method / path / reward rate: API + web form round-trip,
@@ -270,10 +278,11 @@ def main():
           n_transfers == 0, f"got {n_transfers}")
     settings = {r["key"]: r["value"] for r in
                 conn.execute("SELECT key, value FROM settings").fetchall()}
-    check("budget settings seeded (anchor 28, 2026-11-30 -> 2026-12-27)",
+    check("budget settings seeded (anchor 28 only — the old period "
+          "start/end settings are no longer seeded)",
           settings.get("budget_anchor_day") == "28"
-          and settings.get("budget_period_start") == "2026-11-30"
-          and settings.get("budget_period_end") == "2026-12-27",
+          and "budget_period_start" not in settings
+          and "budget_period_end" not in settings,
           str(settings))
     check("transactions gained the account_id column, all NULL",
           conn.execute(
@@ -354,6 +363,11 @@ def main():
     check("3 Dec: Personal period £2.00, still no rollover account",
           by_name3["Personal Budget"]["spent_period"] == 2.00
           and by_name3["Personal Budget"]["rollover_due"] is None)
+    check("allocation_total uses absolute values: a -£5 account "
+          "does not shrink the denominator (100 + 5, not 100 - 5)",
+          app_mod.allocation_total(
+              [{"balance": 100.0}, {"balance": -5.0}, {"balance": 0.0},
+               {"balance": None}]) == 105.0)
     conn.close()
 
     # -- 4. API + web, live server ------------------------------------
@@ -423,9 +437,12 @@ def main():
     check("POST account without name -> 400", r.status_code == 400)
     r = requests.patch(base + f"/api/accounts/{pot_id}", headers=hdr,
                        json={"balance": 25.0})
-    check("PATCH account balance 10 -> 25",
-          r.status_code == 200 and r.json()["balance"] == 25.0,
+    check("PATCH account balance -> 400 (balances move through "
+          "transactions/transfers, never by direct set)",
+          r.status_code == 400 and "cannot be set directly" in r.text,
           r.text[:200])
+    check("rejected balance PATCH leaves the balance at 10.00",
+          bal("Test Pot") == 10.0, str(bal("Test Pot")))
     r = requests.patch(base + f"/api/accounts/{pot_id}", headers=hdr,
                        json={"type": "vault"})
     check("PATCH invalid type -> 400", r.status_code == 400)
@@ -506,18 +523,30 @@ def main():
         "from_account_id": sav_id, "to_account_id": per_id,
         "amount": -5.0})
     check("transfer negative amount -> 400", r.status_code == 400)
+    r = requests.post(base + "/api/accounts", headers=hdr, json={
+        "name": "Warning Pot", "type": "savings", "balance": 0})
+    check("throwaway Warning Pot created for the transfer test",
+          r.status_code == 201, r.text[:120])
+    warn_id = r.json().get("id")
+    joint_id = accts["Revolut Joint"]["id"]
     r = requests.post(base + "/api/transfers", headers=hdr, json={
-        "from_account_id": ext_id, "to_account_id": per_id, "amount": 1.0})
-    check("transfer from an empty pot (£0) -> 400 insufficient balance",
-          r.status_code == 400 and "insufficient" in r.text.lower(),
-          r.text[:120])
+        "from_account_id": warn_id, "to_account_id": joint_id,
+        "amount": 1.0})
+    check("transfer from an empty pot (£0) -> 201 with a warning "
+          "(never blocked; the pot goes £1.00 below zero)",
+          r.status_code == 201 and "warning" in r.json()
+          and "below zero" in r.json()["warning"], r.text[:200])
+    check("warned transfer leaves the pot at -£1.00 (Joint +£1.00, "
+          "net total unchanged)",
+          bal("Warning Pot") == -1.00 and bal("Revolut Joint") == 1.00,
+          f"{bal('Warning Pot')} / {bal('Revolut Joint')}")
     r = requests.post(base + "/api/transfers", headers=hdr, json={
         "from_account_id": 999999, "to_account_id": per_id, "amount": 1.0})
     check("transfer from unknown account -> 400", r.status_code == 400)
     r = requests.get(base + "/api/transfers", headers=hdr)
-    check("GET /api/transfers lists the 2 top-ups with account names",
-          r.status_code == 200 and len(r.json()) == 2
-          and {t["amount"] for t in r.json()} == {67.50, 135.00},
+    check("GET /api/transfers lists the 2 top-ups + the warned transfer",
+          r.status_code == 200 and len(r.json()) == 3
+          and {t["amount"] for t in r.json()} == {67.50, 135.00, 1.00},
           r.text[:200])
 
     # transaction creation deducts from the named account
@@ -538,14 +567,22 @@ def main():
     r = requests.post(base + "/api/transactions", headers=hdr, json={
         "merchant": "Cash", "amount": 2.0, "date": "2026-12-03",
         "category": "Other"})
-    check("POST transaction without account_id -> 201, no balance change",
-          r.status_code == 201 and bal("Revolut Savings") == before,
+    check("POST money-out without account_id -> 400 (no spending "
+          "without an account), balance unchanged",
+          r.status_code == 400 and "account is required" in r.text
+          and bal("Revolut Savings") == before, r.text[:200])
+    r = requests.post(base + "/api/transactions", headers=hdr, json={
+        "merchant": "Free Ticket", "amount": 0.0, "date": "2026-12-03",
+        "category": "Transport"})
+    check("POST £0 transaction without account_id -> 201 (exempt)",
+          r.status_code == 201 and r.json()["account_id"] is None,
           r.text[:200])
 
     # payment method / path / reward rate round-trip (migration 007)
     r = requests.post(base + "/api/transactions", headers=hdr, json={
         "merchant": "Zilch Test Shop", "amount": 100.0, "date": "2026-12-03",
-        "category": "Shopping", "payment_method": "Zilch",
+        "category": "Shopping", "account_id": sav_id,
+        "payment_method": "Zilch",
         "payment_path": "Zilch → PayPal+ → Revolut Savings",
         "reward_rate": 2.0})
     check("POST transaction with card + path + rate -> 201, fields stored",
@@ -554,7 +591,8 @@ def main():
           and r.json()["payment_path"] == "Zilch → PayPal+ → Revolut Savings"
           and r.json()["reward_rate"] == 2.0, r.text[:300])
     r = requests.post(base + "/api/transactions", headers=hdr, json={
-        "merchant": "Bad Rate", "amount": 1.0, "reward_rate": -1})
+        "merchant": "Bad Rate", "amount": 1.0, "account_id": sav_id,
+        "reward_rate": -1})
     check("POST transaction with negative reward_rate -> 400",
           r.status_code == 400)
     txs = requests.get(base + "/api/transactions", headers=hdr).json()
@@ -564,7 +602,7 @@ def main():
           and zt[0]["payment_path"] == "Zilch → PayPal+ → Revolut Savings"
           and zt[0]["reward_rate"] == 2.0
           and zt[0]["reward_earned"] == 2.0, str(zt))
-    plain = [t for t in txs if t["merchant"] == "Cash"][0]
+    plain = [t for t in txs if t["merchant"] == "Tesco"][0]
     check("transactions without the new fields store NULLs",
           plain["payment_method"] is None
           and plain["payment_path"] is None
@@ -594,8 +632,9 @@ def main():
     check("Finance tab renders (200)", r.status_code == 200,
           str(r.status_code))
     check("Finance tab shows the Savings balance after the API moves "
-          "(£1,991.71)",
-          "Revolut Savings" in body and "1,991.71" in body, "")
+          "(£1,891.71 — £1,993.21 less the £1.50 Tesco row and the "
+          "£100 Zilch test row, both now deducted from Savings)",
+          "Revolut Savings" in body and "1,891.71" in body, "")
     check("Finance tab shows the budget period label (salary 28th)",
           "salary 28th" in body, "")
     if date(2026, 11, 30) <= TODAY <= date(2026, 12, 27):
@@ -644,6 +683,7 @@ def main():
     r = s.post(base + "/transactions/add",
                data={"merchant": "Web Card Test", "amount": "10.00",
                      "tx_date": "2026-12-03", "category": "Shopping",
+                     "account_id": str(sav_id),
                      "payment_method": "Curve",
                      "payment_path": "Curve → Revolut Metal",
                      "reward_rate": "0.5", "note": ""})
@@ -810,6 +850,48 @@ def main():
     r = s.get(base + "/dashboard?tab=uploads")
     check("Uploads tab has the upload modal with the same form id",
           'id="modal-upload"' in r.text and 'id="upload-form"' in r.text)
+
+    # -- 6. daily auto-rollover (POST /api/budgets/rollover) ----------
+    # Known case: Combined £5/day, £2 spent on 1 Dec -> £3 moves to
+    # Extra. Runs last: it moves money (Combined £130 -> £127,
+    # Extra £0 -> £3) and nothing after it asserts those balances.
+    r = requests.post(base + "/api/budgets/rollover", headers=hdr,
+                      json={"day": "2026-12-01"})
+    check("POST /api/budgets/rollover 1 Dec -> 200, one result",
+          r.status_code == 200 and len(r.json().get("results", [])) == 1,
+          r.text[:200])
+    res = r.json()["results"][0]
+    check("rollover moves the known £3.00 (5.00 - 2.00 spent)",
+          res["budget"] == "Combined Budget" and res["amount"] == 3.00
+          and res["transfer_id"] is not None
+          and res["skipped_reason"] is None, str(res))
+    check("rollover balances: Combined £130 -> £127, Extra £0 -> £3",
+          bal("Revolut Combined Budget") == 127.00
+          and bal("Revolut Combined Extra") == 3.00,
+          f"{bal('Revolut Combined Budget')} / "
+          f"{bal('Revolut Combined Extra')}")
+    n_tr = len(requests.get(base + "/api/transfers", headers=hdr).json())
+    r = requests.post(base + "/api/budgets/rollover", headers=hdr,
+                      json={"day": "2026-12-01"})
+    res2 = r.json()["results"][0]
+    check("rollover re-run for the same day moves nothing twice "
+          "(idempotent by date)",
+          r.status_code == 200 and res2["transfer_id"] is None
+          and res2["amount"] == 0.0
+          and res2["skipped_reason"] == "nothing left to move for this day"
+          and len(requests.get(base + "/api/transfers", headers=hdr).json())
+          == n_tr, str(res2))
+    r = requests.get(base + "/api/budgets/summary?today=2026-12-03",
+                     headers=hdr)
+    c3 = [b for b in r.json()["budgets"]
+          if b["name"] == "Combined Budget"][0]
+    check("rollover_due is outstanding-only after the move "
+          "(3 Dec: £5.00 was due, £3.00 moved, £2.00 left)",
+          c3["rollover_due"] == 2.00, str(c3))
+    r = requests.post(base + "/api/budgets/rollover", headers=hdr,
+                      json={"day": "not-a-date"})
+    check("POST /api/budgets/rollover with a bad day -> 400",
+          r.status_code == 400, r.text[:120])
 
     srv.shutdown()
     failed = [n for n, ok in CHECKS if not ok]

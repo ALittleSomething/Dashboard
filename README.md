@@ -175,10 +175,16 @@ rolls to the anchor-day period containing today.
 - **Personal Budget — £2.50/day** on category `Work food` (his own food
   at work). Pot: Revolut Personal Budget. No rollover.
 - **Combined Budget — £5.00/day** on `Groceries`, `Eating out`,
-  `Takeaway`. Pot: Revolut Combined Budget. **Rollover:** for each
-  completed day in the period (period start .. yesterday), unspent
-  budget rolls over — `max(0, £5.00 − spent that day)` summed across
-  completed days — into Revolut Combined Extra, guilt-free extra
+  `Takeaway`. Pot: Revolut Combined Budget. **Rollover (automatic,
+  daily):** for each completed day in the period (period start ..
+  yesterday), unspent budget — `max(0, £5.00 − spent that day)` — is
+  actually MOVED into Revolut Combined Extra by the daily job
+  (`scripts/rollover.py`, `POST /api/budgets/rollover`, runs after
+  midnight), one transfer per budget per day, noted "Rollover:
+  Combined Budget". He mirrors the move in his bank app later. The
+  job is idempotent by date — re-running for the same day moves
+  nothing twice — and `rollover_due` in the summary is what is still
+  outstanding (days already moved are subtracted). Guilt-free extra
   spending that doesn't touch the budget.
 
 **Worked example (30 Nov 2026).** The dosa batter (£5.00, Groceries,
@@ -195,15 +201,22 @@ come out of Savings in the same period.
 Credit Budget, Personal Budget, Combined Budget, Combined Extra, Joint
 and Lloyds Bank all £0.00; PayPal £1.54; Aqua Credit Card £0.00
 (cleared 30 Nov). **Balances are never edited by hand** — there is no
-balance edit box anywhere in the UI and the old web `POST
-/accounts/<id>` route is gone (the API `PATCH /api/accounts/<id>`
-still exists for corrections). Balances only move when a transaction
-or a transfer is recorded, so they stay in step with real life. An
-account can only be deleted when no transaction or transfer
-references it (400 otherwise). Transfers need the from-account to
-hold at least the amount (400 otherwise) and the two accounts to
-differ. Spending transactions never block on balance — this is a
-spending tracker, not a money manager.
+balance edit box anywhere in the UI, the old web `POST
+/accounts/<id>` route is gone, and the API `PATCH /api/accounts/<id>`
+rejects a `balance` field outright (400). Balances only move when a
+transaction or a transfer is recorded, so they stay in step with real
+life. If a balance is genuinely wrong, correct it by posting a
+transfer (or a transaction) for the difference, with a note saying
+what it corrects — the history then shows why the balance moved.
+An account can only be deleted when no transaction or transfer
+references it (400 otherwise). **No spending without an account:**
+a money-out transaction (amount > 0) needs an `account_id` — the API
+and the web form both reject one without it (400); £0 rows (e.g.
+promo tickets) need no account. Transfers need the two accounts to
+differ; they are never blocked for insufficient balance — this is a
+spending tracker, not a money manager — but a transfer that takes an
+account below zero comes back with a `warning` (API) saying how far
+below zero it went. Spending transactions never block on balance.
 
 ## Payment method + rewards (v7)
 
@@ -570,24 +583,25 @@ Without it (or with a wrong key) they return `401 {"error": ...}`.
 | `PATCH` | `/api/calories/<id>` | Edit an entry — only the keys present change; required fields must stay filled, linked purchase must exist; unknown id → 404 |
 | `DELETE` | `/api/calories/<id>` | Delete an entry; unknown id → 404 |
 | `GET` | `/api/transactions[?month=YYYY-MM]` | List transactions |
-| `POST` | `/api/transactions` | Add a transaction (JSON; requires `merchant`, `amount`; `date`, `category`, `account`, `note` optional; `account_id` optional — when given it must exist and the amount is deducted from that account's balance; the text `account` label is filled from the account's name when not supplied; `payment_method`, `payment_path`, `reward_rate` optional — card tapped, full route, cashback % that applied) |
+| `POST` | `/api/transactions` | Add a transaction (JSON; requires `merchant`, `amount`; `date`, `category`, `account`, `note` optional; `account_id` required when amount > 0 (400 without one — no spending without an account; £0 rows need none) — when given it must exist and the amount is deducted from that account's balance; the text `account` label is filled from the account's name when not supplied; `payment_method`, `payment_path`, `reward_rate` optional — card tapped, full route, cashback % that applied) |
 | `PATCH` | `/api/transactions/<id>` | Edit a transaction — only the keys present change, a key set to null clears that column (`merchant`, `amount`, `tx_date`, `category`, `account`, `account_id`, `payment_method`, `payment_path`, `reward_rate`, `note`); amount / account changes refund the old deduction and apply the new one in the same commit, so balances stay in step; the `account` label follows the account unless one is given explicitly; unknown id → 404, empty body → 400 |
 | `DELETE` | `/api/transactions/<id>` | Delete a transaction — the money goes back to the account that paid; linked food / grocery items are unlinked, not deleted; unknown id → 404 |
 | `GET` | `/api/accounts` | List accounts (name, type, balance, currency) |
 | `POST` | `/api/accounts` | Add an account (JSON; requires `name`; `type` one of main/savings/credit/linked/wallet, `balance`, `currency`, `notes` optional; duplicate name → 400) |
-| `PATCH` | `/api/accounts/<id>` | Partial update (incl. `balance`); duplicate name or invalid type → 400 |
+| `PATCH` | `/api/accounts/<id>` | Partial update (`name`, `type`, `currency`, `notes`); a `balance` field is rejected (400 — balances move through transactions and transfers, never by direct set; correct a wrong balance with a transfer for the difference, noted); duplicate name or invalid type → 400 |
 | `DELETE` | `/api/accounts/<id>` | Delete — only when no transaction or transfer references the account (400 otherwise) |
 | `GET` | `/api/budgets` | List budgets |
 | `POST` | `/api/budgets` | Add a budget (JSON; requires `name`; `categories` comma-separated or a list, `daily_target`, `pot_account_id`, `rollover_account_id`, `period_start`, `period_end`, `notes` optional; unknown pot/rollover account or end before start → 400) |
 | `PATCH` | `/api/budgets/<id>` | Partial update (same validation as POST) |
 | `DELETE` | `/api/budgets/<id>` | Delete a budget; unknown id → 404 |
 | `GET` | `/api/budgets/summary[?today=YYYY-MM-DD]` | Current-period budget state per budget: `daily_target`, `spent_today`, `spent_period`, `remaining_today`, `days_left`, `rollover_due` (null when the budget has no rollover account), plus the effective `period_start`/`period_end` |
+| `POST` | `/api/budgets/rollover` | Daily auto-rollover: move each budget's unspent for one day into its rollover pot. JSON `{"day": "YYYY-MM-DD"}` (default: yesterday). Idempotent by date — re-running for the same day moves nothing twice. Returns `{"day": ..., "results": [...]}` with `transfer_id` / `skipped_reason` / `warning` per budget. Intended for the scheduler (`scripts/rollover.py`), not the UI. |
 | `GET` | `/api/bills` | List bills & subscriptions, due-day order (each: `name`, `payee`, `amount`, `due_day`, `payment_method` — how it is paid) |
 | `POST` | `/api/bills` | Add a bill (JSON; requires `name`; `payee`, `due_day` 1–31, `amount`, `payment_method`, `notes` optional; duplicate name → 400) |
 | `PATCH` | `/api/bills/<id>` | Edit a bill — only the keys present change, a key set to null clears that column; name must stay non-empty, due_day 1–31, duplicate name → 400, unknown id → 404 |
 | `DELETE` | `/api/bills/<id>` | Delete a bill (nothing references bills, so nothing blocks it); unknown id → 404 |
 | `GET` | `/api/transfers` | List transfers, newest first (with from/to account names) |
-| `POST` | `/api/transfers` | Move money between accounts (JSON; requires `from_account_id`, `to_account_id`, `amount`; `transfer_date`, `note` optional; from ≠ to, amount > 0, from-balance ≥ amount, else 400; both balances update atomically) |
+| `POST` | `/api/transfers` | Move money between accounts (JSON; requires `from_account_id`, `to_account_id`, `amount`; `transfer_date`, `note` optional; from ≠ to, amount > 0, else 400; both balances update atomically; never blocked for insufficient balance — a transfer that takes an account below zero goes through and comes back with a `warning`) |
 | `DELETE` | `/api/transfers/<id>` | Undo a transfer — the money moves back (from account refunded, to account debited) and the row is deleted; no edit for transfers, delete + re-add instead; unknown id → 404 |
 | `GET` | `/api/groceries[?status=fresh\|used\|expired]` | List grocery items (each with `days_left`) |
 | `POST` | `/api/groceries` | Add a grocery item (JSON; requires `name`; `quantity`, `unit`, `purchase_id`, `store`, `price`, `expiry_date`, `storage`, `status`, `notes` optional) |
@@ -672,6 +686,17 @@ python scripts/add_transaction.py --accounts   # list accounts (id, name, balanc
 
 `scripts/gmail_payment_sync.py` is the Gmail → dashboard payment sync
 (dry run by default, `--post` to write; see `docs/payment-automation.md`).
+
+`scripts/rollover.py` runs the daily auto-rollover — one call moves
+each budget's unspent for a completed day into its rollover pot
+(`POST /api/budgets/rollover`, default day: yesterday). Idempotent
+by date, safe to re-run. Run it once a day after midnight, before he
+wakes (recommended: 00:30 Europe/London).
+
+```bash
+python scripts/rollover.py                  # roll yesterday
+python scripts/rollover.py --day 2026-12-01
+```
 
 ## API-first rule
 

@@ -176,11 +176,15 @@ ERR_ACCOUNTS_REQUIRED = "both accounts are required"
 ERR_ACCOUNTS_DIFFER = "from and to accounts must be different"
 ERR_AMOUNT_POSITIVE = "amount must be greater than zero"
 ERR_TRANSFER_DATE = "transfer_date must be a YYYY-MM-DD date"
+ERR_INVALID_DATE = "day must be a YYYY-MM-DD date"
 ERR_WORK_DATE_REQUIRED = "work_date is required (YYYY-MM-DD)"
 ERR_BAD_SHIFT = ("end time must be after start time and the break "
                  "shorter than the shift")
 ERR_ACCOUNT_NAME_EXISTS = "an account with that name already exists"
 ERR_ACCOUNT_NOT_FOUND = "account not found"
+ERR_ACCOUNT_REQUIRED = "account is required for spending"
+ERR_BALANCE_NOT_SETTABLE = ("balance cannot be set directly — "
+                            "it moves through transactions and transfers")
 ERR_BALANCE_NUMBER = "balance must be a number"
 ERR_ACCOUNT_REFERENCED = ("account is referenced by transactions "
                           "or transfers")
@@ -210,8 +214,11 @@ ERR_INVALID_TYPE = "invalid type"
 ERR_MISSING_FIELDS = "Missing required fields: {fields}"
 ERR_MISSING_FIELDS_API = "missing required fields: {fields}"
 ERR_INVALID_ENUM = "invalid {what} (one of: {options})"
-ERR_INSUFFICIENT_BALANCE = ("insufficient balance in {name} "
-                            "(£{balance:.2f} available)")
+# (ERR_INSUFFICIENT_BALANCE was removed with the transfer block:
+# transfers are never blocked for insufficient balance now — see
+# WARN_TRANSFER_NEGATIVE above.)
+WARN_TRANSFER_NEGATIVE = ("{name} is now £{amount:.2f} below zero "
+                          "after this transfer")
 ERR_TASK_WRONG_STATE = "task is {status}, not {expected}"
 ERR_QUEUE_WRONG_STATE = "queue item is {status}, not {expected}"
 ERR_UNSUPPORTED_FILE = ("unsupported file type: {filename} "

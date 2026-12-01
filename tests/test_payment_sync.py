@@ -299,6 +299,16 @@ class TestDecideActions(unittest.TestCase):
         self.assertEqual(held[0]["merchant"], "Mystery Shop")
         self.assertIn("[no account found]", held[0]["note"])
 
+    def test_alias_map_is_the_shared_payment_parsers_map(self):
+        # The sync must not carry its own copy: it imports the one
+        # map from payment_parsers, so the sync and FRIDAY can never
+        # drift apart.
+        from payment_parsers import ACCOUNT_ALIASES
+        import gmail_payment_sync
+        self.assertIs(gmail_payment_sync.ACCOUNT_ALIASES, ACCOUNT_ALIASES)
+        self.assertEqual(ACCOUNT_ALIASES["zilch"], "Revolut Main")
+        self.assertEqual(ACCOUNT_ALIASES["hsbc"], "HSBC Advance")
+
 
 class TestSmsSynthetic(unittest.TestCase):
     def test_synthetic_sms_parses_but_low_confidence(self):

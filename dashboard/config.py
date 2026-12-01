@@ -17,8 +17,8 @@ PORT = int(os.environ.get("PORT", "8080"))
 
 # Donut colours for the Finance balances card, in account order
 # (reused round-robin). Kept here so a visual change is one edit.
-DONUT_COLORS = ["#4f46e5", "#16a34a", "#d97706", "#7c3aed",
-                "#0891b2", "#dc2626", "#65a30d", "#db2777"]
+DONUT_COLORS = ["#2dd4bf", "#8b5cf6", "#f59e0b", "#34d399",
+                "#f472b6", "#38bdf8", "#a78bfa", "#fb7185"]
 
 
 CAL_NUMERIC = {"qty", "energy_kj", "kcal", "protein_g", "carbs_g", "sugars_g",
@@ -48,18 +48,9 @@ AGENT_STATUSES = ("online", "working", "standby", "warning", "off")
 AGENT_LEVELS = ("info", "warn", "alert")
 
 
-AGENT_ICONS = {"JARVIS": "bot", "EDITH": "phone", "FRIDAY": "server",
-               "DUM-E": "wrench", "U": "inbox"}
-
-
-AGENT_CONNECTORS = {
-    "JARVIS": ["Chat", "Calendar", "Gmail"],
-    "EDITH": ["Phone"],
-    "FRIDAY": ["Docker", "SSH", "Ollama", "Dashboard API"],
-    "DUM-E": ["Upload queue"],
-    "U": [],
-}
-
+# AGENT_ICONS / AGENT_CONNECTORS live only in seeds.py (the single
+# home for agent seed data) — the copies that used to be here were
+# never imported and have been removed, so the two cannot drift apart.
 
 HUB_NODE_POSITIONS = {
     "JARVIS": (380, 128),

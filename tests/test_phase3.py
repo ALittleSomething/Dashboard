@@ -136,11 +136,12 @@ def main():
         "SELECT COUNT(*) FROM calorie_entries").fetchone()[0] == 3)
     check("1,599 kcal preserved", conn.execute(
         "SELECT SUM(kcal) FROM calorie_entries").fetchone()[0] == 1599)
-    check("2 bills / 7 settings / 5 agents preserved "
+    check("2 bills / 5 settings / 5 agents preserved "
           "(settings: 3 + contract_hours_per_week from migration 005 + "
-          "3 budget settings from migration 006)",
+          "1 budget setting — anchor day only — from migration 006; "
+          "the old period start/end settings are no longer seeded)",
           conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0] == 2
-          and conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 7
+          and conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 5
           and conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0] == 5)
     check("10 work days seeded by migration 005", conn.execute(
         "SELECT COUNT(*) FROM work_days").fetchone()[0] == 10)

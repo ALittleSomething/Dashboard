@@ -1,6 +1,6 @@
     <h3>Balances</h3>
     {% if accounts %}
-    {% set pos_total = accounts | selectattr('balance', 'gt', 0) | map(attribute='balance') | sum %}
+    {% set pos_total = alloc_total %}
     {% set savings_total = accounts | selectattr('type', 'equalto', 'savings') | map(attribute='balance') | sum %}
     {% set savings_count = accounts | selectattr('type', 'equalto', 'savings') | list | length %}
     {% set everyday_total = (accounts | selectattr('type', 'equalto', 'main') | map(attribute='balance') | sum)
@@ -15,7 +15,7 @@
 
     {# ---- Summary strip: total first, then where it sits ---- #}
     <div class="kpi-grid bal-stats">
-      <div class="card">
+      <div class="card grad">
         <div class="label">Total</div>
         <div class="big num">{{ fmt_money(accounts_total) }}</div>
         <div class="sub">{{ accounts | length }} accounts</div>
