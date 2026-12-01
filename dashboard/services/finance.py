@@ -348,8 +348,11 @@ def update_transaction(db, tx_id, fields):
     The old deduction is refunded to the old account and the new
     amount deducted from the new account, in the same commit — so
     editing the amount or the account never leaves a balance wrong.
-    Raises ValueError on bad input, LookupError when the transaction
-    does not exist. Returns the updated row.
+    New spending still needs an account, but a PATCH may explicitly
+    clear account_id (a correction, e.g. a spend already reflected
+    in a starting balance): the deduction is refunded and the row
+    shows "No account". Raises ValueError on bad input, LookupError
+    when the transaction does not exist. Returns the updated row.
     """
     row = db.execute("SELECT * FROM transactions WHERE id = ?",
                      (tx_id,)).fetchone()
@@ -373,10 +376,15 @@ def update_transaction(db, tx_id, fields):
         new["amount"] = float(new["amount"])
     if ("amount" in fields or "account_id" in fields) \
             and new["amount"] is not None and new["amount"] > 0 \
-            and new.get("account_id") is None:
+            and new.get("account_id") is None \
+            and not ("account_id" in fields
+                     and fields["account_id"] is None):
         # An edit that touches the money may not leave a spend with
-        # no account. Edits to other fields (note, category) leave
-        # an old account-less row as it is.
+        # no account — except an explicit unlink (account_id set to
+        # null on purpose), which is a correction: the old deduction
+        # is refunded and the row shows "No account" in the UI.
+        # Edits to other fields (note, category) leave an old
+        # account-less row as it is.
         raise ValueError(copy.ERR_ACCOUNT_REQUIRED)
     if "reward_rate" in fields:
         if (new["reward_rate"] is not None

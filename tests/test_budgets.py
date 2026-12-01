@@ -577,6 +577,34 @@ def main():
     check("POST £0 transaction without account_id -> 201 (exempt)",
           r.status_code == 201 and r.json()["account_id"] is None,
           r.text[:200])
+    # explicit unlink on PATCH is a correction: the deduction is
+    # refunded and the row shows no account (e.g. a spend already
+    # reflected in a starting balance). Re-linking restores it.
+    r = requests.post(base + "/api/transactions", headers=hdr, json={
+        "merchant": "Unlink Me", "amount": 10.0, "date": "2026-12-03",
+        "category": "Shopping", "account_id": sav_id})
+    unlink_id = r.json()["id"]
+    before = bal("Revolut Savings")
+    r = requests.patch(base + f"/api/transactions/{unlink_id}",
+                       headers=hdr, json={"account_id": None})
+    check("PATCH account_id null -> 200, deduction refunded, no account",
+          r.status_code == 200 and r.json()["account_id"] is None
+          and bal("Revolut Savings") == before + 10.0, r.text[:200])
+    r = requests.patch(base + f"/api/transactions/{unlink_id}",
+                       headers=hdr, json={"amount": 12.0})
+    check("PATCH amount on account-less row -> 400 (still needs account)",
+          r.status_code == 400 and "account is required" in r.text,
+          r.text[:200])
+    r = requests.patch(base + f"/api/transactions/{unlink_id}",
+                       headers=hdr, json={"account_id": sav_id})
+    check("PATCH re-link account -> 200, deduction applied again",
+          r.status_code == 200 and r.json()["account_id"] == sav_id
+          and bal("Revolut Savings") == before, r.text[:200])
+    r = requests.delete(base + f"/api/transactions/{unlink_id}",
+                        headers=hdr)
+    check("DELETE unlinked-then-relinked row -> 200, balance restored",
+          r.status_code == 200 and bal("Revolut Savings") == before + 10.0,
+          r.text[:200])
 
     # payment method / path / reward rate round-trip (migration 007)
     r = requests.post(base + "/api/transactions", headers=hdr, json={
