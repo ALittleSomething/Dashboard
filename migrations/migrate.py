@@ -534,6 +534,11 @@ def main():
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
+        # The app sets busy_timeout=30000 in connect_db; the migrator
+        # is a standalone runner and used to have none, so a migration
+        # run right after a restart could fail on a locked DB while
+        # the app was doing its first writes.
+        conn.execute("PRAGMA busy_timeout=30000")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         print(f"DB: {args.db}  (schema version {version})")
         before = counts(conn)

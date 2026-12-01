@@ -111,12 +111,34 @@ echo "backup done: ${BACKUP}"
 # --- 2. Pull --------------------------------------------------------
 step "git pull"
 git pull --ff-only
+# Guard against a detached HEAD: `git pull` on a detached checkout
+# fetches but leaves the working tree on the old commit, so the build
+# would silently deploy stale code (this bit the roadmap deploy
+# twice — the VPS was detached at 63aac53 while origin/main was at
+# 648af9d7). Fail loudly instead of deploying the wrong commit.
+[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] \
+    || { echo "!! HEAD ($(git rev-parse --short HEAD)) != origin/main ($(git rev-parse --short origin/main)) — checkout main and re-run"; exit 1; }
 
 # --- 3. Rebuild BEFORE migrating ------------------------------------
 # The migration code is baked into the image, so the new image must
 # exist before migrations run against the live DB.
 step "rebuild + restart (docker compose up -d --build)"
 ${COMPOSE} up -d --build
+
+# Wait for the app to answer before migrating / smoke-testing:
+# `up -d` returns as soon as the container starts, not when the app
+# is listening — the smoke test used to race startup (and the
+# migration used to race the app's own first writes) and trigger a
+# spurious rollback. Retry /login for up to ~90s.
+step "wait for app to answer"
+code=""
+for _ in $(seq 1 30); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${BASE_URL}/login" || true)"
+    [ "$code" = "200" ] && break
+    sleep 3
+done
+[ "$code" = "200" ] \
+    || { echo "!! app did not answer /login within 90s"; exit 1; }
 
 # --- 4. Migrate -----------------------------------------------------
 step "migrate"

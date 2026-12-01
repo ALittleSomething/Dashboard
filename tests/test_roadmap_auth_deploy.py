@@ -96,6 +96,17 @@ def main():
     check("deploy.sh smoke-tests /login + /api/summary + user_version",
           "/login" in src and "/api/summary" in src
           and "user_version" in src)
+    check("deploy.sh fails loudly on a detached HEAD (HEAD != origin/main)",
+          "git rev-parse origin/main" in src
+          and "checkout main and re-run" in src)
+    check("deploy.sh waits for the app to answer before migrating",
+          'step "wait for app to answer"' in src
+          and src.find('step "wait for app to answer"') < src.find('step "migrate"')
+          and "did not answer /login within 90s" in src)
+    mig_src = open(os.path.join(REPO, "migrations", "migrate.py"),
+                   encoding="utf-8").read()
+    check("migrate.py sets busy_timeout=30000 (same as connect_db)",
+          "PRAGMA busy_timeout=30000" in mig_src)
 
     # -- 1. busy_timeout ----------------------------------------------
     conn = connect_db(os.path.join(TMP, "probe.db"))
