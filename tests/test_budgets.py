@@ -118,9 +118,34 @@ def build_v5_db(path):
     user_version 5, plus rows mirroring the live DB (2 calorie
     entries, 10 transactions incl. the 6 December tickets + the dosa
     + 3 budget-math rows, 1 grocery item, 5 agents, 10 work days,
-    bills with their real amounts)."""
+    bills with their real amounts).
+
+    The v11 schema.sql no longer has the columns/tables a v5 DB had
+    (transactions.category / account, work_days.weekday,
+    grocery_items), so they are re-created here first — the builder
+    models the OLD shape, and migration 011 then backfills and
+    drops them again."""
     conn = sqlite3.connect(path)
     conn.executescript(open(os.path.join(REPO, "schema.sql")).read())
+    for table, col, ddl in (
+            ("transactions", "category", "TEXT"),
+            ("transactions", "account", "TEXT"),
+            ("work_days", "weekday", "TEXT")):
+        cols = {r[1] for r in conn.execute(
+            f"PRAGMA table_info({table})")}
+        if col not in cols:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS grocery_items ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " name TEXT NOT NULL, quantity REAL, unit TEXT,"
+        " purchase_id INTEGER REFERENCES transactions(id)"
+        " ON DELETE SET NULL,"
+        " store TEXT, price REAL, expiry_date TEXT, pack_date TEXT,"
+        " storage TEXT, status TEXT NOT NULL DEFAULT 'fresh',"
+        " notes TEXT,"
+        " created_at TEXT NOT NULL DEFAULT (datetime('now')) )")
     for table in ("accounts", "budgets", "transfers"):
         conn.execute(f"DROP TABLE {table}")
     conn.execute("DROP INDEX IF EXISTS idx_tx_account")
@@ -216,12 +241,26 @@ def main():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 10 after migration", v == 10, f"got {v}")
+    check("DB is user_version 11 after migration", v == 11, f"got {v}")
     after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
              for t in ("calorie_entries", "transactions",
-                       "grocery_items", "agents", "work_days", "bills")}
-    check("existing rows preserved by migration", before == after,
+                       "agents", "work_days", "bills")}
+    check("existing rows preserved by migration",
+          all(before[t] == after[t] for t in after),
           f"{before} -> {after}")
+    # grocery_items is replaced by products + batches in 011, so it
+    # is not in the preserved-counts comparison: the one dosa row
+    # becomes product 1 + batch 1, and the table is gone.
+    check("grocery row migrated to product 1 + batch 1, table dropped",
+          conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE"
+                       " type='table' AND name='grocery_items'"
+                       ).fetchone()[0] == 0
+          and conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+          == 1
+          and conn.execute("SELECT COUNT(*) FROM grocery_batches"
+                           ).fetchone()[0] == 1
+          and conn.execute("SELECT name FROM products WHERE id = 1"
+                           ).fetchone()[0] == "Delight Dosa batter")
     bills_after = {r["name"]: r["amount"] for r in
                    conn.execute("SELECT name, amount FROM bills").fetchall()}
     check("bills untouched by migration (Rent £929, Council Tax £198)",
@@ -257,22 +296,27 @@ def main():
     check("2 budgets seeded", len(budgets) == 2, f"got {len(budgets)}")
     pers = budgets["Personal Budget"]
     comb = budgets["Combined Budget"]
+    # The category links live in budget_categories now (011); the
+    # period columns are gone (the period is computed live from the
+    # salary anchor day). Same facts, new shape.
+    bcats = {}
+    for b_id, c_name in conn.execute(
+            "SELECT bc.budget_id, c.name FROM budget_categories bc"
+            " JOIN categories c ON c.id = bc.category_id"):
+        bcats.setdefault(b_id, []).append(c_name)
     check("Personal Budget: Work food, £2.50/day, pot Personal, no rollover",
-          pers["categories"] == "Work food"
+          bcats.get(pers["id"]) == ["Work food"]
           and pers["daily_target"] == 2.50
           and pers["pot_account_id"] == accts["Revolut Personal Budget"]["id"]
-          and pers["rollover_account_id"] is None
-          and pers["period_start"] == "2026-11-30"
-          and pers["period_end"] == "2026-12-27", str(pers))
+          and pers["rollover_account_id"] is None, str(pers))
     check("Combined Budget: Groceries/Eating out/Takeaway, £5/day, "
           "pot Combined, rollover Combined Extra",
-          comb["categories"] == "Groceries,Eating out,Takeaway"
+          sorted(bcats.get(comb["id"], []))
+          == ["Eating out", "Groceries", "Takeaway"]
           and comb["daily_target"] == 5.00
           and comb["pot_account_id"] == accts["Revolut Combined Budget"]["id"]
           and comb["rollover_account_id"]
-          == accts["Revolut Combined Extra"]["id"]
-          and comb["period_start"] == "2026-11-30"
-          and comb["period_end"] == "2026-12-27", str(comb))
+          == accts["Revolut Combined Extra"]["id"], str(comb))
     n_transfers = conn.execute("SELECT COUNT(*) FROM transfers").fetchone()[0]
     check("0 transfers after migration (top-ups are NOT pre-applied)",
           n_transfers == 0, f"got {n_transfers}")
@@ -325,17 +369,18 @@ def main():
           == (date(2026, 11, 28), date(2026, 12, 27)))
     row = conn.execute(
         "SELECT * FROM budgets WHERE name = 'Combined Budget'").fetchone()
-    check("stored stub period wins while today is inside it (30 Nov)",
+    check("anchor period wins for 30 Nov (no stored stub period — "
+          "periods are anchor-only, salary day 28th)",
           app_mod.budget_period_for(row, date(2026, 11, 30), 28)
-          == (date(2026, 11, 30), date(2026, 12, 27)))
+          == (date(2026, 11, 28), date(2026, 12, 27)))
     check("period rolls to the anchor period once the stub ends (28 Dec)",
           app_mod.budget_period_for(row, date(2026, 12, 28), 28)
           == (date(2026, 12, 28), date(2027, 1, 27)))
 
     s30 = app_mod.budget_summary(conn, date(2026, 11, 30))
     by_name = {b["name"]: b for b in s30["budgets"]}
-    check("summary 30 Nov: period 2026-11-30 -> 2026-12-27, anchor 28",
-          s30["period_start"] == "2026-11-30"
+    check("summary 30 Nov: period 2026-11-28 -> 2026-12-27, anchor 28",
+          s30["period_start"] == "2026-11-28"
           and s30["period_end"] == "2026-12-27"
           and s30["anchor_day"] == 28, str(s30))
     c30 = by_name["Combined Budget"]
@@ -468,10 +513,12 @@ def main():
     check("POST budget with unknown pot account -> 400",
           r.status_code == 400)
     r = requests.post(base + "/api/budgets", headers=hdr, json={
-        "name": "Bad Period", "period_start": "2026-12-27",
-        "period_end": "2026-11-30"})
-    check("POST budget with end before start -> 400",
-          r.status_code == 400)
+        "name": "Bad Period", "daily_target": 1.0,
+        "period_start": "2026-12-27", "period_end": "2026-11-30"})
+    check("POST budget with period fields: they are ignored (no period "
+          "columns any more) -> 201, no period keys in response",
+          r.status_code == 201 and "period_start" not in r.json()
+          and "period_end" not in r.json(), r.text[:200])
     r = requests.patch(base + f"/api/budgets/{budget_id}", headers=hdr,
                        json={"daily_target": 12.5})
     check("PATCH budget daily_target 10 -> 12.5",
@@ -848,7 +895,7 @@ def main():
           r.status_code == 200 and tx7["merchant"] == "SpiceMarket"
           and tx7["reward_earned"] is None
           and len(tx7["linked_groceries"]) == 1
-          and tx7["linked_groceries"][0]["name"] == "Delight Dosa batter"
+          and tx7["linked_groceries"][0]["product"] == "Delight Dosa batter"
           and tx7["linked_calories"] == [], str(tx7)[:300])
     r = s.get(base + "/api/transactions/999999")
     check("GET /api/transactions/<missing id> -> 404",

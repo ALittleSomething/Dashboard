@@ -1,25 +1,51 @@
-{# Add grocery item #}
+{# Add grocery batch (v11): pick an existing product or name a new one;
+   the shop resolves through aliases, or is created on an exact typed
+   name. A past expiry date warns, it does not block (audit B22). #}
 <div class="modal-overlay" id="modal-add-grocery" hidden>
   <div class="modal" role="dialog" aria-modal="true" aria-label="Add grocery item">
     <div class="modal-head">
       <div><h3>Add grocery item</h3><p>{{ copy.add_grocery_sub }}</p></div>
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
     </div>
-    <form method="post" action="/groceries/add" class="entry-form">
+    <form method="post" action="/groceries/add" class="entry-form" id="add-grocery-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-grid">
-        <div class="field"><label for="g-name">Item *</label>
-          <input id="g-name" name="name" type="text" placeholder="e.g. Chicken breasts" required></div>
-        <div class="field"><label for="g-qty">Quantity</label>
-          <input id="g-qty" name="quantity" type="number" step="any" min="0" placeholder="1"></div>
+        <div class="field"><label for="g-product">Product</label>
+          <select id="g-product" name="product_id">
+            <option value="">New product…</option>
+            {% for p in products_list %}<option value="{{ p['id'] }}">{{ p['name'] }}{% if p['brand'] %} ({{ p['brand'] }}){% endif %}</option>{% endfor %}
+          </select>
+          <div class="sub-line">Pick a product, or type a new one below.</div></div>
+        <div class="field"><label for="g-name">New product name *</label>
+          <input id="g-name" name="product_name" type="text" placeholder="e.g. Chicken breasts"></div>
+        <div class="field"><label for="g-category">Category</label>
+          <select id="g-category" name="category_id">
+            <option value="">—</option>
+            {% for c in categories_list %}{% if c['kind'] == 'grocery' %}<option value="{{ c['id'] }}">{{ c['name'] }}</option>{% endif %}{% endfor %}
+          </select></div>
+        <div class="field"><label for="g-brand">Brand</label>
+          <input id="g-brand" name="brand" type="text" placeholder="Optional"></div>
+        <div class="field"><label for="g-qty">Quantity bought *</label>
+          <input id="g-qty" name="qty_bought" type="number" step="any" min="0" placeholder="1" required></div>
         <div class="field"><label for="g-unit">Unit</label>
-          <input id="g-unit" name="unit" type="text" placeholder="pack, g, kg, bottle…"></div>
-        <div class="field"><label for="g-store">Store / place</label>
-          <input id="g-store" name="store" type="text" placeholder="e.g. Tesco, Aldi"></div>
-        <div class="field"><label for="g-price">Price (£)</label>
-          <input id="g-price" name="price" type="number" step="any" min="0" placeholder="—"></div>
+          <input id="g-unit" name="unit" type="text" list="groc-unit-list" placeholder="pack, carton, g, kg…">
+          <datalist id="groc-unit-list">
+            <option value="pack"><option value="carton"><option value="item">
+            <option value="g"><option value="kg"><option value="ml"><option value="L">
+            <option value="bottle"><option value="egg"><option value="slice"><option value="tsp">
+          </datalist></div>
+        <div class="field"><label for="g-shop">Shop</label>
+          <select id="g-shop" name="shop_id">
+            <option value="">—</option>
+            {% for s in shops_list %}<option value="{{ s['id'] }}">{{ s['name'] }}</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="g-shop-name">Or a new shop</label>
+          <input id="g-shop-name" name="shop_name" type="text" placeholder="e.g. Tesco, Aldi"></div>
+        <div class="field"><label for="g-price">Price per unit (£)</label>
+          <input id="g-price" name="price_per_unit" type="number" step="any" min="0" placeholder="—"></div>
         <div class="field"><label for="g-expiry">Expiry date</label>
-          <input id="g-expiry" name="expiry_date" type="date"></div>
+          <input id="g-expiry" name="expiry_date" type="date">
+          <div class="sub-line" id="g-expiry-warn" style="color:var(--amber)" hidden>{{ copy.groc_past_expiry_warn }}</div></div>
         <div class="field"><label for="g-pack">Pack date</label>
           <input id="g-pack" name="pack_date" type="date"></div>
         <div class="field"><label for="g-storage">Storage</label>
@@ -41,4 +67,3 @@
     </form>
   </div>
 </div>
-

@@ -131,7 +131,7 @@ def main():
     check("migrate.py exits 0", r.returncode == 0, r.stderr[-300:])
     conn = sqlite3.connect(DB)
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("migration stamps user_version 10", v == 10, f"got {v}")
+    check("migration stamps user_version 11", v == 11, f"got {v}")
     check("3 calorie entries preserved", conn.execute(
         "SELECT COUNT(*) FROM calorie_entries").fetchone()[0] == 3)
     check("1,599 kcal preserved", conn.execute(
@@ -168,7 +168,7 @@ def main():
         [sys.executable, os.path.join(REPO, "migrations", "migrate.py"),
          "--db", DB], capture_output=True, text=True)
     check("migration re-run is a clean no-op",
-          r.returncode == 0 and "Already at user_version 10" in r.stdout,
+          r.returncode == 0 and "Already at user_version 11" in r.stdout,
           r.stdout[-200:])
 
     # -- 2. start the app + login ------------------------------------

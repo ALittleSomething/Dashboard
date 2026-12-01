@@ -23,6 +23,11 @@
             <select id="ar-category" name="category">
               {% for c in tx_categories %}<option>{{ c }}</option>{% endfor %}
             </select></div>
+          <div class="field"><label for="ar-shop">Shop</label>
+            <select id="ar-shop" name="shop_id">
+              <option value="">No shop</option>
+              {% for s in shops_list %}<option value="{{ s['id'] }}">{{ s['name'] }}</option>{% endfor %}
+            </select></div>
           <div class="field"><label for="ar-account">Paid from</label>
             <select id="ar-account" name="account_id">
               <option value="">Paid from…</option>

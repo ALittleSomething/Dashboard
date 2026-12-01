@@ -16,7 +16,10 @@ from .seeds import (
     AGENT_SEED,
     BUDGET_SEED,
     BUDGET_SETTINGS,
+    CATEGORY_SEED,
     DROPPED_SETTINGS,
+    SHOP_SEED,
+    WASTE_REASON_SEED,
     WORK_SEED,
 )
 
@@ -74,14 +77,15 @@ def init_db():
         # seed the work days if missing (never overwrites live rows) and
         # link covered days to their finance rows by booking ref.
         # A DB without the v5 tables (pre-migration) just skips this.
+        # v11: no weekday column (it is the date, spelled out).
         try:
             for work_date, weekday, status, ref, notes in WORK_SEED:
                 conn.execute(
                     "INSERT OR IGNORE INTO work_days "
-                    "(work_date, weekday, start_time, end_time, break_minutes, "
+                    "(work_date, start_time, end_time, break_minutes, "
                     " work_minutes, transport_status, ticket_ref, notes) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (work_date, weekday, "09:00", "17:30", 60, 450,
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (work_date, "09:00", "17:30", 60, 450,
                      status, ref, notes))
             conn.execute(
                 "UPDATE work_days SET purchase_id = ("
@@ -102,11 +106,29 @@ def init_db():
         # seed the accounts + daily budgets if missing (never overwrites
         # live rows — a balance may already have moved since seeding).
         # A DB without the v6 tables (pre-migration) just skips this.
+        # v11: accounts carry opening_balance (= the seeded balance)
+        # + opened_at; budgets carry no categories/period columns —
+        # the category links live in budget_categories (written from
+        # BUDGET_SEED below, resolved against the seeded categories).
         try:
+            for name, kind, notes in SHOP_SEED:
+                conn.execute(
+                    "INSERT OR IGNORE INTO shops (name, kind, notes) "
+                    "VALUES (?,?,?)", (name, kind, notes))
+            for name, kind, colour in CATEGORY_SEED:
+                conn.execute(
+                    "INSERT OR IGNORE INTO categories (name, kind, colour) "
+                    "VALUES (?,?,?)", (name, kind, colour))
+            for (label,) in WASTE_REASON_SEED:
+                conn.execute(
+                    "INSERT OR IGNORE INTO waste_reasons (label) "
+                    "VALUES (?)", (label,))
             for name, type_, balance, notes in ACCOUNT_SEED:
                 conn.execute(
-                    "INSERT OR IGNORE INTO accounts (name, type, balance, notes) "
-                    "VALUES (?,?,?,?)", (name, type_, balance, notes))
+                    "INSERT OR IGNORE INTO accounts "
+                    "(name, type, balance, opening_balance, opened_at, "
+                    " notes) VALUES (?,?,?,?,?,?)",
+                    (name, type_, balance, balance, "2026-11-30", notes))
             for name, categories, daily, pot, rollover, start, end, notes \
                     in BUDGET_SEED:
                 pot_id = None
@@ -123,11 +145,28 @@ def init_db():
                     roll_id = row[0] if row else None
                 conn.execute(
                     "INSERT OR IGNORE INTO budgets "
-                    "(name, categories, daily_target, pot_account_id, "
-                    " rollover_account_id, period_start, period_end, notes) "
-                    "VALUES (?,?,?,?,?,?,?,?)",
-                    (name, categories, daily, pot_id, roll_id, start, end,
-                     notes))
+                    "(name, daily_target, pot_account_id, "
+                    " rollover_account_id, notes, created_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    # created_at is the true creation date (30 Nov —
+                    # the first period's start), not the seed run
+                    # date: the rollover floor in _rollover_due must
+                    # not shift when the seed runs on a later day.
+                    (name, daily, pot_id, roll_id, notes, start))
+                budget_row = conn.execute(
+                    "SELECT id FROM budgets WHERE name = ?",
+                    (name,)).fetchone()
+                if budget_row:
+                    for cat_name in categories.split(","):
+                        cat = conn.execute(
+                            "SELECT id FROM categories "
+                            "WHERE kind = 'transaction' AND name = ?",
+                            (cat_name.strip(),)).fetchone()
+                        if cat:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO budget_categories "
+                                "(budget_id, category_id) VALUES (?, ?)",
+                                (budget_row[0], cat[0]))
             for key, value in BUDGET_SETTINGS:
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",

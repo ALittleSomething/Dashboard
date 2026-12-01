@@ -83,9 +83,32 @@ def build_v4_db(path):
     """A v4-shaped DB: full v5 schema.sql minus the work tables,
     user_version 4, plus rows mirroring the live DB (2 calorie entries,
     7 transactions incl. the 6 December tickets, 1 grocery item,
-    5 agents)."""
+    5 agents).
+
+    The v11 schema.sql no longer has the columns/tables a v4 DB had
+    (transactions.category / account, grocery_items), so they are
+    re-created here first — the builder models the OLD shape, and
+    migration 011 then backfills and drops them again."""
     conn = sqlite3.connect(path)
     conn.executescript(open(os.path.join(REPO, "schema.sql")).read())
+    for table, col, ddl in (
+            ("transactions", "category", "TEXT"),
+            ("transactions", "account", "TEXT")):
+        cols = {r[1] for r in conn.execute(
+            f"PRAGMA table_info({table})")}
+        if col not in cols:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS grocery_items ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " name TEXT NOT NULL, quantity REAL, unit TEXT,"
+        " purchase_id INTEGER REFERENCES transactions(id)"
+        " ON DELETE SET NULL,"
+        " store TEXT, price REAL, expiry_date TEXT, pack_date TEXT,"
+        " storage TEXT, status TEXT NOT NULL DEFAULT 'fresh',"
+        " notes TEXT,"
+        " created_at TEXT NOT NULL DEFAULT (datetime('now')) )")
     for table in ("work_days", "payslips"):
         conn.execute(f"DROP TABLE {table}")
     conn.execute("PRAGMA user_version=4")
@@ -143,12 +166,21 @@ def main():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 10 after migration", v == 10, f"got {v}")
+    check("DB is user_version 11 after migration", v == 11, f"got {v}")
     after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-             for t in ("calorie_entries", "transactions",
-                       "grocery_items", "agents")}
-    check("existing rows preserved by migration", before == after,
+             for t in ("calorie_entries", "transactions", "agents")}
+    check("existing rows preserved by migration",
+          all(before[t] == after[t] for t in after),
           f"{before} -> {after}")
+    # grocery_items is replaced by products + batches in 011.
+    check("grocery row migrated to product 1 + batch 1, table dropped",
+          conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE"
+                       " type='table' AND name='grocery_items'"
+                       ).fetchone()[0] == 0
+          and conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+          == 1
+          and conn.execute("SELECT COUNT(*) FROM grocery_batches"
+                           ).fetchone()[0] == 1)
     n_days = conn.execute("SELECT COUNT(*) FROM work_days").fetchone()[0]
     check("10 work days seeded", n_days == 10, f"got {n_days}")
     n_slips = conn.execute("SELECT COUNT(*) FROM payslips").fetchone()[0]

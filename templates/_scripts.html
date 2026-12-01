@@ -29,6 +29,8 @@
       document.getElementById('et-date').value = d.txDate || '';
       document.getElementById('et-category').value = d.category || 'Other';
       document.getElementById('et-account').value = d.accountId || '';
+      document.getElementById('et-shop').value = d.shopId || '';
+      document.getElementById('et-kind').value = d.kind || 'spend';
       document.getElementById('et-method').value = d.paymentMethod || '';
       document.getElementById('et-path').value = d.paymentPath || '';
       document.getElementById('et-reward').value = d.rewardRate || '';
@@ -112,7 +114,7 @@
       }
       if (grocs.length) {
         html += linkedSection('{{ copy.linked_groceries }}', grocs.map(function (g) {
-          return linkedBtn('groceries', g.id, g.name + (g.price != null ? ' — ' + fmtGBP(g.price) : ''));
+          return linkedBtn('groceries', g.id, g.name + (g.price_per_unit != null ? ' — ' + fmtGBP(g.price_per_unit) : ''));
         }).join(''));
       }
       if (!cals.length && !grocs.length) {
@@ -138,16 +140,23 @@
       }
     } else if (kind === 'groceries') {
       linkedTitle.textContent = d.name || 'Item';
-      linkedSub.textContent = [d.store, d.status].filter(Boolean).join(' · ');
+      linkedSub.textContent = [d.shop_name, d.status].filter(Boolean).join(' · ');
       var expiry = d.expiry_date || '';
       if (d.days_left != null && d.expiry_date) {
         expiry += d.days_left < 0 ? ' (expired ' + (-d.days_left) + 'd ago)'
           : d.days_left === 0 ? ' (expires today)'
           : ' (in ' + d.days_left + ' days)';
       }
+      var stock = '';
+      if (d.qty_remaining != null) {
+        stock = d.qty_remaining + (d.unit ? ' ' + d.unit : '') + ' of ' + d.qty_bought + ' left';
+        if (d.contents_remaining != null && d.contents_unit) {
+          stock += ' — ' + d.contents_remaining + ' of ' + d.contents_total + ' ' + d.contents_unit + ' left';
+        }
+      }
       html = kvRows([
-        ['Quantity', d.quantity != null ? d.quantity + (d.unit ? ' ' + d.unit : '') : ''],
-        ['Price', d.price != null ? fmtGBP(d.price) : ''],
+        ['Stock', stock],
+        ['Price', d.price_per_unit != null ? fmtGBP(d.price_per_unit) : ''],
         ['Expiry', expiry],
         ['Storage', d.storage || ''],
         ['Notes', d.notes || '']
@@ -272,6 +281,7 @@
   }
   bindSearch('cal-search', '.day-entry');
   bindSearch('groc-search', '.groc-row');
+  bindSearch('food-search', '.food-row');
   // Upload form — posts FormData to /api/uploads (session cookie auth)
   var upForm = document.getElementById('upload-form');
   if (upForm) {
@@ -312,6 +322,254 @@
       if (search && search.value) search.dispatchEvent(new Event('input'));
     });
   });
+  // ---- v11: "Use some" preview (B16/B5) ----
+  // Shows the resulting remaining BEFORE confirming ("13 eggs left")
+  // and a plain error when qty > remaining — never a silent clamp.
+  document.querySelectorAll('.use-form').forEach(function (form) {
+    var qtyInput = form.querySelector('.use-qty');
+    var unitSelect = form.querySelector('.use-unit');
+    var preview = form.querySelector('.use-preview');
+    var error = form.querySelector('.use-error');
+    var submit = form.querySelector('button[type="submit"]');
+    if (!qtyInput || !preview) return;
+    function updateUse() {
+      var qty = parseFloat(qtyInput.value);
+      if (isNaN(qty) || qty <= 0) {
+        preview.textContent = ''; error.textContent = '';
+        if (submit) submit.disabled = false;
+        return;
+      }
+      var unit = unitSelect ? unitSelect.value : form.dataset.unit;
+      var remPacks = parseFloat(form.dataset.remainingPacks);
+      var remContents = form.dataset.remainingContents !== ''
+        ? parseFloat(form.dataset.remainingContents) : null;
+      var contentsTotal = form.dataset.contentsTotal !== ''
+        ? parseFloat(form.dataset.contentsTotal) : null;
+      var contentsUnit = form.dataset.contentsUnit || '';
+      var packUnit = form.dataset.unit || '';
+      if (unit === 'contents' && remContents != null) {
+        if (qty > remContents) {
+          error.textContent = 'Only ' + remContents + ' ' + contentsUnit + ' left — enter ' + remContents + ' or less.';
+          preview.textContent = '';
+          if (submit) submit.disabled = true;
+        } else {
+          error.textContent = '';
+          preview.textContent = Math.round((remContents - qty) * 100) / 100 + ' ' + contentsUnit + ' left';
+          if (submit) submit.disabled = false;
+        }
+      } else {
+        if (qty > remPacks) {
+          error.textContent = 'Only ' + remPacks + ' ' + packUnit + ' left — enter ' + remPacks + ' or less.';
+          preview.textContent = '';
+          if (submit) submit.disabled = true;
+        } else {
+          error.textContent = '';
+          var left = Math.round((remPacks - qty) * 100) / 100;
+          preview.textContent = left + ' ' + packUnit + ' left';
+          if (remContents != null && contentsTotal) {
+            preview.textContent += ' · about ' + Math.round(remContents * left / remPacks) + ' ' + contentsUnit + ' left';
+          }
+          if (submit) submit.disabled = false;
+        }
+      }
+    }
+    qtyInput.addEventListener('input', updateUse);
+    if (unitSelect) unitSelect.addEventListener('change', updateUse);
+  });
+  // ---- v11: past-expiry warning on the add-grocery form (B22) ----
+  var gExpiry = document.getElementById('g-expiry');
+  var gExpiryWarn = document.getElementById('g-expiry-warn');
+  if (gExpiry && gExpiryWarn) {
+    gExpiry.addEventListener('change', function () {
+      var today = new Date(); today.setHours(0, 0, 0, 0);
+      var d = new Date(gExpiry.value + 'T00:00:00');
+      gExpiryWarn.hidden = !(gExpiry.value && d < today);
+    });
+  }
+  // ---- v11: calorie entry starting points + qty recompute (B21) ----
+  var entryForm = document.getElementById('entry-form');
+  function setEntryField(id, v) {
+    var el = document.getElementById(id);
+    if (el && v != null && v !== '') el.value = v;
+  }
+  function fillEntryFrom(source) {
+    if (!entryForm) return;
+    // source: {item, brand, outlet, size_portion, kcal, protein_g,
+    // carbs_g, sugars_g, fat_g, saturated_fat_g, fibre_g, sodium_mg,
+    // allergens, price_listed, data_confidence, nutrition_source,
+    // perServing: {...}|null, link: {food_id|config_id|recipe_id}}
+    setEntryField('f-item', source.item);
+    setEntryField('f-brand', source.brand);
+    setEntryField('f-outlet', source.outlet);
+    setEntryField('f-size', source.size_portion);
+    setEntryField('f-kcal', source.kcal);
+    setEntryField('f-protein', source.protein_g);
+    setEntryField('f-carbs', source.carbs_g);
+    setEntryField('f-sugars', source.sugars_g);
+    setEntryField('f-fat', source.fat_g);
+    setEntryField('f-satfat', source.saturated_fat_g);
+    setEntryField('f-fibre', source.fibre_g);
+    setEntryField('f-sodium', source.sodium_mg);
+    setEntryField('f-allergens', source.allergens);
+    setEntryField('f-price', source.price_listed);
+    setEntryField('f-confidence', source.data_confidence);
+    setEntryField('f-source', source.nutrition_source);
+    setEntryField('f-food-id', source.link && source.link.food_id);
+    setEntryField('f-config-id', source.link && source.link.config_id);
+    setEntryField('f-recipe-id', source.link && source.link.recipe_id);
+    if (!document.getElementById('f-food-id').value) document.getElementById('f-food-id').value = '';
+    if (!document.getElementById('f-config-id').value) document.getElementById('f-config-id').value = '';
+    if (!document.getElementById('f-recipe-id').value) document.getElementById('f-recipe-id').value = '';
+    var qtyEl = document.getElementById('f-qty');
+    if (qtyEl && source.qty != null) qtyEl.value = source.qty;
+    entryForm.dataset.perServing = source.perServing ? JSON.stringify(source.perServing) : '';
+    entryForm.dataset.manualMacros = '';
+    checkKcalWarn();
+  }
+  function apiGet(url, note) {
+    return fetch(url, { credentials: 'same-origin' }).then(function (r) {
+      if (!r.ok) throw new Error('not found');
+      return r.json();
+    });
+  }
+  function fillFromConfig(id) {
+    apiGet('/api/configs/' + id).then(function (c) {
+      var base = { kcal: c.kcal, protein_g: c.protein_g, carbs_g: c.carbs_g,
+        sugars_g: c.sugars_g, fat_g: c.fat_g, saturated_fat_g: c.saturated_fat_g,
+        fibre_g: c.fibre_g, sodium_mg: c.sodium_mg };
+      fillEntryFrom({
+        item: c.name, brand: c.brand, outlet: c.outlet, size_portion: c.size_portion,
+        kcal: c.kcal, protein_g: c.protein_g, carbs_g: c.carbs_g,
+        sugars_g: c.sugars_g, fat_g: c.fat_g, saturated_fat_g: c.saturated_fat_g,
+        fibre_g: c.fibre_g, sodium_mg: c.sodium_mg, allergens: c.allergens,
+        price_listed: c.price_listed, data_confidence: c.confidence,
+        nutrition_source: c.nutrition_source, qty: 1, perServing: base,
+        link: { config_id: c.id }
+      });
+    });
+  }
+  function fillFromRecipe(id) {
+    apiGet('/api/recipes/' + id).then(function (r) {
+      var base = { kcal: r.kcal_per_serving, protein_g: r.protein_per_serving,
+        carbs_g: r.carbs_per_serving, fat_g: r.fat_per_serving };
+      fillEntryFrom({
+        item: r.name, kcal: r.kcal_per_serving, protein_g: r.protein_per_serving,
+        carbs_g: r.carbs_per_serving, fat_g: r.fat_per_serving,
+        data_confidence: r.confidence, nutrition_source: r.estimation_note,
+        qty: 1, perServing: base, link: { recipe_id: r.id }
+      });
+    });
+  }
+  function fillFromFood(id) {
+    apiGet('/api/foods/' + id).then(function (f) {
+      var perServing = null;
+      var base = {};
+      if (f.kcal_per_serving != null) {
+        perServing = { kcal: f.kcal_per_serving, protein_g: f.protein_per_serving,
+          carbs_g: f.carbs_per_serving, sugars_g: f.sugars_per_serving,
+          fat_g: f.fat_per_serving, saturated_fat_g: f.saturated_fat_per_serving,
+          fibre_g: f.fibre_per_serving, sodium_mg: f.sodium_per_serving };
+        base = perServing;
+      }
+      fillEntryFrom({
+        item: f.name, brand: f.brand, kcal: f.kcal_per_serving != null ? f.kcal_per_serving : f.kcal_per_100g,
+        protein_g: f.protein_per_serving != null ? f.protein_per_serving : f.protein_per_100g,
+        carbs_g: f.carbs_per_serving != null ? f.carbs_per_serving : f.carbs_per_100g,
+        sugars_g: f.sugars_per_serving != null ? f.sugars_per_serving : f.sugars_per_100g,
+        fat_g: f.fat_per_serving != null ? f.fat_per_serving : f.fat_per_100g,
+        saturated_fat_g: f.saturated_fat_per_serving != null ? f.saturated_fat_per_serving : f.saturated_fat_per_100g,
+        fibre_g: f.fibre_per_serving != null ? f.fibre_per_serving : f.fibre_per_100g,
+        sodium_mg: f.sodium_per_serving != null ? f.sodium_per_serving : f.sodium_per_100g,
+        allergens: f.allergens, qty: 1, perServing: perServing,
+        link: { food_id: f.id }
+      });
+    });
+  }
+  var pickNote = document.getElementById('pick-note');
+  function note(msg) { if (pickNote) pickNote.textContent = msg || ''; }
+  var pickConfig = document.getElementById('pick-config');
+  if (pickConfig) pickConfig.addEventListener('change', function () {
+    if (pickConfig.value) { fillFromConfig(pickConfig.value); note('Filled from saved config — add the time eaten and anything different today.'); }
+  });
+  var pickRecipe = document.getElementById('pick-recipe');
+  if (pickRecipe) pickRecipe.addEventListener('change', function () {
+    if (pickRecipe.value) { fillFromRecipe(pickRecipe.value); note('Filled from recipe — add the time eaten and anything different today.'); }
+  });
+  var pickFood = document.getElementById('pick-food');
+  if (pickFood) pickFood.addEventListener('change', function () {
+    if (pickFood.value) { fillFromFood(pickFood.value); note('Filled from food — add the time eaten and anything different today.'); }
+  });
+  var pickBarcodeBtn = document.getElementById('pick-barcode-btn');
+  if (pickBarcodeBtn) pickBarcodeBtn.addEventListener('click', function () {
+    var code = (document.getElementById('pick-barcode') || {}).value || '';
+    code = code.trim();
+    if (!code) { note('Type or scan a barcode first.'); return; }
+    note('Looking up barcode…');
+    fetch('/api/foods/lookup-barcode', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ barcode: code })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok || !res.j.food) { note('No food found for that barcode — add it by hand.'); return; }
+        fillFromFood(res.j.food.id);
+        note('Filled from barcode — add the time eaten and anything different today.');
+      })
+      .catch(function () { note('Barcode lookup failed — add it by hand.'); });
+  });
+  // Tab chips (one-tap starting points) open the entry modal and fill it.
+  document.querySelectorAll('[data-start-config]').forEach(function (b) {
+    b.addEventListener('click', function () { openModal('modal-add-entry'); fillFromConfig(b.dataset.startConfig); });
+  });
+  document.querySelectorAll('[data-start-recipe]').forEach(function (b) {
+    b.addEventListener('click', function () { openModal('modal-add-entry'); fillFromRecipe(b.dataset.startRecipe); });
+  });
+  document.querySelectorAll('[data-start-food]').forEach(function (b) {
+    b.addEventListener('click', function () { openModal('modal-add-entry'); fillFromFood(b.dataset.startFood); });
+  });
+  // Qty recompute (B21): when qty changes, rescale the per-serving
+  // numbers; warn when the kcal shown differs from per-serving × qty.
+  var qtyEl = document.getElementById('f-qty');
+  var kcalWarn = document.getElementById('entry-kcal-warn');
+  function checkKcalWarn() {
+    if (!entryForm || !kcalWarn) return;
+    var base = entryForm.dataset.perServing ? JSON.parse(entryForm.dataset.perServing) : null;
+    if (!base || base.kcal == null) { kcalWarn.hidden = true; return; }
+    var qty = parseFloat((qtyEl || {}).value) || 1;
+    var kcalEl = document.getElementById('f-kcal');
+    var shown = kcalEl && kcalEl.value !== '' ? parseFloat(kcalEl.value) : null;
+    var expected = base.kcal * qty;
+    if (shown != null && Math.abs(shown - expected) > 0.5) {
+      kcalWarn.textContent = 'Kcal (' + shown + ') differs from per-serving × qty (' + expected + '). Check which is right before saving.';
+      kcalWarn.hidden = false;
+    } else {
+      kcalWarn.hidden = true;
+    }
+  }
+  if (qtyEl && entryForm) {
+    qtyEl.addEventListener('input', function () {
+      var base = entryForm.dataset.perServing ? JSON.parse(entryForm.dataset.perServing) : null;
+      var qty = parseFloat(qtyEl.value);
+      if (base && !isNaN(qty) && qty > 0 && entryForm.dataset.manualMacros !== '1') {
+        ['protein_g', 'carbs_g', 'sugars_g', 'fat_g', 'saturated_fat_g', 'fibre_g', 'sodium_mg'].forEach(function (k) {
+          var map = { protein_g: 'f-protein', carbs_g: 'f-carbs', sugars_g: 'f-sugars',
+            fat_g: 'f-fat', saturated_fat_g: 'f-satfat', fibre_g: 'f-fibre', sodium_mg: 'f-sodium' };
+          var el = document.getElementById(map[k]);
+          if (el && base[k] != null) el.value = Math.round(base[k] * qty * 10) / 10;
+        });
+        var kcalEl = document.getElementById('f-kcal');
+        if (kcalEl && base.kcal != null) kcalEl.value = Math.round(base.kcal * qty);
+      }
+      checkKcalWarn();
+    });
+    ['f-kcal', 'f-protein', 'f-carbs', 'f-sugars', 'f-fat', 'f-satfat', 'f-fibre', 'f-sodium'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.addEventListener('input', function () {
+        if (id !== 'f-kcal') entryForm.dataset.manualMacros = '1';
+        checkKcalWarn();
+      });
+    });
+  }
   // ---- Agents hub — HTMX live poller (roadmap item 6) ----
   // The hub content (#hub-live in tabs/_hub_live.html) polls itself:
   // hx-get="/hub-fragment" hx-trigger="every 10s" hx-swap="outerHTML".
@@ -439,7 +697,8 @@
   // Spending area chart (Overview) + category donut (Finance), both
   // from data already on the page — never invented. Tick/grid colours
   // follow the light/dark tokens, so they re-tint on theme toggle.
-  var spendChart = null, catChart = null, calChart = null, macroChart = null;
+  var spendChart = null, catChart = null, calChart = null, macroChart = null,
+      askChart = null, monthlyShopChart = null;
   function cssVar(name) {
     return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   }
@@ -605,14 +864,67 @@
         }]
       });
     }
+    // Monthly — spend by shop (bar).
+    var mShopEl = document.getElementById('monthly-shop-chart');
+    var mShopDataEl = document.getElementById('monthly-shop-data');
+    if (mShopEl && mShopDataEl) {
+      var ms = JSON.parse(mShopDataEl.textContent);
+      monthlyShopChart = new Chart(mShopEl.getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: ms.labels,
+          datasets: [{ data: ms.values, backgroundColor: '#2dd4bf', borderRadius: 6 }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: function (t) { return ' £' + Number(t.parsed.y).toFixed(2); } } }
+          },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: c.tick } },
+            y: { beginAtZero: true, grid: { color: c.grid }, ticks: { color: c.tick, callback: function (v) { return '£' + v; } } }
+          }
+        }
+      });
+    }
+    // Ask-for-a-view result chart (bar), rendered from the server's
+    // component-picked data — only present after a question is asked.
+    var askEl = document.getElementById('ask-chart');
+    var askDataEl = document.getElementById('ask-chart-data');
+    if (askEl && askDataEl) {
+      var ad = JSON.parse(askDataEl.textContent);
+      askChart = new Chart(askEl.getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: ad.labels,
+          datasets: [{ data: ad.values, backgroundColor: '#8b5cf6', borderRadius: 6 }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: function (t) { return ' ' + Number(t.parsed.y).toLocaleString(); } } }
+          },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: c.tick } },
+            y: { beginAtZero: true, grid: { color: c.grid }, ticks: { color: c.tick } }
+          }
+        }
+      });
+    }
   }
   function refreshChartTheme() {
     if (typeof Chart === 'undefined') return;
     var c = chartColours();
     Chart.defaults.color = c.tick;
-    [spendChart, catChart, calChart, macroChart].forEach(function (ch) {
+    [spendChart, catChart, calChart, macroChart, askChart, monthlyShopChart].forEach(function (ch) {
       if (!ch) return;
       if (ch.config.type === 'line') {
+        ch.options.scales.x.ticks.color = c.tick;
+        ch.options.scales.y.ticks.color = c.tick;
+        ch.options.scales.y.grid.color = c.grid;
+      } else if (ch.config.type === 'bar') {
         ch.options.scales.x.ticks.color = c.tick;
         ch.options.scales.y.ticks.color = c.tick;
         ch.options.scales.y.grid.color = c.grid;

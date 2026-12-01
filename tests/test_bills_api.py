@@ -78,9 +78,27 @@ def build_v7_db(path):
     delete endpoints need (account, transaction, calorie entry, work
     day, budget, transfer). The full live shape is mirrored where
     migrate.py asserts it (5 agents, 10 work days, 10 accounts,
-    2 budgets, 0 payslips — the payslip is added after migrating)."""
+    2 budgets, 0 payslips — the payslip is added after migrating).
+
+    The v11 schema.sql no longer has the columns a v7 DB had
+    (transactions.category / account, work_days.weekday,
+    budgets.categories / period_start / period_end), so they are
+    re-added here first — the builder models the OLD shape, and
+    migration 011 then backfills and drops them again."""
     conn = sqlite3.connect(path)
     conn.executescript(open(os.path.join(REPO, "schema.sql")).read())
+    for table, col, ddl in (
+            ("transactions", "category", "TEXT"),
+            ("transactions", "account", "TEXT"),
+            ("work_days", "weekday", "TEXT"),
+            ("budgets", "categories", "TEXT"),
+            ("budgets", "period_start", "TEXT"),
+            ("budgets", "period_end", "TEXT")):
+        cols = {r[1] for r in conn.execute(
+            f"PRAGMA table_info({table})")}
+        if col not in cols:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
     try:
         conn.execute("ALTER TABLE bills DROP COLUMN payment_method")
     except sqlite3.Error:
@@ -200,7 +218,7 @@ def main():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 10 after migration", v == 10, f"got {v}")
+    check("DB is user_version 11 after migration", v == 11, f"got {v}")
     after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
              for t in before}
     check("existing rows preserved by migration", before == after,
@@ -229,9 +247,9 @@ def main():
          "--db", DB], capture_output=True, text=True)
     check("second migrate.py run exits 0 (no-op)", r.returncode == 0,
           (r.stderr + r.stdout)[-300:])
-    check("second run keeps user_version 10",
+    check("second run keeps user_version 11",
           sqlite3.connect(DB).execute(
-              "PRAGMA user_version").fetchone()[0] == 10)
+              "PRAGMA user_version").fetchone()[0] == 11)
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     bills2 = {r["name"]: r["payment_method"] for r in

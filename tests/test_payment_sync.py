@@ -310,6 +310,126 @@ class TestDecideActions(unittest.TestCase):
         self.assertEqual(ACCOUNT_ALIASES["hsbc"], "HSBC Advance")
 
 
+class TestShopAndCategoryResolve(unittest.TestCase):
+    """Shop + category resolution through the API (audit C2/B20).
+
+    NOTE on scope: the hand-kept map in payment_parsers is
+    ACCOUNT_ALIASES — account labels ("zilch") -> dashboard accounts
+    ("Revolut Main"). It is NOT a merchant->shop map (no such map
+    ever existed in code: shop matching was never code-side), and the
+    shop_aliases table does not replace it — there is no API that
+    resolves account labels. So ACCOUNT_ALIASES stays, and merchant
+    matching resolves through GET /api/shops/resolve instead.
+    """
+
+    def test_resolve_category_id_exact_name(self):
+        from gmail_payment_sync import resolve_category_id
+        cats = [{"id": 4, "name": "Groceries", "kind": "transaction"},
+                {"id": 1, "name": "Transport", "kind": "transaction"},
+                {"id": 9, "name": "Groceries", "kind": "grocery"}]
+        self.assertEqual(
+            resolve_category_id({"category": "Transport"}, cats), 1)
+        self.assertEqual(
+            resolve_category_id({"category": "groceries"}, cats), 4)
+        # the grocery-kind row with the same name is not a transaction
+        # category — the transaction-kind row wins
+        self.assertEqual(
+            resolve_category_id({"category": "Groceries"}, cats), 4)
+
+    def test_resolve_category_id_no_match_or_no_list(self):
+        from gmail_payment_sync import resolve_category_id
+        cats = [{"id": 4, "name": "Groceries", "kind": "transaction"}]
+        self.assertIsNone(
+            resolve_category_id({"category": "Mystery"}, cats))
+        self.assertIsNone(resolve_category_id({"category": "Groceries"},
+                                              None))
+        self.assertIsNone(resolve_category_id({"category": "Groceries"},
+                                              []))
+        self.assertIsNone(resolve_category_id({"category": None}, cats))
+
+    def test_resolve_shop_id_match(self):
+        from gmail_payment_sync import resolve_shop_id
+
+        class API:
+            def resolve_shop(self, merchant):
+                return {"shop_id": 1, "match": "alias_exact",
+                        "suggestion": None}
+
+        self.assertEqual(resolve_shop_id(API(), "TESCO STORES 1234"),
+                         (1, False))
+
+    def test_resolve_shop_id_no_match_is_not_a_failure(self):
+        from gmail_payment_sync import resolve_shop_id
+
+        class API:
+            def resolve_shop(self, merchant):
+                return {"shop_id": None, "match": None,
+                        "suggestion": "Tesco"}
+
+        # No match: shop stays NULL, and api_failed is False — the
+        # sync posts without shop_id, it does not invent one.
+        self.assertEqual(resolve_shop_id(API(), "New Shop"), (None, False))
+
+    def test_resolve_shop_id_api_failure_is_flagged(self):
+        from gmail_payment_sync import resolve_shop_id
+
+        class API:
+            def resolve_shop(self, merchant):
+                return None  # API unreachable
+
+        self.assertEqual(resolve_shop_id(API(), "Tesco"), (None, True))
+
+        class RaisingAPI:
+            def resolve_shop(self, merchant):
+                raise RuntimeError("ssh to VPS failed")
+
+        self.assertEqual(resolve_shop_id(RaisingAPI(), "Tesco"),
+                         (None, True))
+
+    def test_post_transaction_carries_shop_and_category_ids(self):
+        import gmail_payment_sync as gsync
+
+        class API(gsync.DashboardAPI):
+            def __init__(self):
+                self.calls = []
+
+            def call(self, method, path, payload=None):
+                self.calls.append((method, path, payload))
+                return {"id": 99}
+
+        api = API()
+        api.post_transaction(
+            {"merchant": "Tesco", "amount": 2.10, "tx_date": "2026-12-01",
+             "category": "Groceries", "account": None, "note": "n"},
+            account_id=1, shop_id=1, category_id=4)
+        method, path, payload = api.calls[0]
+        self.assertEqual((method, path), ("POST", "/api/transactions"))
+        self.assertEqual(payload["shop_id"], 1)
+        self.assertEqual(payload["category_id"], 4)
+        self.assertEqual(payload["account_id"], 1)
+
+    def test_post_transaction_omits_unresolved_ids(self):
+        import gmail_payment_sync as gsync
+
+        class API(gsync.DashboardAPI):
+            def __init__(self):
+                self.calls = []
+
+            def call(self, method, path, payload=None):
+                self.calls.append((method, path, payload))
+                return {"id": 99}
+
+        api = API()
+        api.post_transaction(
+            {"merchant": "New Shop", "amount": 2.10,
+             "tx_date": "2026-12-01", "category": "Groceries",
+             "account": None, "note": "n"},
+            account_id=1)
+        payload = api.calls[0][2]
+        self.assertNotIn("shop_id", payload)
+        self.assertNotIn("category_id", payload)
+
+
 class TestSmsSynthetic(unittest.TestCase):
     def test_synthetic_sms_parses_but_low_confidence(self):
         # SYNTHETIC: proves the code path only. No real bank SMS seen.

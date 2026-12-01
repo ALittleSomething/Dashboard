@@ -1,0 +1,140 @@
+  <!-- ================= MONTHLY ================= -->
+  <section id="tab-monthly" class="tab-panel {{ 'active' if tab == 'monthly' else '' }}">
+    <div class="sec-head"><h2>{{ icon('calendar', 17) }} {{ copy.monthly_title }}</h2>
+      <span class="sec-actions"><span class="hint">{{ copy.monthly_hint }}</span></span></div>
+
+    <form method="get" action="/dashboard" class="inline-form" style="margin-bottom:14px">
+      <input type="hidden" name="tab" value="monthly">
+      <label for="m-month" style="font-size:13px;color:var(--muted)">Month</label>
+      <input id="m-month" type="month" name="month" value="{{ monthly['month'] if monthly else work_month }}">
+      <button class="btn sm" type="submit">Show month</button>
+    </form>
+
+    {% if monthly %}
+    {% set _m = monthly['money'] %}
+    {% set _f = monthly['food'] %}
+    {% set _g = monthly['groceries'] %}
+    {% set _w = monthly['work'] %}
+    <div class="sec-head"><h2>{{ icon('wallet', 17) }} {{ copy.monthly_money }} — {{ monthly['month'] }}</h2></div>
+    <div class="kpi-grid">
+      <div class="card hoverable grad">
+        <div class="ic-chip">{{ icon('wallet', 19) }}</div>
+        <div class="big num">{{ fmt_money(_m['total']) }}</div>
+        <div class="label">Spent net ({{ _m['count'] }} transactions)</div>
+        <div class="sub">{{ copy.monthly_gross_net.format(gross=fmt_money(_m['gross']), refunds=fmt_money(_m['refunds']), net=fmt_money(_m['total'])) }}</div>
+      </div>
+      <div class="card hoverable">
+        <div class="ic-chip {{ 'red' if _g['waste_value'] or _g['waste_no_price_count'] else 'green' }}">{{ icon('trash', 19) }}</div>
+        <div class="big num">{{ _g['waste_display'] }}</div>
+        <div class="label">Waste value</div>
+        <div class="sub">{{ _g['expired'] + _g['wasted'] }} wasted / expired events</div>
+      </div>
+    </div>
+    <div class="ov-money-grid" style="margin-top:14px">
+      <div class="card chart-card">
+        <h3>Spend by shop</h3>
+        <div class="chart-sub">From transactions, grouped by shop</div>
+        {% if _m['spend_per_shop'] %}
+        <div class="chart-box" style="height:220px"><canvas id="monthly-shop-chart"></canvas></div>
+        <script type="application/json" id="monthly-shop-data">{{ {'labels': _m['spend_per_shop'] | map(attribute='shop') | list, 'values': _m['spend_per_shop'] | map(attribute='total') | list} | tojson }}</script>
+        <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
+          <tr><th>Shop</th><th class="num">Transactions</th><th class="num">Total</th></tr>
+          {% for r in _m['spend_per_shop'] %}
+          <tr><td>{% if r['shop_id'] %}<a class="link-btn" href="/library/shops/{{ r['shop_id'] }}">{{ r['shop'] }}</a>{% else %}{{ r['shop'] }}{% endif %}</td><td class="num">{{ r['n'] }}</td><td class="num">{{ fmt_money(r['total']) }}</td></tr>
+          {% endfor %}
+        </table></div>
+        {% else %}<p class="empty">{{ copy.transactions_empty }}</p>{% endif %}
+      </div>
+      <div class="card chart-card">
+        <h3>Spend by category</h3>
+        <div class="chart-sub">From transactions, grouped by category</div>
+        {% if _m['spend_per_category'] %}
+        <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
+          <tr><th>Category</th><th class="num">Transactions</th><th class="num">Total</th></tr>
+          {% for r in _m['spend_per_category'] %}
+          <tr><td>{% if r['category_id'] %}<a class="link-btn" href="/library/categories/{{ r['category_id'] }}">{{ r['category'] }}</a>{% else %}{{ r['category'] }}{% endif %}</td><td class="num">{{ r['n'] }}</td><td class="num">{{ fmt_money(r['total']) }}</td></tr>
+          {% endfor %}
+        </table></div>
+        {% else %}<p class="empty">{{ copy.transactions_empty }}</p>{% endif %}
+        {% if _m['budgets'] %}
+        <h3 style="margin-top:14px">Spend vs budget</h3>
+        <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
+          <tr><th>Budget</th><th class="num">Spent</th><th class="num">Target</th><th class="num">Left</th></tr>
+          {% for b in _m['budgets'] %}
+          <tr><td>{{ b['name'] }}</td><td class="num">{{ fmt_money(b['spent']) }}</td><td class="num">{{ fmt_money(b['target_for_month']) if b['target_for_month'] is not none else '—' }}</td><td class="num">{{ fmt_money(b['remaining']) if b['remaining'] is not none else '—' }}</td></tr>
+          {% endfor %}
+        </table></div>
+        <p class="muted" style="font-size:13px">{{ _m['budget_note'] }}</p>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('flame', 17) }} {{ copy.monthly_food }} — {{ monthly['month'] }}</h2></div>
+    <div class="kpi-grid">
+      <div class="card hoverable grad">
+        <div class="ic-chip">{{ icon('flame', 19) }}</div>
+        <div class="big num">{{ fmt_num(_f['total_kcal']) }} kcal</div>
+        <div class="label">Total · {{ _f['days_logged'] }} logged days</div>
+        <div class="sub">Average {{ fmt_num(_f['avg_kcal_per_logged_day']) }} kcal per logged day{% if _f['missing_kcal_entries'] %} · {{ copy.cal_missing_kcal.format(n=_f['missing_kcal_entries'], entries='entries' if _f['missing_kcal_entries'] != 1 else 'entry') }}{% endif %}</div>
+      </div>
+      <div class="card hoverable">
+        <div class="ic-chip green">{{ icon('box', 19) }}</div>
+        <div class="big num">{{ fmt_num(_f['protein_g']) }}g / {{ fmt_num(_f['carbs_g']) }}g / {{ fmt_num(_f['fat_g']) }}g</div>
+        <div class="label">Protein / Carbs / Fat</div>
+        <div class="sub">Home-cooked {{ _f['home_cooked'] }} · Takeaway / config {{ _f['takeaway_config'] }}</div>
+      </div>
+    </div>
+    {% if _f['most_logged'] %}
+    <div class="card" style="margin-top:14px"><h3>Most logged</h3>
+      <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
+        <tr><th>Item</th><th class="num">Times</th><th class="num">kcal</th></tr>
+        {% for r in _f['most_logged'] %}
+        <tr><td>{{ r['name'] }}</td><td class="num">{{ r['n'] }}</td><td class="num">{{ fmt_num(r['kcal']) }}</td></tr>
+        {% endfor %}
+      </table></div>
+    </div>
+    {% endif %}
+
+    <div class="sec-head"><h2>{{ icon('basket', 17) }} {{ copy.monthly_groceries }} — {{ monthly['month'] }}</h2></div>
+    <div class="kpi-grid">
+      <div class="card hoverable">
+        <div class="ic-chip">{{ icon('basket', 19) }}</div>
+        <div class="big num">{{ _g['bought'] }}</div>
+        <div class="label">Batches bought</div>
+        <div class="sub">Used {{ _g['used'] }} · Expired {{ _g['expired'] }} · Wasted {{ _g['wasted'] }} · Returned {{ _g['returned'] }}</div>
+      </div>
+    </div>
+    <div class="ov-money-grid" style="margin-top:14px">
+      <div class="card chart-card"><h3>Bought by shop</h3>
+        {% if _g['bought_by_shop'] %}<div class="tbl-wrap scrollable scroll-list scroll-med"><table>
+          <tr><th>Shop</th><th class="num">Batches</th></tr>
+          {% for r in _g['bought_by_shop'] %}<tr><td>{{ r['shop'] or 'No shop' }}</td><td class="num">{{ r['n'] }}</td></tr>{% endfor %}
+        </table></div>{% else %}<p class="empty">{{ copy.groceries_empty }}</p>{% endif %}
+      </div>
+      <div class="card chart-card"><h3>Bought by category</h3>
+        {% if _g['bought_by_category'] %}<div class="tbl-wrap scrollable scroll-list scroll-med"><table>
+          <tr><th>Category</th><th class="num">Batches</th></tr>
+          {% for r in _g['bought_by_category'] %}<tr><td>{{ r['category'] or 'No category' }}</td><td class="num">{{ r['n'] }}</td></tr>{% endfor %}
+        </table></div>{% else %}<p class="empty">{{ copy.groceries_empty }}</p>{% endif %}
+      </div>
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('clock', 17) }} {{ copy.monthly_work }} — {{ monthly['month'] }}</h2></div>
+    <div class="kpi-grid">
+      <div class="card hoverable">
+        <div class="ic-chip">{{ icon('clock', 19) }}</div>
+        <div class="big num">{{ fmt_num(_w['work_hours']) }}h</div>
+        <div class="label">Work · {{ _w['days'] }} {{ 'day' if _w['days'] == 1 else 'days' }}</div>
+        <div class="sub">On site {{ fmt_num(_w['onsite_hours']) }}h · Break {{ fmt_num(_w['break_hours']) }}h</div>
+      </div>
+      <div class="card hoverable">
+        <div class="ic-chip {{ 'amber' if _w['needs_ticket'] else 'green' }}">{{ icon('receipt', 19) }}</div>
+        <div class="big num">{{ _w['needs_ticket'] | length }} {{ 'day' if (_w['needs_ticket'] | length) == 1 else 'days' }}</div>
+        <div class="label">Still need a ticket</div>
+        <div class="sub">{% if _w['payslip'] %}Payslip {{ _w['payslip']['pay_month'] }}: net {{ fmt_money(_w['payslip']['net_pay']) }}{% else %}No payslip for this month yet{% endif %}</div>
+      </div>
+    </div>
+    {% else %}
+    <p class="empty">{{ copy.overview_empty }}</p>
+    {% endif %}
+  </section>

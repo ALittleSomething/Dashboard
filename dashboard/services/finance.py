@@ -2,24 +2,30 @@
 """Money: accounts, daily budgets, transfers, transactions.
 
 Balance rules live here and nowhere else:
-- every money-out transaction (amount > 0) needs an account — the
-  account is the pot the money leaves, and the rule is enforced here
-  so no caller (API, web form, FRIDAY, sync) can post a spend that
-  moves no pot. £0 rows (e.g. promo tickets) need no account;
-- creating a transaction deducts from its account (a negative amount adds);
+- every money-moving transaction (amount != 0) needs an account —
+  the account is the pot the money leaves (or returns to, for a
+  refund), and the rule is enforced here so no caller (API, web
+  form, FRIDAY, sync) can post a spend that moves no pot. £0 rows
+  (e.g. promo tickets) need no account;
+- creating a transaction deducts from its account (a negative amount
+  adds — a refund is a negative amount with kind='refund');
 - deleting one gives the money back (routes/web.py);
 - a transfer moves money between two accounts atomically. A transfer
   is never blocked for insufficient balance — this is a spending
   tracker, not a money manager — but when it takes an account below
   zero the caller gets a warning saying so;
 - updating a transaction refunds the old deduction and applies the new one.
+
+Budgets: the period is anchor-only (salary day 28th), computed live
+from the anchor — no period is stored anywhere (audit O8, and the
+budgets.period_start/period_end columns are gone). Budget categories
+live in budget_categories, linked by category_id (audit B20).
 """
 import sqlite3
 from datetime import date, datetime, timedelta
 
-from .. import config, copy
+from .. import copy
 from ..db import account_exists, get_setting
-from ..seeds import ACCOUNT_SEED
 from ..util import as_int, num, valid_date
 
 
@@ -51,45 +57,111 @@ def anchor_period(today, anchor_day=28):
 
 
 def budget_period_for(row, today, anchor_day=28):
-    """The effective period for one budget row on a given day: the
-    row's stored period while today is inside it (the first period is
-    a stub starting 2026-11-30, not the 28th), otherwise the
-    anchor-day period containing today."""
-    try:
-        start = datetime.strptime(row["period_start"], "%Y-%m-%d").date()
-        end = datetime.strptime(row["period_end"], "%Y-%m-%d").date()
-    except (TypeError, ValueError):
-        start = end = None
-    if start and end and start <= today <= end:
-        return start, end
+    """The effective period for one budget row on a given day: always
+    the anchor-day period containing today. Periods are anchor-only —
+    no stored stub period is ever consulted (the budgets.period_start
+    / period_end columns are gone, and the first period 30 Nov–27 Dec
+    2026 is exactly the anchor period 28 Nov–27 Dec). `row` is kept
+    in the signature for callers that already hold it."""
     return anchor_period(today, anchor_day)
+
+
+def budget_category_ids(db, budget_id):
+    """The transaction-category ids one budget covers, from
+    budget_categories (audit B20 — never text)."""
+    return [r["category_id"] for r in db.execute(
+        "SELECT category_id FROM budget_categories WHERE budget_id = ? "
+        "ORDER BY category_id", (budget_id,)).fetchall()]
+
+
+def budget_category_names(db, budget_id):
+    """The names of the categories one budget covers, for display."""
+    return [r["name"] for r in db.execute(
+        "SELECT c.name FROM budget_categories bc "
+        "JOIN categories c ON c.id = bc.category_id "
+        "WHERE bc.budget_id = ? ORDER BY c.name",
+        (budget_id,)).fetchall()]
+
+
+def resolve_category_id(db, name, kind="transaction"):
+    """A category name -> id, for one kind only (audit D6: a budget
+    may only link kind='transaction', a product only 'grocery', a
+    food only 'food'). Case-insensitive. None when there is no such
+    category."""
+    if name is None:
+        return None
+    row = db.execute(
+        "SELECT id FROM categories WHERE kind = ? "
+        "AND name = ? COLLATE NOCASE", (kind, str(name).strip())).fetchone()
+    return row["id"] if row else None
+
+
+def spent_in_categories(db, category_ids, start, end):
+    """The one category-spend query (audit O5): the sum of
+    transaction amounts in these categories between start and end
+    (YYYY-MM-DD, inclusive). One query, one place — _rollover_due,
+    budget_summary and month_spend all call this, so the category_id
+    switch (audit B20) can only ever be made in one place. A refund
+    (negative amount, kind='refund') in a category reduces that
+    category's spent, because the sum includes it."""
+    if not category_ids:
+        return 0.0
+    marks = ",".join("?" for _ in category_ids)
+    row = db.execute(
+        "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
+        f"WHERE tx_date BETWEEN ? AND ? AND category_id IN ({marks})",
+        [start, end] + list(category_ids)).fetchone()
+    return row["s"]
+
+
+def month_spend(db, year_month=None):
+    """Spend for one calendar month: total (net, refunds included),
+    gross (money out only), refunds (negative amounts only) and the
+    count. Gross vs net is the honest reading of a month with a
+    return in it (audit B10)."""
+    if year_month is None:
+        year_month = datetime.now().strftime("%Y-%m")
+    row = db.execute(
+        "SELECT COALESCE(SUM(amount),0) AS total, COUNT(*) AS n, "
+        "COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END),0) "
+        "AS gross, "
+        "COALESCE(SUM(CASE WHEN amount < 0 THEN amount ELSE 0 END),0) "
+        "AS refunds FROM transactions WHERE substr(tx_date,1,7) = ?",
+        (year_month,)).fetchone()
+    return {"month": year_month, "total": row["total"], "count": row["n"],
+            "gross": row["gross"], "refunds": row["refunds"],
+            "net": row["total"]}
 
 
 def _rollover_due(db, budget, day):
     """Unspent of one budget on one day, minus what already moved.
 
     `spent` is the day's transactions in the budget's categories
-    (same sum the hero cards use). `moved` is what the rollover job
-    already transferred into the rollover account for that budget
-    on that day — a transfer for a day IS the rollover for that day,
-    so subtracting it keeps the daily hero card and any re-run of
-    the job from double-counting.
+    (same sum the hero cards use, via spent_in_categories). `moved`
+    is what the rollover job already transferred into the rollover
+    account for that day — found via transfers.rollover_day (audit
+    O4: the column is the machine fact; the note is only the human
+    label, so a manual transfer whose note happens to start with
+    "Rollover: " is never counted). Subtracting it keeps the daily
+    hero card and any re-run of the job from double-counting.
+    A budget accrues nothing before it existed: a day earlier than
+    the budget's creation date returns £0. That matters for the
+    first period — the anchor period starts 28 Nov, but the budgets
+    were created on 30 Nov, so 28–29 Nov are not unspent days to
+    roll (the pots were only funded on the 30th).
     """
-    categories = [c.strip() for c in
-                  (budget["categories"] or "").split(",") if c.strip()]
-    if not categories:
+    created = (budget["created_at"] or "")[:10]
+    if created and day < created:
         return 0.0
-    marks = ",".join("?" for _ in categories)
-    spent = db.execute(
-        "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
-        f"WHERE tx_date = ? AND category IN ({marks})",
-        [day] + categories).fetchone()["s"]
+    category_ids = budget_category_ids(db, budget["id"])
+    if not category_ids:
+        return 0.0
+    spent = spent_in_categories(db, category_ids, day, day)
     moved = 0.0
     if budget["rollover_account_id"]:
         moved = db.execute(
             "SELECT COALESCE(SUM(amount),0) AS m FROM transfers "
-            "WHERE to_account_id = ? AND transfer_date = ? "
-            "AND note LIKE 'Rollover: %'",
+            "WHERE to_account_id = ? AND rollover_day = ?",
             (budget["rollover_account_id"], day)).fetchone()["m"]
     return max(0.0, (budget["daily_target"] or 0) - spent - moved)
 
@@ -169,14 +241,17 @@ def budget_summary(db, today=None):
 
     Returns {"today", "anchor_day", "period_start", "period_end",
     "budgets": [...]} where each budget carries daily_target,
-    spent_today / spent_period (by transaction category),
+    spent_today / spent_period (by transaction category_id),
     remaining_today, remaining_period (daily_target x the days left
     in the period including today, minus what today already spent),
     days_left (full days after today until the period ends), and
     rollover_due — for completed days in the period
     (period start .. yesterday), the sum of max(0, daily_target -
     spent that day) minus what the rollover job already moved for
-    those days; None when the budget has no rollover account.
+    those days; None when the budget has no rollover account. Days
+    before the budget was created accrue nothing (see
+    _rollover_due) — so the first period's 28–29 Nov, before the
+    budgets existed on 30 Nov, never roll.
     On a DB without the v6 tables returns an empty summary instead
     of raising.
     """
@@ -193,29 +268,26 @@ def budget_summary(db, today=None):
     out = []
     for row in rows:
         start, end = budget_period_for(row, today, anchor)
-        categories = [c.strip() for c in
-                      (row["categories"] or "").split(",") if c.strip()]
+        category_ids = budget_category_ids(db, row["id"])
+        categories = budget_category_names(db, row["id"])
         daily = row["daily_target"]
         spent_today = spent_period = 0.0
         per_day = {}
-        if categories:
-            marks = ",".join("?" for _ in categories)
-            spent_today = db.execute(
-                "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
-                f"WHERE tx_date = ? AND category IN ({marks})",
-                [today.strftime("%Y-%m-%d")] + categories).fetchone()["s"]
-            spent_period = db.execute(
-                "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
-                f"WHERE tx_date BETWEEN ? AND ? AND category IN ({marks})",
-                [start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")]
-                + categories).fetchone()["s"]
+        if category_ids:
+            start_s = start.strftime("%Y-%m-%d")
+            end_s = end.strftime("%Y-%m-%d")
+            today_s = today.strftime("%Y-%m-%d")
+            spent_today = spent_in_categories(
+                db, category_ids, today_s, today_s)
+            spent_period = spent_in_categories(
+                db, category_ids, start_s, end_s)
+            marks = ",".join("?" for _ in category_ids)
             for r in db.execute(
                     "SELECT tx_date, COALESCE(SUM(amount),0) AS s "
                     "FROM transactions "
                     f"WHERE tx_date >= ? AND tx_date < ? "
-                    f"AND category IN ({marks}) GROUP BY tx_date",
-                    [start.strftime("%Y-%m-%d"),
-                     today.strftime("%Y-%m-%d")] + categories).fetchall():
+                    f"AND category_id IN ({marks}) GROUP BY tx_date",
+                    [start_s, today_s] + list(category_ids)).fetchall():
                 per_day[r["tx_date"]] = r["s"]
         rollover_due = None
         if row["rollover_account_id"] is not None and daily is not None:
@@ -231,6 +303,7 @@ def budget_summary(db, today=None):
         out.append({
             "id": row["id"], "name": row["name"],
             "categories": categories,
+            "category_ids": category_ids,
             "daily_target": daily,
             "pot_account": pot["name"] if pot else None,
             "pot_balance": pot["balance"] if pot else None,
@@ -269,18 +342,28 @@ def deduct_from_account(db, account_id, amount):
                (amount, account_id))
 
 
-def add_transaction(db, merchant, amount, tx_date, category, account,
-                    account_id, note, default_account="Revolut Metal",
+def add_transaction(db, merchant, amount, tx_date, category=None,
+                    account=None, account_id=None, note=None,
                     payment_method=None, payment_path=None,
-                    reward_rate=None):
-    """Insert a transaction, deducting from the named account when one
-    is given (and filling the text account label from the account's
-    name when none was supplied; default_account is the label when no
-    account is named at all). Returns the new row.
-    payment_method is the card tapped (e.g. "Zilch"), payment_path the
-    full route (e.g. "Zilch → PayPal+ → Revolut Savings"), and
-    reward_rate the cashback % that applied (e.g. 0.5 or 2.0) — all
-    optional, all recorded only so a later effective-price-after-rewards
+                    reward_rate=None, category_id=None, shop_id=None,
+                    kind=None, refunds_transaction_id=None,
+                    related_transfer_id=None, **_legacy):
+    """Insert a transaction, deducting from its account when one is
+    given. Returns the new row.
+
+    `category` is the legacy category NAME (resolved here to a
+    transaction-kind category_id); `category_id` wins when both are
+    given. `account` is the legacy TEXT label — it is accepted and
+    ignored: the transactions.account column is gone (audit R7) and
+    no label is ever stored. There is no default-account fallback
+    (audit R7): a money-moving transaction with no account_id raises.
+    `kind` is 'spend' (default) or 'refund'; a negative amount is a
+    refund by definition, and a refund must be negative. A refund
+    may point at the original purchase via refunds_transaction_id.
+    payment_method is the card tapped (e.g. "Zilch"), payment_path
+    the full route (e.g. "Zilch → PayPal+ → Revolut Savings"), and
+    reward_rate the cashback % that applied — all optional, all
+    recorded only so a later effective-price-after-rewards
     calculation is possible. The funding account (account_id) is
     separate and unchanged.
     Raises ValueError on bad input."""
@@ -288,8 +371,30 @@ def add_transaction(db, merchant, amount, tx_date, category, account,
         raise ValueError(copy.ERR_MERCHANT_AMOUNT_REQUIRED)
     if reward_rate is not None and reward_rate < 0:
         raise ValueError(copy.ERR_REWARD_RATE_NEGATIVE)
-    if amount is not None and amount > 0 and account_id is None:
-        # No spending without an account: a money-out row with no
+    amount = float(amount)
+    if kind is None:
+        kind = "refund" if amount < 0 else "spend"
+    if kind not in ("spend", "refund"):
+        raise ValueError(copy.ERR_INVALID_ENUM.format(
+            what="kind", options="spend, refund"))
+    if kind == "refund" and amount >= 0:
+        raise ValueError("a refund must be a negative amount")
+    if kind == "spend" and amount < 0:
+        raise ValueError("a negative amount is a refund — use kind 'refund'")
+    if category_id is None and category is not None:
+        category_id = resolve_category_id(db, category, "transaction")
+    if shop_id is not None:
+        shop = db.execute("SELECT 1 FROM shops WHERE id = ?",
+                          (shop_id,)).fetchone()
+        if shop is None:
+            raise ValueError(copy.ERR_SHOP_NOT_FOUND)
+    if refunds_transaction_id is not None:
+        orig = db.execute("SELECT 1 FROM transactions WHERE id = ?",
+                          (refunds_transaction_id,)).fetchone()
+        if orig is None:
+            raise ValueError(copy.ERR_REFUND_ORIGINAL_NOT_FOUND)
+    if amount != 0 and account_id is None:
+        # No spending without an account: a money-moving row with no
         # account deducts from nothing, so the pots never move while
         # the spend still counts. £0 rows need no account.
         raise ValueError(copy.ERR_ACCOUNT_REQUIRED)
@@ -298,8 +403,6 @@ def add_transaction(db, merchant, amount, tx_date, category, account,
                                  (account_id,)).fetchone()
         if account_row is None:
             raise ValueError(copy.ERR_ACCOUNT_NOT_FOUND)
-        if not account:
-            account = account_row["name"]
         # Same pre-seed rule as update_transaction: a transaction dated
         # before the account was created would double-count — the
         # starting balance already includes that spend.
@@ -311,14 +414,14 @@ def add_transaction(db, merchant, amount, tx_date, category, account,
                 "cannot link an account to a transaction dated before "
                 "the account was created — the starting balance already "
                 "includes that spend")
-    if not account:
-        account = default_account
     cur = db.execute(
-        "INSERT INTO transactions (tx_date, merchant, amount, category, "
-        "account, account_id, payment_method, payment_path, reward_rate, "
-        "note) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (tx_date, merchant, amount, category, account, account_id,
-         payment_method, payment_path, reward_rate, note))
+        "INSERT INTO transactions (tx_date, merchant, amount, kind, "
+        "shop_id, category_id, account_id, payment_method, "
+        "payment_path, reward_rate, refunds_transaction_id, "
+        "related_transfer_id, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (tx_date, merchant, amount, kind, shop_id, category_id,
+         account_id, payment_method, payment_path, reward_rate,
+         refunds_transaction_id, related_transfer_id, note))
     deduct_from_account(db, account_id, amount)
     db.commit()
     return db.execute("SELECT * FROM transactions WHERE id = ?",
@@ -392,17 +495,21 @@ def update_transaction(db, tx_id, fields):
     """Edit a transaction in place, keeping balances in step.
 
     `fields` holds only the columns to change (absent = keep the old
-    value): merchant, amount, tx_date, category, account, account_id,
-    payment_method, payment_path, reward_rate, note. A None value
-    clears an optional column; merchant/amount must stay valid.
+    value): merchant, amount, tx_date, category (name, resolved to a
+    transaction-kind category_id), category_id, shop_id, account_id,
+    payment_method, payment_path, reward_rate, note, kind,
+    refunds_transaction_id, related_transfer_id. A None value clears
+    an optional column; merchant/amount must stay valid. The legacy
+    `account` text label is accepted and ignored — the column is gone.
     The old deduction is refunded to the old account and the new
     amount deducted from the new account, in the same commit — so
     editing the amount or the account never leaves a balance wrong.
-    New spending still needs an account, but a PATCH may explicitly
-    clear account_id (a correction, e.g. a spend already reflected
-    in a starting balance): the deduction is refunded and the row
-    shows "No account". Raises ValueError on bad input, LookupError
-    when the transaction does not exist. Returns the updated row.
+    New money movement still needs an account, but a PATCH may
+    explicitly clear account_id (a correction, e.g. a spend already
+    reflected in a starting balance): the deduction is refunded and
+    the row shows "No account". Raises ValueError on bad input,
+    LookupError when the transaction does not exist. Returns the
+    updated row.
     """
     row = db.execute("SELECT * FROM transactions WHERE id = ?",
                      (tx_id,)).fetchone()
@@ -410,11 +517,15 @@ def update_transaction(db, tx_id, fields):
         raise LookupError(copy.ERR_TRANSACTION_NOT_FOUND_API)
     old = dict(row)
     new = dict(old)
-    for key in ("merchant", "amount", "tx_date", "category", "account",
-                "account_id", "payment_method", "payment_path",
-                "reward_rate", "note"):
+    for key in ("merchant", "amount", "tx_date", "category_id",
+                "shop_id", "account_id", "payment_method",
+                "payment_path", "reward_rate", "note", "kind",
+                "refunds_transaction_id", "related_transfer_id"):
         if key in fields:
             new[key] = fields[key]
+    if "category" in fields and "category_id" not in fields:
+        new["category_id"] = resolve_category_id(
+            db, fields["category"], "transaction")
     if "merchant" in fields:
         merchant = str(new["merchant"] or "").strip()
         if not merchant:
@@ -424,31 +535,49 @@ def update_transaction(db, tx_id, fields):
         if new["amount"] is None:
             raise ValueError(copy.ERR_AMOUNT_REQUIRED)
         new["amount"] = float(new["amount"])
+    if "kind" in fields:
+        if new["kind"] not in ("spend", "refund"):
+            raise ValueError(copy.ERR_INVALID_ENUM.format(
+                what="kind", options="spend, refund"))
+    if new.get("kind") == "refund" and new["amount"] is not None \
+            and new["amount"] >= 0:
+        raise ValueError("a refund must be a negative amount")
+    if new.get("kind") == "spend" and new["amount"] is not None \
+            and new["amount"] < 0:
+        raise ValueError("a negative amount is a refund — use kind 'refund'")
     if ("amount" in fields or "account_id" in fields) \
-            and new["amount"] is not None and new["amount"] > 0 \
+            and new["amount"] is not None and new["amount"] != 0 \
             and new.get("account_id") is None \
             and not ("account_id" in fields
                      and fields["account_id"] is None):
-        # An edit that touches the money may not leave a spend with
-        # no account — except an explicit unlink (account_id set to
-        # null on purpose), which is a correction: the old deduction
-        # is refunded and the row shows "No account" in the UI.
-        # Edits to other fields (note, category) leave an old
-        # account-less row as it is.
+        # An edit that touches the money may not leave a moving row
+        # with no account — except an explicit unlink (account_id set
+        # to null on purpose), which is a correction: the old
+        # deduction is refunded and the row shows "No account" in
+        # the UI. Edits to other fields (note, category) leave an
+        # old account-less row as it is.
         raise ValueError(copy.ERR_ACCOUNT_REQUIRED)
     if "reward_rate" in fields:
         if (new["reward_rate"] is not None
                 and new["reward_rate"] < 0):
             raise ValueError(copy.ERR_REWARD_RATE_NEGATIVE)
+    if "shop_id" in fields and new["shop_id"] is not None:
+        shop = db.execute("SELECT 1 FROM shops WHERE id = ?",
+                          (new["shop_id"],)).fetchone()
+        if shop is None:
+            raise ValueError(copy.ERR_SHOP_NOT_FOUND)
+    if "refunds_transaction_id" in fields \
+            and new["refunds_transaction_id"] is not None:
+        orig = db.execute("SELECT 1 FROM transactions WHERE id = ?",
+                          (new["refunds_transaction_id"],)).fetchone()
+        if orig is None:
+            raise ValueError(copy.ERR_REFUND_ORIGINAL_NOT_FOUND)
     account_row = None
     if "account_id" in fields and new["account_id"] is not None:
         account_row = db.execute("SELECT * FROM accounts WHERE id = ?",
                                  (new["account_id"],)).fetchone()
         if account_row is None:
             raise ValueError(copy.ERR_ACCOUNT_NOT_FOUND)
-        if "account" not in fields:
-            # label follows the account unless one was given explicitly
-            new["account"] = account_row["name"]
     if ("account_id" in fields and new["account_id"] is not None
             and old.get("account_id") is None):
         # Linking an account to a row that never had one. When the
@@ -469,8 +598,7 @@ def update_transaction(db, tx_id, fields):
                 "cannot link an account to a transaction dated before "
                 "the account was created — the starting balance already "
                 "includes that spend")
-    for key in ("tx_date", "category", "account", "payment_method",
-                "payment_path", "note"):
+    for key in ("tx_date", "payment_method", "payment_path", "note"):
         if key in fields and new[key] is not None:
             new[key] = str(new[key]).strip() or None
     old_account = old.get("account_id")
@@ -483,7 +611,8 @@ def update_transaction(db, tx_id, fields):
     if new_account is not None:
         db.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?",
                    (new_amount, new_account))
-    cols = ["merchant", "amount", "tx_date", "category", "account",
+    cols = ["merchant", "amount", "tx_date", "category_id", "shop_id",
+            "kind", "refunds_transaction_id", "related_transfer_id",
             "account_id", "payment_method", "payment_path", "reward_rate",
             "note"]
     db.execute(
@@ -536,23 +665,21 @@ def reconcile_accounts(db):
     """Recompute every account's balance from its history and compare
     it with the stored balance — drift detection, nothing more.
 
-    expected = opening balance + transfers in - transfers out
-    - transactions for that account_id. The opening balance is the
-    seed balance for the ten seeded accounts (ACCOUNT_SEED — the
-    seed is already post-spend, so pre-seed transactions, which have
-    account_id NULL, are excluded by design and never move a pot).
-    Accounts created later via the API have no recorded opening
-    balance, so no expected balance can be computed for them: their
-    expected/difference come back NULL and only the implied opening
-    balance (stored - movements) is reported.
+    expected = opening_balance + transfers in - transfers out
+    - transactions for that account_id (audit O2 — the opening
+    balance comes from the accounts row itself, so EVERY account
+    has a computable expected balance: seeded accounts carry their
+    2026-11-30 consolidation values from seeds.py, and accounts
+    created via the API record their opening balance at creation).
+    An account whose opening_balance is NULL (created before this
+    was recorded) has expected/difference NULL and only the implied
+    opening balance (stored - movements) is reported.
     Read-only: this never changes a balance. A non-zero difference
     means the stored balance drifted from its history (a missed or
     double deduction) and needs a correcting transfer/transaction
     with a note — never a direct balance edit.
     Returns {"accounts": [...], "checked", "with_known_opening",
     "drifted", "total_difference", "notes": [...]}."""
-    seed_opening = {name: balance for name, _t, balance, _n
-                    in ACCOUNT_SEED}
     out = []
     for acct in db.execute("SELECT * FROM accounts ORDER BY id").fetchall():
         a = dict(acct)
@@ -567,7 +694,7 @@ def reconcile_accounts(db):
             "WHERE from_account_id = ?", (a["id"],)).fetchone()["s"]
         stored = round(a["balance"] or 0, 2)
         movements = round(transfers_in - transfers_out - tx_total, 2)
-        opening = seed_opening.get(a["name"])
+        opening = a.get("opening_balance")
         if opening is None:
             expected = None
             difference = None
@@ -598,10 +725,10 @@ def reconcile_accounts(db):
             "Pre-seed transactions have account_id NULL and are "
             "excluded by design — the seed balances are already "
             "post-spend, so those rows never move a pot.",
-            "Accounts created via the API have no recorded opening "
-            "balance, so no expected balance can be computed for "
-            "them; their implied opening balance (stored balance "
-            "minus movements) is reported instead.",
+            "Every account's expected balance is opening_balance + "
+            "transfers in - transfers out - transactions; an account "
+            "with no recorded opening balance reports an implied "
+            "opening balance (stored balance minus movements) instead.",
             "Read-only: this never changes a balance. A non-zero "
             "difference means the stored balance drifted from its "
             "history — correct it with a transfer or transaction "
@@ -619,24 +746,35 @@ def transfer_dict(row, accounts):
 
 
 def budget_from_input(data, get):
-    """Build a budget dict from form data or a JSON dict. categories
-    accepts a comma-separated string or a list of strings."""
+    """Build a budget dict from form data or a JSON dict.
+
+    Categories arrive as `category_ids` (a list of ids — preferred)
+    or `categories` (category names, comma-separated or a list).
+    Name resolution needs the DB and happens in the caller, which
+    validates kind='transaction' (audit D6). No period fields: the
+    period is computed live from the salary anchor day (audit O8).
+    """
+    category_ids = get(data, "category_ids")
+    ids = None
+    if isinstance(category_ids, list):
+        ids = [as_int(c) for c in category_ids]
+        ids = [i for i in ids if i is not None]
+    elif category_ids is not None:
+        one = as_int(category_ids)
+        ids = [one] if one is not None else None
     categories = get(data, "categories")
+    names = None
     if isinstance(categories, list):
-        categories = ",".join(str(c).strip() for c in categories
-                              if str(c).strip())
+        names = [str(c).strip() for c in categories if str(c).strip()]
     elif categories is not None:
-        categories = ",".join(c.strip() for c in str(categories).split(",")
-                              if c.strip())
+        names = [c.strip() for c in str(categories).split(",")
+                 if c.strip()]
     return {
         "name": str(get(data, "name") or "").strip() or None,
-        "categories": categories or None,
+        "categories": names,
+        "category_ids": ids,
         "daily_target": num(get(data, "daily_target")),
         "pot_account_id": as_int(get(data, "pot_account_id")),
         "rollover_account_id": as_int(get(data, "rollover_account_id")),
-        "period_start": valid_date(get(data, "period_start")),
-        "period_end": valid_date(get(data, "period_end")),
         "notes": str(get(data, "notes") or "").strip() or None,
     }
-
-

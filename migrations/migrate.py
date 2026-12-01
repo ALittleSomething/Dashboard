@@ -15,7 +15,18 @@ Usage:
   migration 009 (user_version 9: grocery pack_date + backfill,
   transfers.rollover_day + unique guard, the two missing indexes)
   then migration 010
-  (user_version 10: upload_queue.claimed_at), in order.
+  (user_version 10: upload_queue.claimed_at), then migration 011
+  (user_version 11: system redesign — shops / categories /
+  products / batches / events / foods / configs / recipes, the
+  transactions + calorie_entries + budgets + work_days + accounts
+  changes, grocery_items dropped; see migrate_011_data below).
+- Safe to re-run: checks PRAGMA user_version first, and each step is
+  guarded (columns added only if missing, columns dropped only if
+  present, tables/indexes use IF NOT EXISTS, seeds use
+  INSERT OR IGNORE, data backfills check-then-insert). Existing rows
+  are never deleted or rewritten, except where migration 011 says
+  so in its own report (the grocery_items rows it migrates, and
+  the text columns it drops after backfilling them).
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, tables/indexes use
   IF NOT EXISTS, agent seed uses INSERT OR IGNORE, work-day seed uses
@@ -31,9 +42,39 @@ import argparse
 import os
 import sqlite3
 import sys
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 10
+TARGET_VERSION = 11
+
+
+def _load_seeds():
+    """Load dashboard/seeds.py WITHOUT importing the dashboard package.
+
+    dashboard/__init__.py builds the Flask app (and raises without
+    DASHBOARD_SECRET_KEY), so a plain `from dashboard.seeds import
+    ...` would break standalone migrate runs. Loading the file with a
+    stub `dashboard` package in sys.modules executes only seeds.py +
+    copy.py, which have no app dependencies. If the real package was
+    already imported (e.g. a test imported `app` first), use it.
+    seeds.py is the single home for seed data — migrate.py carries no
+    literal copy of ACCOUNT_SEED any more (audit O2).
+    """
+    import importlib.util
+
+    if "dashboard.seeds" in sys.modules:
+        return sys.modules["dashboard.seeds"]
+    root = os.path.dirname(HERE)  # repo root
+    if "dashboard" not in sys.modules:
+        pkg = types.ModuleType("dashboard")
+        pkg.__path__ = [os.path.join(root, "dashboard")]
+        sys.modules["dashboard"] = pkg
+    spec = importlib.util.spec_from_file_location(
+        "dashboard.seeds", os.path.join(root, "dashboard", "seeds.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["dashboard.seeds"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 STATEMENTS_001 = [
     ("calorie_entries.purchase_id column",
@@ -170,6 +211,275 @@ STATEMENTS_004 = [
 ]
 
 
+# ------------------------------------------------------------------
+# Migration 011 — system redesign (user_version 11)
+# ------------------------------------------------------------------
+# DDL half: the new tables, the new columns, the computed-stock VIEW
+# and the §15 indexes. The data half is migrate_011_data() below and
+# runs in the same transaction (see main()). This SQL is the same
+# shape as schema.sql — keep the two in sync; the verification
+# script (tests run against both) catches drift.
+#
+# The VIEW is the one place that turns grocery_events into stock
+# (audit O1). It must match schema.sql exactly.
+
+VIEW_GROCERY_BATCH_STOCK = """
+CREATE VIEW IF NOT EXISTS grocery_batch_stock AS
+SELECT
+    b.id AS batch_id,
+    b.product_id,
+    b.qty_bought,
+    b.unit,
+    b.expiry_date,
+    b.qty_bought - COALESCE(SUM(
+        CASE
+            WHEN e.unit = b.unit THEN e.qty
+            WHEN p.pack_contents_qty IS NOT NULL
+                 AND p.pack_contents_qty > 0
+                 AND e.unit = p.pack_contents_unit
+            THEN e.qty / p.pack_contents_qty
+            ELSE 0
+        END), 0) AS qty_remaining,
+    CASE
+        WHEN b.expiry_date IS NOT NULL
+             AND b.expiry_date < date('now') THEN 'expired'
+        WHEN b.qty_bought - COALESCE(SUM(
+            CASE
+                WHEN e.unit = b.unit THEN e.qty
+                WHEN p.pack_contents_qty IS NOT NULL
+                     AND p.pack_contents_qty > 0
+                     AND e.unit = p.pack_contents_unit
+                THEN e.qty / p.pack_contents_qty
+                ELSE 0
+            END), 0) <= 0
+             AND EXISTS (SELECT 1 FROM grocery_events e2
+                         WHERE e2.batch_id = b.id
+                           AND e2.event_type IN ('expired', 'wasted'))
+        THEN 'expired'
+        WHEN b.qty_bought - COALESCE(SUM(
+            CASE
+                WHEN e.unit = b.unit THEN e.qty
+                WHEN p.pack_contents_qty IS NOT NULL
+                     AND p.pack_contents_qty > 0
+                     AND e.unit = p.pack_contents_unit
+                THEN e.qty / p.pack_contents_qty
+                ELSE 0
+            END), 0) <= 0
+             AND EXISTS (SELECT 1 FROM grocery_events e2
+                         WHERE e2.batch_id = b.id
+                           AND e2.event_type = 'returned')
+             AND NOT EXISTS (SELECT 1 FROM grocery_events e2
+                             WHERE e2.batch_id = b.id
+                               AND e2.event_type IN
+                                   ('used', 'expired', 'wasted'))
+        THEN 'returned'
+        WHEN b.qty_bought - COALESCE(SUM(
+            CASE
+                WHEN e.unit = b.unit THEN e.qty
+                WHEN p.pack_contents_qty IS NOT NULL
+                     AND p.pack_contents_qty > 0
+                     AND e.unit = p.pack_contents_unit
+                THEN e.qty / p.pack_contents_qty
+                ELSE 0
+            END), 0) <= 0 THEN 'used'
+        WHEN COALESCE(SUM(
+            CASE
+                WHEN e.unit = b.unit THEN e.qty
+                WHEN p.pack_contents_qty IS NOT NULL
+                     AND p.pack_contents_qty > 0
+                     AND e.unit = p.pack_contents_unit
+                THEN e.qty / p.pack_contents_qty
+                ELSE 0
+            END), 0) > 0 THEN 'partially_used'
+        ELSE 'fresh'
+    END AS status
+FROM grocery_batches b
+LEFT JOIN products p ON p.id = b.product_id
+LEFT JOIN grocery_events e ON e.batch_id = b.id
+    AND e.event_type IN ('used', 'expired', 'wasted', 'returned')
+GROUP BY b.id
+"""
+
+
+def _index_exists(conn, name):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+        (name,)).fetchone() is not None
+
+
+def _view_exists(conn, name):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='view' AND name=?",
+        (name,)).fetchone() is not None
+
+
+def _add_column(table, column, ddl):
+    return (f"{table}.{column} column",
+            f"ALTER TABLE {table} ADD COLUMN {ddl}",
+            lambda c, t=table, col=column: _column_exists(c, t, col))
+
+
+def _create_table(name, ddl):
+    return (f"{name} table",
+            f"CREATE TABLE IF NOT EXISTS {name} ({ddl})",
+            lambda c, n=name: _table_exists(c, n))
+
+
+STATEMENTS_011 = [
+    _create_table("shops",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " name TEXT NOT NULL UNIQUE, kind TEXT, notes TEXT,"
+                  " is_active INTEGER NOT NULL DEFAULT 1,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("categories",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " name TEXT NOT NULL, kind TEXT NOT NULL,"
+                  " colour TEXT, is_active INTEGER NOT NULL DEFAULT 1,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+                  " UNIQUE (name, kind)"),
+    _create_table("products",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " name TEXT NOT NULL, brand TEXT,"
+                  " category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,"
+                  " food_id INTEGER REFERENCES foods(id) ON DELETE SET NULL,"
+                  " barcode TEXT, default_unit TEXT,"
+                  " pack_contents_qty REAL, pack_contents_unit TEXT,"
+                  " notes TEXT,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("grocery_batches",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " product_id INTEGER NOT NULL REFERENCES products(id),"
+                  " shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL,"
+                  " purchase_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,"
+                  " qty_bought REAL NOT NULL, unit TEXT NOT NULL,"
+                  " price_per_unit REAL, pack_date TEXT, expiry_date TEXT,"
+                  " storage TEXT, notes TEXT,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("grocery_events",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " batch_id INTEGER NOT NULL REFERENCES grocery_batches(id),"
+                  " event_type TEXT NOT NULL, qty REAL NOT NULL,"
+                  " unit TEXT NOT NULL,"
+                  " reason_id INTEGER REFERENCES waste_reasons(id) ON DELETE SET NULL,"
+                  " reason_note TEXT,"
+                  " calorie_entry_id INTEGER REFERENCES calorie_entries(id) ON DELETE SET NULL,"
+                  " event_date TEXT NOT NULL, created_by TEXT,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("waste_reasons",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " label TEXT NOT NULL UNIQUE,"
+                  " is_active INTEGER NOT NULL DEFAULT 1"),
+    _create_table("foods",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " name TEXT NOT NULL, brand TEXT,"
+                  " category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,"
+                  " barcode TEXT UNIQUE, serving_qty REAL, serving_unit TEXT,"
+                  " kcal_per_100g REAL, protein_per_100g REAL,"
+                  " carbs_per_100g REAL, sugars_per_100g REAL,"
+                  " fat_per_100g REAL, saturated_fat_per_100g REAL,"
+                  " fibre_per_100g REAL, sodium_per_100g REAL,"
+                  " kcal_per_serving REAL, protein_per_serving REAL,"
+                  " carbs_per_serving REAL, sugars_per_serving REAL,"
+                  " fat_per_serving REAL, saturated_fat_per_serving REAL,"
+                  " fibre_per_serving REAL, sodium_per_serving REAL,"
+                  " allergens TEXT, confidence TEXT, nutrition_source TEXT,"
+                  " notes TEXT, is_active INTEGER NOT NULL DEFAULT 1,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("saved_configs",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " name TEXT NOT NULL,"
+                  " food_id INTEGER NOT NULL REFERENCES foods(id),"
+                  " brand TEXT, outlet TEXT, size_portion TEXT,"
+                  " kcal REAL NOT NULL, protein_g REAL, carbs_g REAL,"
+                  " sugars_g REAL, fat_g REAL, saturated_fat_g REAL,"
+                  " fibre_g REAL, sodium_mg REAL, allergens TEXT,"
+                  " price_listed REAL, confidence TEXT,"
+                  " nutrition_source TEXT, is_active INTEGER NOT NULL DEFAULT 1,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("config_addons",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " config_id INTEGER NOT NULL REFERENCES saved_configs(id),"
+                  " addon_name TEXT NOT NULL, notes TEXT,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("recipes",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " name TEXT NOT NULL, servings REAL NOT NULL DEFAULT 1,"
+                  " kcal_per_serving REAL, protein_per_serving REAL,"
+                  " carbs_per_serving REAL, fat_per_serving REAL,"
+                  " confidence TEXT NOT NULL DEFAULT 'estimated',"
+                  " estimation_note TEXT, notes TEXT,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("recipe_ingredients",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " recipe_id INTEGER NOT NULL REFERENCES recipes(id),"
+                  " product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,"
+                  " qty REAL NOT NULL, unit TEXT NOT NULL, kcal REAL,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("budget_categories",
+                  "budget_id INTEGER NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,"
+                  " category_id INTEGER NOT NULL REFERENCES categories(id),"
+                  " PRIMARY KEY (budget_id, category_id)"),
+    _create_table("shop_aliases",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " shop_id INTEGER NOT NULL REFERENCES shops(id),"
+                  " alias TEXT NOT NULL UNIQUE,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now'))"),
+    _create_table("product_barcodes",
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  " product_id INTEGER NOT NULL REFERENCES products(id),"
+                  " barcode TEXT NOT NULL,"
+                  " shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL,"
+                  " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+                  " UNIQUE (product_id, barcode)"),
+    _add_column("transactions", "shop_id",
+                "shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL"),
+    _add_column("transactions", "category_id",
+                "category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL"),
+    _add_column("transactions", "related_transfer_id",
+                "related_transfer_id INTEGER REFERENCES transfers(id) ON DELETE SET NULL"),
+    _add_column("transactions", "refunds_transaction_id",
+                "refunds_transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL"),
+    _add_column("transactions", "kind",
+                "kind TEXT NOT NULL DEFAULT 'spend'"),
+    _add_column("calorie_entries", "food_id",
+                "food_id INTEGER REFERENCES foods(id) ON DELETE SET NULL"),
+    _add_column("calorie_entries", "config_id",
+                "config_id INTEGER REFERENCES saved_configs(id) ON DELETE SET NULL"),
+    _add_column("calorie_entries", "recipe_id",
+                "recipe_id INTEGER REFERENCES recipes(id) ON DELETE SET NULL"),
+    _add_column("calorie_entries", "batch_id",
+                "batch_id INTEGER REFERENCES grocery_batches(id) ON DELETE SET NULL"),
+    _add_column("accounts", "opening_balance",
+                "opening_balance REAL"),
+    _add_column("accounts", "opened_at",
+                "opened_at TEXT"),
+    ("grocery_batch_stock view", VIEW_GROCERY_BATCH_STOCK,
+     lambda c: _view_exists(c, "grocery_batch_stock")),
+] + [
+    (f"{name} index",
+     f"CREATE INDEX IF NOT EXISTS {name} ON {table}({cols})",
+     lambda c, n=name: _index_exists(c, n))
+    for name, table, cols in (
+        ("idx_batches_product", "grocery_batches", "product_id"),
+        ("idx_batches_expiry", "grocery_batches", "expiry_date"),
+        ("idx_batches_purchase", "grocery_batches", "purchase_id"),
+        ("idx_events_batch", "grocery_events", "batch_id"),
+        ("idx_events_type_date", "grocery_events", "event_type, event_date"),
+        ("idx_foods_barcode", "foods", "barcode"),
+        ("idx_products_barcode", "products", "barcode"),
+        ("idx_products_category", "products", "category_id"),
+        ("idx_configs_food", "saved_configs", "food_id"),
+        ("idx_addons_config", "config_addons", "config_id"),
+        ("idx_recipe_ing_recipe", "recipe_ingredients", "recipe_id"),
+        ("idx_tx_shop_date", "transactions", "shop_id, tx_date"),
+        ("idx_tx_category_date", "transactions", "category_id, tx_date"),
+        ("idx_aliases_shop", "shop_aliases", "shop_id"),
+        ("idx_barcodes_product", "product_barcodes", "product_id"),
+        ("idx_barcodes_barcode", "product_barcodes", "barcode"),
+    )
+]
+
+
 # (target version, sql file, steps) — applied in order, skipping any
 # migration whose version is already reached.
 MIGRATIONS = [
@@ -191,7 +501,7 @@ MIGRATIONS = [
         ("work_days table",
          "CREATE TABLE IF NOT EXISTS work_days ("
          " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-         " work_date TEXT NOT NULL UNIQUE, weekday TEXT,"
+         " work_date TEXT NOT NULL UNIQUE,"
          " start_time TEXT NOT NULL DEFAULT '09:00',"
          " end_time TEXT NOT NULL DEFAULT '17:30',"
          " break_minutes INTEGER NOT NULL DEFAULT 60,"
@@ -229,16 +539,17 @@ MIGRATIONS = [
          " name TEXT NOT NULL UNIQUE,"
          " type TEXT NOT NULL DEFAULT 'main',"
          " balance REAL NOT NULL DEFAULT 0,"
+         " opening_balance REAL, opened_at TEXT,"
          " currency TEXT NOT NULL DEFAULT 'GBP', notes TEXT,"
          " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
          lambda c: _table_exists(c, "accounts")),
         ("budgets table",
          "CREATE TABLE IF NOT EXISTS budgets ("
          " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-         " name TEXT NOT NULL UNIQUE, categories TEXT, daily_target REAL,"
+         " name TEXT NOT NULL UNIQUE, daily_target REAL,"
          " pot_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,"
          " rollover_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,"
-         " period_start TEXT, period_end TEXT, notes TEXT,"
+         " notes TEXT,"
          " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
          lambda c: _table_exists(c, "budgets")),
         ("transfers table",
@@ -284,9 +595,15 @@ MIGRATIONS = [
              "AND notes LIKE '%charged on %'").fetchone()[0] == 0),
     ]),
     (9, "009_pack_date_rollover_guard.sql", [
+        # Guarded on the table existing as well as the column: a DB
+        # built from the v11 schema.sql has no grocery_items table
+        # at all (migration 011 drops it), and a v7-shaped test DB
+        # built the same way must not crash here either — there is
+        # simply no pack date to backfill.
         ("grocery_items.pack_date column",
          "ALTER TABLE grocery_items ADD COLUMN pack_date TEXT",
-         lambda c: _column_exists(c, "grocery_items", "pack_date")),
+         lambda c: (not _table_exists(c, "grocery_items")
+                    or _column_exists(c, "grocery_items", "pack_date"))),
         # The Delight Dosa batter's pack date (25 Nov 2026) lived
         # only in the item's notes; the item is identified by name +
         # expiry (20 Dec 2026) — the only row that combination can
@@ -297,10 +614,11 @@ MIGRATIONS = [
          "UPDATE grocery_items SET pack_date = '2026-11-25' "
          "WHERE pack_date IS NULL AND name LIKE '%Dosa batter%' "
          "AND expiry_date = '2026-12-20'",
-         lambda c: c.execute(
-             "SELECT COUNT(*) FROM grocery_items WHERE pack_date IS NULL "
-             "AND name LIKE '%Dosa batter%' "
-             "AND expiry_date = '2026-12-20'").fetchone()[0] == 0),
+         lambda c: (not _table_exists(c, "grocery_items")
+                    or c.execute(
+                        "SELECT COUNT(*) FROM grocery_items WHERE pack_date IS NULL "
+                        "AND name LIKE '%Dosa batter%' "
+                        "AND expiry_date = '2026-12-20'").fetchone()[0] == 0)),
         ("transfers.rollover_day column",
          "ALTER TABLE transfers ADD COLUMN rollover_day TEXT",
          lambda c: _column_exists(c, "transfers", "rollover_day")),
@@ -343,7 +661,687 @@ MIGRATIONS = [
          "ALTER TABLE upload_queue ADD COLUMN claimed_at TEXT",
          lambda c: _column_exists(c, "upload_queue", "claimed_at")),
     ]),
+    (11, "011_system_redesign.sql", STATEMENTS_011),
 ]
+
+
+def _note_append(conn, table, row_id, text):
+    """Append a migration note to a row's `note` column (keeps the
+    original text — nothing the old column held is silently lost)."""
+    row = conn.execute(
+        f"SELECT note FROM {table} WHERE id = ?", (row_id,)).fetchone()
+    note = row[0] if row else None
+    new = (note + " " if note else "") + text
+    conn.execute(f"UPDATE {table} SET note = ? WHERE id = ?",
+                 (new, row_id))
+
+
+def _match_shop(conn, store):
+    """Resolve a free-text shop name to a shops.id: exact match
+    (case-insensitive) first, else the longest shop name the text
+    starts with ('SpiceMarket L1' -> SpiceMarket). None if no match.
+    Used for the grocery_items.store backfill only; transaction
+    merchant matching is exact-only (see migrate_011_data)."""
+    if not store:
+        return None
+    row = conn.execute(
+        "SELECT id FROM shops WHERE name = ? COLLATE NOCASE",
+        (store.strip(),)).fetchone()
+    if row:
+        return row[0]
+    best = None
+    for shop_id, name in conn.execute("SELECT id, name FROM shops"):
+        if store.strip().lower().startswith(name.lower()) and (
+                best is None or len(name) > len(best[1])):
+            best = (shop_id, name)
+    return best[0] if best else None
+
+
+def _get_or_create(conn, table, explicit_id, where_sql, where_params,
+                   cols, vals):
+    """Get-or-create a row, preferring the design's explicit id so a
+    fresh migration lands the documented numbering (food 1, config
+    3, recipe 2 ...). Returns (id, created?). If the explicit id is
+    already taken by a different row, falls back to a plain insert.
+    Safe to re-run: the WHERE lookup finds the row the second time.
+    """
+    row = conn.execute(
+        f"SELECT id FROM {table} WHERE {where_sql}", where_params).fetchone()
+    if row:
+        return row[0], False
+    placeholders = ", ".join(["?"] * (len(vals) + 1))
+    if explicit_id is not None:
+        cur = conn.execute(
+            f"INSERT OR IGNORE INTO {table} (id, {cols}) "
+            f"VALUES ({placeholders})", (explicit_id, *vals))
+        if cur.rowcount:
+            return explicit_id, True
+    cur = conn.execute(
+        f"INSERT INTO {table} ({cols}) "
+        f"VALUES ({', '.join(['?'] * len(vals))})", vals)
+    return cur.lastrowid, True
+
+
+def migrate_011_data(conn):
+    """Migration 011, data half. Runs after the 011 DDL statements,
+    in the same transaction (main() BEGINs before the statements and
+    commits after this returns — a failure anywhere rolls all of 011
+    back). Every step is check-then-act, so a crash-and-retry does
+    not duplicate rows. Prints the B20 before/after row-count and
+    category-coverage report. Returns a dict of counts for main().
+    """
+    seeds = _load_seeds()
+    report = {"created": {}, "linked": {}, "unmatched": {}}
+    lines = []
+    log = lines.append
+
+    def table_count(name):
+        try:
+            return conn.execute(
+                f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+        except sqlite3.Error:
+            return "n/a"
+
+    before = {t: table_count(t) for t in (
+        "calorie_entries", "transactions", "grocery_items", "accounts",
+        "budgets", "work_days", "transfers", "bills")}
+    n_tx_cat_text = conn.execute(
+        "SELECT COUNT(*) FROM transactions WHERE category IS NOT NULL"
+        ).fetchone()[0] if _column_exists(
+            conn, "transactions", "category") else 0
+    log(f"011 before: {before}; transactions with a text category: "
+        f"{n_tx_cat_text}, with category_id: "
+        f"{conn.execute('SELECT COUNT(*) FROM transactions WHERE category_id IS NOT NULL').fetchone()[0]}")
+
+    # -- 1. seed shops / categories / waste reasons ------------------
+    shops = {}
+    for name, kind, notes in seeds.SHOP_SEED:
+        conn.execute(
+            "INSERT OR IGNORE INTO shops (name, kind, notes) "
+            "VALUES (?,?,?)", (name, kind, notes))
+    for row in conn.execute("SELECT id, name FROM shops"):
+        shops[row[1]] = row[0]
+    log(f"011 shops seeded: {sorted(shops)}")
+
+    cats = {}   # (kind, name) -> id; name -> id for the first kind seen
+    n_cat_skipped = 0
+    for name, kind, colour in seeds.CATEGORY_SEED:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO categories (name, kind, colour) "
+            "VALUES (?,?,?)", (name, kind, colour))
+        if not cur.rowcount:
+            n_cat_skipped += 1
+    for row in conn.execute("SELECT id, name, kind FROM categories"):
+        cats[(row[2], row[1])] = row[0]
+        cats.setdefault(row[1], row[0])
+    n_categories = conn.execute(
+        "SELECT COUNT(*) FROM categories").fetchone()[0]
+    # UNIQUE(name, kind): all 18 seed rows land, including the
+    # food-kind "Drinks"/"Snacks" rows that share a name with the
+    # grocery rows. A skipped row here would mean a real seed
+    # problem, so report it.
+    log(f"011 categories seeded: {n_categories} rows "
+        f"({n_cat_skipped} seed rows skipped as duplicates)")
+
+    reasons = {}
+    for (label,) in seeds.WASTE_REASON_SEED:
+        conn.execute(
+            "INSERT OR IGNORE INTO waste_reasons (label) VALUES (?)",
+            (label,))
+    for row in conn.execute("SELECT id, label FROM waste_reasons"):
+        reasons[row[1]] = row[0]
+    log(f"011 waste reasons seeded: {sorted(reasons)}")
+
+    # -- 2. transactions: category_id + shop_id backfills ------------
+    n_cat = 0
+    if _column_exists(conn, "transactions", "category"):
+        cur = conn.execute(
+            "UPDATE transactions SET category_id = ("
+            "  SELECT id FROM categories WHERE kind = 'transaction'"
+            "  AND name = transactions.category)"
+            " WHERE category IS NOT NULL AND category_id IS NULL"
+            " AND EXISTS (SELECT 1 FROM categories"
+            "             WHERE kind = 'transaction'"
+            "             AND name = transactions.category)")
+        n_cat = cur.rowcount
+        # Unmatched text categories: NULL the link explicitly and
+        # keep the original text in the note, so the drop below
+        # loses nothing (B20).
+        unmatched = conn.execute(
+            "SELECT id, note, category FROM transactions"
+            " WHERE category IS NOT NULL AND category_id IS NULL"
+            ).fetchall()
+        for tx_id, _note, label in unmatched:
+            _note_append(
+                conn, "transactions", tx_id,
+                f"[011: category '{label}' had no matching category "
+                f"— left uncategorised]")
+        report["unmatched"]["transaction_category"] = len(unmatched)
+        log(f"011 transactions.category_id backfilled: {n_cat} matched, "
+            f"{len(unmatched)} unmatched (NULL + note)")
+    n_shop = conn.execute(
+        "UPDATE transactions SET shop_id = ("
+        "  SELECT id FROM shops WHERE name = transactions.merchant"
+        "  COLLATE NOCASE)"
+        " WHERE shop_id IS NULL"
+        " AND EXISTS (SELECT 1 FROM shops"
+        "             WHERE name = transactions.merchant COLLATE NOCASE)"
+        ).rowcount
+    log(f"011 transactions.shop_id backfilled: {n_shop} matched "
+        f"(case-insensitive exact merchant match only)")
+
+    # -- 3. transactions: account_id backfill from the TEXT label ----
+    n_acct = 0
+    if _column_exists(conn, "transactions", "account"):
+        cur = conn.execute(
+            "UPDATE transactions SET account_id = ("
+            "  SELECT id FROM accounts WHERE name = transactions.account)"
+            " WHERE account_id IS NULL AND account IS NOT NULL"
+            " AND EXISTS (SELECT 1 FROM accounts"
+            "             WHERE name = transactions.account)")
+        n_acct = cur.rowcount
+        unmatched = conn.execute(
+            "SELECT id, note, account FROM transactions"
+            " WHERE account IS NOT NULL AND account_id IS NULL"
+            ).fetchall()
+        for tx_id, _note, label in unmatched:
+            _note_append(
+                conn, "transactions", tx_id,
+                f"[011: account '{label}' had no matching account "
+                f"— left unlinked]")
+        report["unmatched"]["transaction_account"] = len(unmatched)
+        log(f"011 transactions.account_id backfilled: {n_acct} matched, "
+            f"{len(unmatched)} unmatched (NULL + note)")
+
+    # -- 4. grocery_items -> products + batches + events, then drop --
+    dosa_batch_id = None
+    dosa_product_id = None
+    if _table_exists(conn, "grocery_items"):
+        gcols = [r[1] for r in conn.execute(
+            "PRAGMA table_info(grocery_items)")]
+        rows = [dict(zip(gcols, r)) for r in conn.execute(
+            "SELECT * FROM grocery_items ORDER BY id").fetchall()]
+        for row in rows:
+            prod = conn.execute(
+                "SELECT id FROM products WHERE name = ?",
+                (row["name"],)).fetchone()
+            if prod:
+                product_id = prod[0]
+            else:
+                # The one live row is the Delight Dosa batter: its
+                # brand / category / shop are known from the design
+                # (a grocery row carries no brand column). Any other
+                # row gets the generic treatment (no brand, no
+                # category, shop from the store text).
+                is_dosa = "Dosa batter" in (row["name"] or "")
+                brand = "Delight" if is_dosa else None
+                cat_id = cats.get(("grocery", "Batter & flour")) \
+                    if is_dosa else None
+                cur = conn.execute(
+                    "INSERT INTO products (name, brand, category_id,"
+                    " default_unit, notes) VALUES (?,?,?,?,?)",
+                    (row["name"], brand, cat_id, row["unit"],
+                     row["notes"]))
+                product_id = cur.lastrowid
+            shop_id = _match_shop(conn, row["store"])
+            # price is per-unit as stored (£2.50/pack for the dosa
+            # row, quantity 2, transaction £5.00 total) — NOT divided
+            # by quantity.
+            existing = conn.execute(
+                "SELECT id FROM grocery_batches WHERE product_id = ?"
+                " AND purchase_id IS ? AND qty_bought IS ?"
+                " AND expiry_date IS ?",
+                (product_id, row["purchase_id"], row["quantity"],
+                 row["expiry_date"])).fetchone()
+            if existing:
+                batch_id = existing[0]
+            else:
+                cur = conn.execute(
+                    "INSERT INTO grocery_batches (product_id, shop_id,"
+                    " purchase_id, qty_bought, unit, price_per_unit,"
+                    " pack_date, expiry_date, storage, notes)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (product_id, shop_id, row["purchase_id"],
+                     row["quantity"], row["unit"], row["price"],
+                     row["pack_date"], row["expiry_date"], row["storage"],
+                     row["notes"]))
+                batch_id = cur.lastrowid
+            if (row["name"] or "") == "Delight Dosa batter":
+                dosa_product_id = product_id
+                dosa_batch_id = batch_id
+            # The live dosa event: 1 pack used in the dosa dinner
+            # (calorie entry 9, 2026-12-02, Wenura). Only for the
+            # exact live fingerprint — a test DB's dosa row (no
+            # expiry, purchase 7, no entry 9) gets no event.
+            if (row["name"] == "Delight Dosa batter"
+                    and row["expiry_date"] == "2026-12-20"
+                    and row["purchase_id"] == 12):
+                entry9 = conn.execute(
+                    "SELECT id FROM calorie_entries WHERE id = 9"
+                    " AND item LIKE '%Dosa%'").fetchone()
+                if entry9:
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO grocery_events"
+                        " (batch_id, event_type, qty, unit,"
+                        "  calorie_entry_id, event_date, created_by)"
+                        " SELECT ?, 'used', 1, 'pack', 9, '2026-12-02',"
+                        " 'Wenura' WHERE NOT EXISTS (SELECT 1 FROM"
+                        " grocery_events WHERE batch_id = ?"
+                        " AND event_type = 'used'"
+                        " AND calorie_entry_id = 9)",
+                        (batch_id, batch_id))
+                    if cur.rowcount:
+                        log("011 dosa used event created: batch "
+                            f"{batch_id}, 1 pack -> entry 9")
+        report["created"]["grocery_rows_migrated"] = len(rows)
+        log(f"011 grocery_items migrated: {len(rows)} row(s) -> "
+            f"products + batches; dosa product {dosa_product_id}, "
+            f"batch {dosa_batch_id}")
+        conn.execute("DROP TABLE grocery_items")
+        log("011 grocery_items dropped")
+    else:
+        log("011 no grocery_items table — nothing to migrate")
+
+    # -- 5. foods + configs + recipes, linked to the live entries ----
+    # Exact matches only: an entry links when its item text matches
+    # the food/recipe pattern. Macros come from the first matching
+    # entry (the live entry that verified them); a value the entry
+    # never had stays NULL — never invented, never 0 for unknown.
+    def entry_macros(entry_id):
+        row = conn.execute(
+            "SELECT protein_g, carbs_g, sugars_g, fat_g,"
+            " saturated_fat_g, fibre_g, sodium_mg, allergens,"
+            " price_listed FROM calorie_entries WHERE id = ?",
+            (entry_id,)).fetchone()
+        return tuple(row) if row else (None,) * 9
+
+    def matching_entries(pattern):
+        return [r[0] for r in conn.execute(
+            "SELECT id FROM calorie_entries WHERE item LIKE ?"
+            " ORDER BY id", (pattern,))]
+
+    def make_food(explicit_id, name, brand, serving_qty, serving_unit,
+                  confidence, source, pattern, per_100g=None,
+                  notes=None, category=None):
+        ids = matching_entries(pattern) if pattern else []
+        macros = entry_macros(ids[0]) if ids else (None,) * 9
+        (protein, carbs, sugars, fat, sat, fibre, sodium,
+         allergens, _price) = macros
+        category_id = None
+        if category:
+            cat_row = conn.execute(
+                "SELECT id FROM categories WHERE kind = ? AND name = ?",
+                category).fetchone()
+            category_id = cat_row[0] if cat_row else None
+        food_id, created = _get_or_create(
+            conn, "foods", explicit_id, "name = ?", (name,),
+            "name, brand, category_id, serving_qty, serving_unit,"
+            " kcal_per_serving, protein_per_serving, carbs_per_serving,"
+            " sugars_per_serving, fat_per_serving,"
+            " saturated_fat_per_serving, fibre_per_serving,"
+            " sodium_per_serving, allergens, confidence,"
+            " nutrition_source, notes",
+            (name, brand, category_id, serving_qty, serving_unit,
+             None, protein, carbs, sugars, fat, sat, fibre, sodium,
+             allergens, confidence, source, notes))
+        if category_id is not None:
+            # Crash-retry: the row may already exist without the
+            # link — fill it when missing, never overwrite a link.
+            conn.execute(
+                "UPDATE foods SET category_id = ? WHERE id = ?"
+                " AND category_id IS NULL", (category_id, food_id))
+        if per_100g:
+            # Fill when missing, even on a crash-retry where the row
+            # already exists but the fill never landed.
+            conn.execute(
+                "UPDATE foods SET kcal_per_100g = ?,"
+                " protein_per_100g = ?, carbs_per_100g = ?,"
+                " sugars_per_100g = ?, fat_per_100g = ?,"
+                " saturated_fat_per_100g = ?, fibre_per_100g = ?,"
+                " sodium_per_100g = ? WHERE id = ?"
+                " AND kcal_per_100g IS NULL",
+                (*per_100g, food_id))
+        # The first matching entry's kcal is the verified per-serving
+        # figure (595 / 268 / 323 / 736 / 204 / 260); fill it now
+        # that the row exists.
+        if ids:
+            kcal = conn.execute(
+                "SELECT kcal FROM calorie_entries WHERE id = ?",
+                (ids[0],)).fetchone()[0]
+            conn.execute(
+                "UPDATE foods SET kcal_per_serving = ? WHERE id = ?"
+                " AND kcal_per_serving IS NULL", (kcal, food_id))
+        return food_id, ids
+
+    def make_config(explicit_id, name, food_id, brand, outlet,
+                    size_portion, source_entry_id, confidence, source):
+        # No source entry (fresh DB) -> no config: a config is a
+        # saved version of something actually eaten, with verified
+        # totals. kcal is NOT NULL, so there is nothing to insert.
+        if not source_entry_id:
+            return None, False
+        (protein, carbs, sugars, fat, sat, fibre, sodium,
+         allergens, price) = entry_macros(source_entry_id)
+        kcal = conn.execute(
+            "SELECT kcal FROM calorie_entries WHERE id = ?",
+            (source_entry_id,)).fetchone()[0]
+        config_id, created = _get_or_create(
+            conn, "saved_configs", explicit_id, "name = ?", (name,),
+            "name, food_id, brand, outlet, size_portion, kcal,"
+            " protein_g, carbs_g, sugars_g, fat_g, saturated_fat_g,"
+            " fibre_g, sodium_mg, allergens, price_listed, confidence,"
+            " nutrition_source",
+            (name, food_id, brand, outlet, size_portion, kcal,
+             protein, carbs, sugars, fat, sat, fibre, sodium,
+             allergens, price, confidence, source))
+        return config_id, created
+
+    def make_recipe(explicit_id, name, servings, kcal_per_serving,
+                    protein, carbs, fat, confidence, estimation_note):
+        recipe_id, created = _get_or_create(
+            conn, "recipes", explicit_id, "name = ?", (name,),
+            "name, servings, kcal_per_serving, protein_per_serving,"
+            " carbs_per_serving, fat_per_serving, confidence,"
+            " estimation_note",
+            (name, servings, kcal_per_serving, protein, carbs, fat,
+             confidence, estimation_note))
+        return recipe_id, created
+
+    def link_entries(ids, **links):
+        n = 0
+        for entry_id in ids:
+            sets = ", ".join(f"{k} = ?" for k in links)
+            cur = conn.execute(
+                f"UPDATE calorie_entries SET {sets} WHERE id = ?",
+                (*links.values(), entry_id))
+            n += cur.rowcount
+        return n
+
+    # Every library row below is created FOR the entries that match
+    # it — a fresh DB (no entries) gets no foods, configs or recipes
+    # from this migration. Food 7 is the one exception: it belongs
+    # to the dosa product, so it is created when the product exists.
+    # Food 1 Coffee Shake (16oz, 595 kcal verified) + config 1.
+    coffee_ids = matching_entries("%Coffee Shake%")
+    if coffee_ids:
+        food1, _ = make_food(
+            1, "Coffee Shake", "Joe & The Juice", 16, "oz", "verified",
+            "Joe & The Juice app nutrition screen", "%Coffee Shake%",
+            category=("food", "Drinks"))
+        config1, _ = make_config(
+            1, "Coffee Shake 16oz + Vanilla Milk + Extra Collagen & Whey",
+            food1, "Joe & The Juice", "Joe & The Juice, 60 Bold Street",
+            "16 oz", coffee_ids[0],
+            "verified", "Joe & The Juice app nutrition screen")
+        if config1:
+            for addon in ("Vanilla Milk",
+                          "Extra Collagen & Whey Protein"):
+                conn.execute(
+                    "INSERT OR IGNORE INTO config_addons"
+                    " (config_id, addon_name)"
+                    " SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM"
+                    " config_addons WHERE config_id = ?"
+                    " AND addon_name = ?)",
+                    (config1, addon, config1, addon))
+        n = link_entries(coffee_ids, food_id=food1, config_id=config1)
+        report["linked"]["coffee_shake"] = n
+        log(f"011 food 1 Coffee Shake + config 1: {n} entries linked "
+            f"({coffee_ids})")
+    else:
+        log("011 no Coffee Shake entries — food 1 / config 1 skipped")
+
+    # Food 2 Chicken Cruncher (268 kcal) + config 3.
+    cruncher_ids = matching_entries("%Chicken Cruncher%")
+    if cruncher_ids:
+        food2, _ = make_food(
+            2, "Chicken Cruncher", "Popeyes", 1, "piece", "published",
+            "Popeyes UK nutrition (current recipe)",
+            "%Chicken Cruncher%")
+        config3, _ = make_config(
+            3, "Chicken Cruncher", food2, "Popeyes", "Popeyes",
+            "1 piece", cruncher_ids[0],
+            "published", "Popeyes UK nutrition (current recipe)")
+        n = link_entries(cruncher_ids, food_id=food2, config_id=config3)
+        report["linked"]["chicken_cruncher"] = n
+        log(f"011 food 2 Chicken Cruncher + config 3: {n} entries "
+            f"linked ({cruncher_ids})")
+    else:
+        log("011 no Chicken Cruncher entries — food 2 / config 3 skipped")
+
+    # Food 3 Egg fried rice (home-cooked, 260 kcal estimated) +
+    # recipe 1 (1 egg 70 + 115g cooked rice 150 + 1 tsp oil 40).
+    rice_ids = matching_entries("%Egg fried rice%")
+    if rice_ids:
+        food3, _ = make_food(
+            3, "Egg fried rice", None, 1, "serving", "estimated",
+            "Estimated from ingredients", "%Egg fried rice%")
+        recipe1, _ = make_recipe(
+            1, "Egg fried rice", 1, 260, 6, 40.5, 7.5, "estimated",
+            "1 egg + 115 g cooked rice + 1 tsp oil, from foods library")
+        for qty, unit, kcal in ((1, "egg", 70), (115, "g", 150),
+                                (1, "tsp", 40)):
+            conn.execute(
+                "INSERT OR IGNORE INTO recipe_ingredients"
+                " (recipe_id, product_id, qty, unit, kcal)"
+                " SELECT ?, NULL, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM"
+                " recipe_ingredients WHERE recipe_id = ? AND qty = ?"
+                " AND unit = ? AND kcal = ?)",
+                (recipe1, qty, unit, kcal, recipe1, qty, unit, kcal))
+        # Entry 7's batch link stays NULL on purpose: stock is manual
+        # only, and no batch deduction is invented here.
+        n = link_entries(rice_ids, food_id=food3, recipe_id=recipe1)
+        report["linked"]["egg_fried_rice"] = n
+        log(f"011 food 3 Egg fried rice + recipe 1: {n} entries linked "
+            f"({rice_ids}); batch link left NULL (manual-only stock)")
+    else:
+        log("011 no Egg fried rice entries — food 3 / recipe 1 skipped")
+
+    # Recipe 2 Dosa (8 servings, 140 kcal each) -> entry 9 + batch 1.
+    # Per-serving macros are entry 9's totals / 8 (32/8, 208/8,
+    # 28/8) — arithmetic on the real entry, not a new estimate.
+    dosa_ids = matching_entries("%Dosa%")
+    if dosa_ids:
+        recipe2, _ = make_recipe(
+            2, "Dosa (from Delight batter)", 8, 140, 4, 26, 3.5,
+            "estimated",
+            "1 pack batter makes about 8 dosas; 140 kcal each from foods library")
+        n = 0
+        for entry_id in dosa_ids:
+            cur = conn.execute(
+                "UPDATE calorie_entries SET recipe_id = ?, batch_id = ?"
+                " WHERE id = ?", (recipe2, dosa_batch_id, entry_id))
+            n += cur.rowcount
+        report["linked"]["dosa"] = n
+        log(f"011 recipe 2 Dosa: {n} entries linked ({dosa_ids}), "
+            f"batch {dosa_batch_id}")
+    else:
+        log("011 no Dosa entries — recipe 2 skipped")
+
+    # Recipe 3 Roasted channa chutney (1 serving, 180 kcal).
+    chutney_ids = matching_entries("%chutney%")
+    if chutney_ids:
+        recipe3, _ = make_recipe(
+            3, "Roasted channa chutney", 1, 180, 7, 14, 10, "estimated",
+            "Small bowl (~120g), estimated from Slurrp's chana dal "
+            "chutney (154 kcal/serving)")
+        n = link_entries(chutney_ids, recipe_id=recipe3)
+        report["linked"]["chutney"] = n
+        log(f"011 recipe 3 Roasted channa chutney: {n} entries linked "
+            f"({chutney_ids})")
+    else:
+        log("011 no chutney entries — recipe 3 skipped")
+
+    # Food 4 Greggs Cream Éclair (323 kcal, 81g).
+    eclair_ids = matching_entries("%clair%")
+    if eclair_ids:
+        food4, _ = make_food(
+            4, "Greggs Cream Éclair", "Greggs", 81, "g", "verified",
+            "Greggs app", "%clair%")
+        n = link_entries(eclair_ids, food_id=food4)
+        report["linked"]["eclair"] = n
+        log(f"011 food 4 Greggs Cream Éclair: {n} entries linked "
+            f"({eclair_ids})")
+    else:
+        log("011 no éclair entries — food 4 skipped")
+
+    # Food 5 ODEON Large Mixed Popcorn (736 kcal for the 60% share,
+    # ~179g of the 298g tub).
+    popcorn_ids = matching_entries("%Popcorn%")
+    if popcorn_ids:
+        food5, _ = make_food(
+            5, "ODEON Large Mixed Popcorn", "ODEON", 179, "g", "published",
+            "ODEON nutrition guide (Sept 2026)", "%Popcorn%")
+        n = link_entries(popcorn_ids, food_id=food5)
+        report["linked"]["popcorn"] = n
+        log(f"011 food 5 ODEON Large Mixed Popcorn: {n} entries linked "
+            f"({popcorn_ids})")
+    else:
+        log("011 no Popcorn entries — food 5 skipped")
+
+    # Food 6 Chocolate Puff biscuits (204 kcal for 3 biscuits, 42g).
+    # Per-100g is from the pack's own label (486 kcal, protein 6.6,
+    # carbs 70, sugars 33, fat 20, sat 10, salt 0.72g -> sodium
+    # 288mg by the R3 rule); per-serving is from entry 8. Brand is
+    # blank — the pack has no brand name.
+    puff_ids = matching_entries("%Chocolate Puff%")
+    if puff_ids:
+        food6, _ = make_food(
+            6, "Chocolate Puff biscuits", None, 3, "biscuits", "verified",
+            "Pack nutrition label", "%Chocolate Puff%",
+            per_100g=(486, 6.6, 70, 33, 20, 10, None, 288),
+            notes="3 biscuits = 42g; 2 biscuits = 28g = 138 kcal")
+        n = link_entries(puff_ids, food_id=food6)
+        report["linked"]["chocolate_puff"] = n
+        log(f"011 food 6 Chocolate Puff biscuits: {n} entries linked "
+            f"({puff_ids})")
+    else:
+        log("011 no Chocolate Puff entries — food 6 skipped")
+
+    # Food 7 Delight Dosa batter (per-100g estimate 150 kcal) —
+    # no entry links; it is the dosa product's nutrition.
+    if dosa_product_id:
+        food7, _ = make_food(
+            7, "Delight Dosa batter", "Delight", None, None, "estimated",
+            "Packet / estimate — check packet", None,
+            per_100g=(150, 4, 28, None, None, None, None, None))
+        conn.execute(
+            "UPDATE products SET food_id = ? WHERE id = ?",
+            (food7, dosa_product_id))
+        log(f"011 food 7 Delight Dosa batter linked to product "
+            f"{dosa_product_id}")
+    else:
+        log("011 no dosa product — food 7 skipped")
+    report["created"]["foods"] = conn.execute(
+        "SELECT COUNT(*) FROM foods").fetchone()[0]
+    report["created"]["configs"] = conn.execute(
+        "SELECT COUNT(*) FROM saved_configs").fetchone()[0]
+    report["created"]["recipes"] = conn.execute(
+        "SELECT COUNT(*) FROM recipes").fetchone()[0]
+
+    # -- 6. budget_categories backfill, then drop the dead columns ---
+    n_bc = 0
+    if _column_exists(conn, "budgets", "categories"):
+        for budget_id, _name, categories in conn.execute(
+                "SELECT id, name, categories FROM budgets"):
+            for cat_name in (categories or "").split(","):
+                cat_name = cat_name.strip()
+                if not cat_name:
+                    continue
+                cat_id = cats.get(("transaction", cat_name))
+                if cat_id:
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO budget_categories"
+                        " (budget_id, category_id) VALUES (?, ?)",
+                        (budget_id, cat_id))
+                    n_bc += cur.rowcount
+                else:
+                    log(f"011 budget {_name}: category '{cat_name}' "
+                        f"has no transaction category — skipped")
+    # Fallback for budgets with no links yet (fresh DBs: migration
+    # 006 seeds budgets without a categories column, so there is no
+    # text to read — the seed data is the source instead).
+    for name, categories, _daily, _pot, _roll, _s, _e, _n in BUDGET_SEED:
+        row = conn.execute(
+            "SELECT id FROM budgets WHERE name = ?", (name,)).fetchone()
+        if not row:
+            continue
+        have = conn.execute(
+            "SELECT COUNT(*) FROM budget_categories WHERE budget_id = ?",
+            (row[0],)).fetchone()[0]
+        if have:
+            continue
+        for cat_name in categories.split(","):
+            cat_id = cats.get(("transaction", cat_name.strip()))
+            if cat_id:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO budget_categories"
+                    " (budget_id, category_id) VALUES (?, ?)",
+                    (row[0], cat_id))
+                n_bc += cur.rowcount
+    report["created"]["budget_categories"] = conn.execute(
+        "SELECT COUNT(*) FROM budget_categories").fetchone()[0]
+    log(f"011 budget_categories rows: {report['created']['budget_categories']}")
+    for col in ("categories", "period_start", "period_end"):
+        if _column_exists(conn, "budgets", col):
+            conn.execute(f"ALTER TABLE budgets DROP COLUMN {col}")
+            log(f"011 budgets.{col} dropped")
+
+    # -- 7. accounts: opening balances (audit O2) --------------------
+    n_open = 0
+    for name, _type, balance, _notes in seeds.ACCOUNT_SEED:
+        cur = conn.execute(
+            "UPDATE accounts SET opening_balance = ?,"
+            " opened_at = '2026-11-30' WHERE name = ?"
+            " AND opening_balance IS NULL", (balance, name))
+        n_open += cur.rowcount
+    log(f"011 accounts opening balances set: {n_open} seeded account(s); "
+        f"accounts added later via the API keep opening_balance NULL")
+
+    # -- 8. drop the replaced text / redundant columns ---------------
+    # (Only now — every backfill above has already read them.)
+    for table, col in (
+            ("transactions", "category"), ("transactions", "account"),
+            ("calorie_entries", "weekday"), ("calorie_entries", "energy_kj"),
+            ("calorie_entries", "discount"), ("calorie_entries", "salt_g"),
+            ("work_days", "weekday")):
+        if _column_exists(conn, table, col):
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
+            log(f"011 {table}.{col} dropped")
+    log("011 kept (deferred tidy-up, not this migration): "
+        "calorie_entries brand/outlet/address/addons/milk_base/"
+        "ingredients/size_portion/category, nutrition_basis, "
+        "entry_source")
+
+    # -- 9. after report ----------------------------------------------
+    after = {t: table_count(t) for t in before}
+    n_cat_linked = conn.execute(
+        "SELECT COUNT(*) FROM transactions WHERE category_id IS NOT NULL"
+        ).fetchone()[0]
+    n_cat_null = conn.execute(
+        "SELECT COUNT(*) FROM transactions WHERE category_id IS NULL"
+        ).fetchone()[0]
+    n_cat_null_noted = conn.execute(
+        "SELECT COUNT(*) FROM transactions WHERE category_id IS NULL"
+        " AND note LIKE '%[011:%'").fetchone()[0]
+    log(f"011 after: {after}")
+    log(f"011 category coverage: {n_cat_linked} transactions have a "
+        f"category_id, {n_cat_null} are NULL "
+        f"({n_cat_null_noted} of them carry an [011: ...] note — the "
+        f"rest never had a text category)")
+    stock = None
+    if dosa_batch_id:
+        stock = conn.execute(
+            "SELECT qty_remaining, status FROM grocery_batch_stock"
+            " WHERE batch_id = ?", (dosa_batch_id,)).fetchone()
+        log(f"011 dosa batch {dosa_batch_id} computed stock: "
+            f"{tuple(stock) if stock else None} "
+            f"(expect (1.0, 'partially_used'))")
+    for line in lines:
+        print("  " + line)
+    report["after"] = after
+    report["category_coverage"] = (n_cat_linked, n_cat_null)
+    report["dosa_stock"] = tuple(stock) if stock else None
+    return report
 
 
 def seed_agents(conn):
@@ -364,27 +1362,11 @@ def seed_agents(conn):
 # are already post-spend, so existing transactions are NEVER
 # deducted again. The planned top-ups (£67.50 Savings -> Personal
 # Budget, £135.00 Savings -> Combined Budget) are NOT pre-applied.
-ACCOUNT_SEED = [
-    ("Revolut Main", "main", 0.00,
-     "Main account — money is moved here from a pot before paying by card"),
-    ("Revolut Credit Budget", "savings", 0.00,
-     "Money set aside to pay back the credit card"),
-    ("Revolut Personal Budget", "savings", 0.00,
-     "Food at work"),
-    ("Revolut Savings", "savings", 2195.71,
-     "Council tax, rent and leftover shopping money"),
-    ("Revolut Combined Budget", "savings", 0.00,
-     "Groceries, restaurants and online food orders"),
-    ("Revolut Combined Extra", "savings", 0.00,
-     "Unspent daily budget rolls over here"),
-    ("Revolut Joint", "main", 0.00,
-     "Shared joint account"),
-    ("Lloyds Bank", "linked", 0.00,
-     "Linked bank account"),
-    ("PayPal", "wallet", 1.54, "PayPal balance"),
-    ("Aqua Credit Card", "credit", 0.00,
-     "Credit card"),
-]
+# The rows live in dashboard/seeds.py (the single home for seed
+# data — audit O2); migrate.py imports them, it does not copy them.
+# The seeded balance IS the opening balance: seed_accounts stores
+# it in accounts.opening_balance as well, so the stored balance is
+# fully reconcilable (expected = opening + movements).
 
 # (name, categories, daily_target, pot account name, rollover account
 # name or None, period_start, period_end, notes). First budget period
@@ -414,19 +1396,38 @@ DROPPED_SETTINGS = ("budget_period_start", "budget_period_end")
 
 
 def seed_accounts(conn):
-    """Insert the ten account rows if missing; never overwrite live rows."""
+    """Insert the ten account rows if missing; never overwrite live rows.
+
+    opening_balance is the seeded balance (the 2026-11-30
+    consolidation values from seeds.py) and opened_at is the day
+    they were seeded — so a fresh DB is reconcilable from day one.
+    Accounts added later via the API keep opening_balance NULL
+    (unknown); migration 011 backfills the seeded ones on live DBs.
+    """
+    seeds = _load_seeds()
     n = 0
-    for name, type_, balance, notes in ACCOUNT_SEED:
+    for name, type_, balance, notes in seeds.ACCOUNT_SEED:
         cur = conn.execute(
-            "INSERT OR IGNORE INTO accounts (name, type, balance, notes) "
-            "VALUES (?,?,?,?)", (name, type_, balance, notes))
+            "INSERT OR IGNORE INTO accounts "
+            "(name, type, balance, opening_balance, opened_at, notes) "
+            "VALUES (?,?,?,?,?,?)",
+            (name, type_, balance, balance, "2026-11-30", notes))
         n += cur.rowcount
     return n
 
 
 def seed_budgets(conn):
     """Insert the two daily budgets if missing (pot/rollover resolved
-    by account name); never overwrite live rows."""
+    by account name); never overwrite live rows.
+
+    v11 shape: no categories / period_start / period_end columns —
+    the category links are written by migration 011 (from the
+    budgets.categories text where it exists, else from BUDGET_SEED
+    by budget name), and the period is computed live from the
+    salary anchor day. BUDGET_SEED still carries the category
+    strings and the first period dates, because 011's fallback
+    needs them.
+    """
     n = 0
     for name, categories, daily, pot, rollover, start, end, notes in BUDGET_SEED:
         pot_id = None
@@ -441,10 +1442,14 @@ def seed_budgets(conn):
             roll_id = row[0] if row else None
         cur = conn.execute(
             "INSERT OR IGNORE INTO budgets "
-            "(name, categories, daily_target, pot_account_id, "
-            " rollover_account_id, period_start, period_end, notes) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (name, categories, daily, pot_id, roll_id, start, end, notes))
+            "(name, daily_target, pot_account_id, "
+            " rollover_account_id, notes, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            # created_at is the true creation date (30 Nov — the
+            # first period's start), not the seed run date: the
+            # rollover floor in _rollover_due must not shift when
+            # the seed runs on a later day.
+            (name, daily, pot_id, roll_id, notes, start))
         n += cur.rowcount
     for key, value in BUDGET_SETTINGS:
         conn.execute(
@@ -481,15 +1486,16 @@ WORK_SEED = [
 def seed_work_days(conn):
     """Insert the seeded work days if missing; link December rows to
     their finance transactions by booking ref in transactions.note.
-    Never overwrites live rows; linking only fills NULL purchase_ids."""
+    Never overwrites live rows; linking only fills NULL purchase_ids.
+    v11: no weekday column (it is the date, spelled out)."""
     n = 0
     for work_date, weekday, status, ref, notes in WORK_SEED:
         cur = conn.execute(
             "INSERT OR IGNORE INTO work_days "
-            "(work_date, weekday, start_time, end_time, break_minutes, "
+            "(work_date, start_time, end_time, break_minutes, "
             " work_minutes, transport_status, ticket_ref, notes) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            (work_date, weekday, "09:00", "17:30", 60, 450, status, ref, notes))
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (work_date, "09:00", "17:30", 60, 450, status, ref, notes))
         n += cur.rowcount
     # Link covered days to the finance row whose note holds the ref.
     # November refs match nothing (no finance rows) — they stay NULL.
@@ -512,7 +1518,11 @@ def counts(conn):
                   "settings", "bills", "agents", "agent_events",
                   "upload_queue", "agent_messages", "agent_tasks",
                   "work_days", "payslips", "accounts", "budgets",
-                  "transfers"):
+                  "transfers", "shops", "categories", "products",
+                  "grocery_batches", "grocery_events", "waste_reasons",
+                  "foods", "saved_configs", "config_addons", "recipes",
+                  "recipe_ingredients", "budget_categories",
+                  "shop_aliases", "product_barcodes"):
         try:
             out[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         except sqlite3.Error:
@@ -521,7 +1531,7 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 10")
+    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 11")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -551,6 +1561,16 @@ def main():
                 print(f"  skip migration {sql_file} (already at v{target})")
                 continue
             print(f"Applying {sql_file} (v{target})...")
+            # Migration 011 is one transaction (B20: the column drops
+            # and the query switch land together, and a failure
+            # anywhere rolls the whole redesign back). BEGIN here so
+            # the DDL statements AND the data half below commit (or
+            # roll back) together; the loop's commit at the end of
+            # this iteration is the single commit. An exception
+            # anywhere in this iteration closes the connection
+            # without committing, which rolls it all back.
+            if target == 11 and not conn.in_transaction:
+                conn.execute("BEGIN")
             for label, sql, already in statements:
                 if already(conn):
                     print(f"  skip (already present): {label}")
@@ -569,6 +1589,8 @@ def main():
                 seeded_budgets = seed_budgets(conn)
                 print(f"  seeded accounts: {seeded_accts} new row(s), "
                       f"budgets: {seeded_budgets} new row(s)")
+            if target == 11:
+                migrate_011_data(conn)
             conn.execute(f"PRAGMA user_version={target}")
             conn.commit()
             version = target
@@ -607,7 +1629,7 @@ def main():
         _bt = before["transfers"] if isinstance(before["transfers"], int) else 0
         assert after["transfers"] == _bt, \
             f"transfers row count changed: {_bt} -> {after['transfers']}"
-        print("Migrations applied — user_version 10. Row counts preserved, "
+        print("Migrations applied — user_version 11. Row counts preserved, "
               "5 agents seeded, 10 work days seeded, 10 accounts + "
               "2 budgets seeded.")
     finally:

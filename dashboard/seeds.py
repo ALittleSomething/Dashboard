@@ -116,3 +116,50 @@ BUDGET_SETTINGS = [
 # Settings keys that used to be seeded and are now dropped: init_db
 # deletes these on startup so no stale value survives anywhere.
 DROPPED_SETTINGS = ("budget_period_start", "budget_period_end")
+
+# Shops (v11): one list shared by money and groceries. (name, kind,
+# notes). A shop is created the first time it is used; these three are
+# the ones already in the live data.
+SHOP_SEED = [
+    ("Tesco", "supermarket", None),
+    ("SpiceMarket", "market", "Dosa batter, Church Street, Liverpool"),
+    ("Joe & The Juice", "takeaway", "60 Bold Street, Liverpool"),
+]
+
+# Categories (v11): one editable list for groceries, food and money.
+# (name, kind, colour). The same name may exist under different kinds
+# — UNIQUE(name, kind) in the schema — so grocery "Drinks"/"Snacks"
+# and food "Drinks"/"Snacks" are four separate rows, one per kind.
+CATEGORY_SEED = [
+    # grocery
+    ("Batter & flour", "grocery", "amber"),
+    ("Eggs & dairy", "grocery", "yellow"),
+    ("Rice & grains", "grocery", "brown"),
+    ("Fruit & veg", "grocery", None),
+    ("Meat", "grocery", None),
+    ("Drinks", "grocery", None),
+    ("Snacks", "grocery", None),
+    ("Household", "grocery", None),
+    # transaction (same order as the old TX_CATEGORIES list)
+    ("Groceries", "transaction", "green"),
+    ("Eating out", "transaction", "orange"),
+    ("Takeaway", "transaction", "red"),
+    ("Work food", "transaction", "teal"),
+    ("Transport", "transaction", None),
+    ("Bills", "transaction", None),
+    ("Shopping", "transaction", None),
+    ("Other", "transaction", None),
+    # food
+    ("Drinks", "food", "blue"),
+    ("Snacks", "food", None),
+]
+
+# Waste reasons (v11): the user-editable "why was it wasted?" list.
+# (label,) — is_active defaults to 1.
+WASTE_REASON_SEED = [
+    ("Past expiry date",),
+    ("Gone off before the date",),
+    ("Damaged / cracked",),
+    ("Thrown away — didn't use it",),
+    ("Other (write a note)",),
+]

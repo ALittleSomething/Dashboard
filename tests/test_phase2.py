@@ -175,11 +175,11 @@ class StubOllama(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
-        assert body.get("model") == "llava", body.get("model")
+        assert body.get("model") == "llava:latest", body.get("model")
         assert body.get("images"), "no images sent to vision"
         assert body.get("stream") is False
         text = CANNED[self.mode]()
-        self._json({"model": "llava", "response": text, "done": True})
+        self._json({"model": "llava:latest", "response": text, "done": True})
 
 
 # ---------------------------------------------------------------- servers
@@ -206,7 +206,7 @@ def main():
     check("migrate.py exits 0", r.returncode == 0, r.stderr[-300:])
     conn = sqlite3.connect(DB)
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("migration stamps user_version 10", v == 10, f"got {v}")
+    check("migration stamps user_version 11", v == 11, f"got {v}")
     check("3 calorie entries preserved", conn.execute(
         "SELECT COUNT(*) FROM calorie_entries").fetchone()[0] == 3)
     check("1,599 kcal preserved", conn.execute(
@@ -232,7 +232,7 @@ def main():
         [sys.executable, os.path.join(REPO, "migrations", "migrate.py"),
          "--db", DB], capture_output=True, text=True)
     check("migration re-run is a clean no-op",
-          r.returncode == 0 and "Already at user_version 10" in r.stdout,
+          r.returncode == 0 and "Already at user_version 11" in r.stdout,
           r.stdout[-200:])
 
     # -- 2. start the app ---------------------------------------------
@@ -372,7 +372,7 @@ def main():
 
     def counts():
         c = requests.get(base + "/api/summary", headers=hdr).json()["totals"]
-        return c["grocery_items"], c["transactions"], c["entries"]
+        return c["grocery_batches"], c["transactions"], c["entries"]
 
     # 5a. groceries (item2 is pending, kind auto)
     StubOllama.mode = "groceries"
@@ -392,7 +392,7 @@ def main():
     check("1 shopping transaction written + linked", t == 1, f"got {t}")
     items = requests.get(base + "/api/groceries", headers=hdr).json()
     check("grocery rows carry store + expiry + purchase link",
-          all(i["store"] == "Tesco" and i["expiry_date"] and i["purchase_id"]
+          all(i["shop_name"] == "Tesco" and i["expiry_date"] and i["purchase_id"]
               for i in items), json.dumps(items)[:300])
     check("milk got the fridge storage inference",
           any(i["name"] == "Semi-skimmed milk" and i["storage"] == "fridge"

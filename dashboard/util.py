@@ -38,9 +38,13 @@ def as_int(value):
 def fmt_num(value):
     if value is None:
         return "—"
-    if float(value) == int(float(value)):
-        return str(int(float(value)))
-    return f"{float(value):g}"
+    # Display precision: computed stock is pack fractions (2 eggs used
+    # of 15 = 0.8667 cartons left), so round the float noise away —
+    # "13 of 15 eggs", never "13.0005".
+    value = round(float(value), 2)
+    if value == int(value):
+        return str(int(value))
+    return f"{value:g}"
 
 
 def fmt_money(value):

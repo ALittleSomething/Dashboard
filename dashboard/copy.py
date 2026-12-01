@@ -33,7 +33,6 @@ template string is next edited, move it into TEMPLATE.
 CAL_FIELDS = [
     ("entry_date", "Date", "date"),
     ("time_eaten", "Time eaten", "time"),
-    ("weekday", "Weekday", "text"),
     ("meal", "Meal / occasion", "text"),
     ("brand", "Brand", "text"),
     ("outlet", "Outlet / place", "text"),
@@ -46,7 +45,6 @@ CAL_FIELDS = [
     ("milk_base", "Milk / base choice", "text"),
     ("addons", "Add-ons / extras", "text"),
     ("other_customisations", "Other customisations", "text"),
-    ("energy_kj", "Energy (kJ)", "number"),
     ("kcal", "Total kcal", "number"),
     ("protein_g", "Protein (g)", "number"),
     ("carbs_g", "Carbs (g)", "number"),
@@ -55,12 +53,10 @@ CAL_FIELDS = [
     ("saturated_fat_g", "Saturated fat (g)", "number"),
     ("fibre_g", "Fibre (g)", "number"),
     ("sodium_mg", "Sodium (mg)", "number"),
-    ("salt_g", "Salt (g)", "number"),
     ("allergens", "Allergens", "text"),
     ("data_confidence", "Data confidence / source type", "text"),
     ("nutrition_basis", "Nutrition basis / source detail", "textarea"),
     ("price_listed", "Price listed (£)", "number"),
-    ("discount", "Discount (£)", "number"),
     ("amount_paid", "Amount paid (£)", "number"),
     ("how_paid", "How paid / discount", "text"),
     ("points_shown", "Points shown", "number"),
@@ -210,6 +206,47 @@ ERR_NOTHING_TO_UPDATE = "nothing to update"
 ERR_NAME_REQUIRED = "name is required"
 ERR_INVALID_TYPE = "invalid type"
 
+# Groceries / foods / configs / recipes (v11)
+ERR_SHOP_NOT_FOUND = "shop not found"
+ERR_SHOP_REFERENCED = "shop is referenced by transactions or batches"
+ERR_CATEGORY_NOT_FOUND = "category not found"
+ERR_CATEGORY_KIND = "category kind must be grocery, transaction or food"
+ERR_CATEGORY_WRONG_KIND = "category is not a {kind} category"
+ERR_CATEGORY_REFERENCED = "category is referenced and cannot be deleted — retire it instead"
+ERR_PRODUCT_NOT_FOUND = "product not found"
+ERR_PRODUCT_REFERENCED = "product is referenced by batches or recipes"
+ERR_BATCH_NOT_FOUND = "batch not found"
+ERR_BATCH_HAS_EVENTS = "batch has stock events — throw it away instead of deleting it"
+ERR_BATCH_QTY = "quantity must be greater than zero"
+ERR_BATCH_UNIT = "unit must be the batch unit or the contents unit"
+ERR_BATCH_USE_TOO_MUCH = "quantity exceeds what is left in this batch"
+ERR_BATCH_EXPIRED_USE = "this batch expired on {date} — use it anyway?"
+ERR_EVENT_TYPE = "invalid event type"
+ERR_WASTE_REASON_NOT_FOUND = "waste reason not found"
+ERR_FOOD_NOT_FOUND = "food not found"
+ERR_FOOD_REFERENCED = "food is referenced by configs or entries"
+ERR_CONFIG_NOT_FOUND = "saved config not found"
+ERR_RECIPE_NOT_FOUND = "recipe not found"
+ERR_BARCODE_REQUIRED = "barcode is required"
+ERR_NO_MATCH = "no match found"
+ERR_AMBIGUOUS_MATCH = "more than one match — pick one"
+ERR_REFUND_ORIGINAL_NOT_FOUND = "original transaction not found"
+ERR_KCAL_MISMATCH = ("kcal differs from the linked per-serving total "
+                     "by more than rounding")
+
+# Flags returned (not errors) when logging food
+FLAG_ALREADY_LOGGED = "Already logged today at {time} — log again?"
+FLAG_CONFIG_CHANGED = ("This now shows {new_kcal} kcal, your saved config "
+                       "says {old_kcal} — update it?")
+FLAG_SAVE_RECIPE = "You have logged {name} twice — save it as a recipe?"
+FLAG_MISSING_CALORIES = "{n} {entries} missing calories"
+FLAG_NO_PRICE_WASTE = "£{amount} + {n} items with no price"
+FLAG_USE_SUGGESTION = "You used {qty} {unit} — deduct from {batch}?"
+
+# Salt is sodium x 0.0025, always (audit R3) — the one place the
+# factor lives in the app. Display rounds to 2 decimals.
+SALT_FROM_SODIUM = 0.0025
+
 # Format templates (use .format(...) at the call site).
 ERR_MISSING_FIELDS = "Missing required fields: {fields}"
 ERR_MISSING_FIELDS_API = "missing required fields: {fields}"
@@ -311,4 +348,61 @@ TEMPLATE = {
     "ask_placeholder": "Ask FRIDAY… e.g. restart jellyfin, how's the disk?",
     "file_hint": "JPG, PNG, WebP or GIF · several photos of one shop or meal are fine.",
     "delete_tx_confirm": "Delete this transaction? Linked food and grocery items will be unlinked, not deleted.",
+    # ask-for-a-view (design §12b part c)
+    "ask_title": "Ask for a view",
+    "ask_hint": "Ask in plain words — a chart or table is built from your data.",
+    "ask_box_placeholder": "e.g. what did I waste this month? spend at Tesco in November",
+    "ask_no_match": "No view matches that question yet.",
+    "ask_waste_title": "Waste — {month}",
+    "ask_shop_title": "Spend at {shop} — {month}",
+    "ask_shop_title_all": "Spend by shop — {month}",
+    "ask_category_title": "Spend by category — {month}",
+    "ask_calories_title": "Calories — last 14 days",
+    "ask_calories_note": "{kcal} kcal over {days} logged days · {avg} kcal per logged day",
+    "ask_stock_title": "Fridge & stock — expiring soon",
+    "ask_stock_empty": "Nothing expiring in the next 7 days.",
+    "ask_try": "Try one of these:",
+    # groceries tab (design §7, three levels)
+    "groc_level1_hint": "Categories — tap one to see its products",
+    "groc_recent": "Recently added",
+    "groc_no_expiry": "No expiry",
+    "groc_in_stock": "in stock",
+    "groc_use_some": "Use some",
+    "groc_use_all": "Mark all used",
+    "groc_throw_away": "Expired / throw away",
+    "groc_why": "Why?",
+    "groc_note_optional": "Note (optional)",
+    "groc_events": "What happened to this batch",
+    "groc_price_history": "Price history",
+    "groc_batches": "Batches",
+    "groc_contents_left": "left",
+    "groc_past_expiry_warn": "This expiry date is in the past — is that right? Short-dated bargains are real, so this is a warning, not a block.",
+    "groc_expired_group": "Expired — still here for 30 days",
+    # calories tab — one-tap starting points
+    "cal_start": "Start from",
+    "cal_start_config": "Saved config",
+    "cal_start_recipe": "Recipe",
+    "cal_start_food": "Food",
+    "cal_foods_library": "Foods library",
+    "cal_foods_search": "Search foods by name or brand…",
+    "cal_missing_kcal": "{n} {entries} missing calories",
+    "cal_kcal_warn": "kcal differs from the linked per-serving total — check the numbers",
+    "cal_dup_logged": "Already logged today at {time} — log again?",
+    "cal_deduct_offer": "Stock suggestion — confirm to deduct, or ignore:",
+    # monthly page
+    "monthly_title": "Monthly",
+    "monthly_hint": "Calendar month for spending and food · budgets anchor to the salary date (28th → 27th)",
+    "monthly_money": "Money",
+    "monthly_food": "Food",
+    "monthly_groceries": "Groceries",
+    "monthly_work": "Work",
+    "monthly_gross_net": "Gross {gross} · refunds {refunds} · net {net}",
+    # library (generic screens)
+    "library_title": "Library",
+    "library_hint": "Shops, categories, products, foods, configs and recipes — the lists everything else points at.",
+    "library_back": "Back to dashboard",
+    "library_add": "Add",
+    "library_edit": "Edit",
+    "library_delete": "Delete",
+    "library_retire_note": "Configs are retired, never deleted — history keeps working off their own totals.",
 }

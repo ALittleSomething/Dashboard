@@ -77,8 +77,16 @@ class FakeAPI:
     def list_accounts(self):
         return [{"id": 1, "name": "Revolut Main"}]
 
-    def post_transaction(self, payment, account_id=None):
-        self.posted.append(payment)
+    def list_categories(self, kind="transaction"):
+        return [{"id": 1, "name": "Transport", "kind": "transaction"},
+                {"id": 4, "name": "Groceries", "kind": "transaction"}]
+
+    def resolve_shop(self, merchant):
+        return {"shop_id": None, "match": None, "suggestion": None}
+
+    def post_transaction(self, payment, account_id=None, shop_id=None,
+                         category_id=None):
+        self.posted.append((payment, account_id, shop_id, category_id))
         return {"id": 99}
 
 
@@ -444,6 +452,79 @@ class TestMainLastSuccessfulRun(unittest.TestCase):
         months = api_holder["api"].months_asked
         self.assertIn(old_date.strftime("%Y-%m"), months)
         self.assertIn(today.strftime("%Y-%m"), months)
+
+
+class TestMainShopCategoryResolve(unittest.TestCase):
+    """main() resolves shop_id + category_id through the API when
+    posting (audit C2/B20) — and never invents a shop."""
+
+    def _tmp_state(self, initial=None):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(initial or {"processed_ids": []}, f)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def _run_post(self, state_path, api_cls):
+        triage, body = _uber_triage_and_body()
+        out, err = io.StringIO(), io.StringIO()
+        api_holder = {}
+
+        class RecordingAPI(api_cls):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                api_holder["api"] = self
+
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err), \
+                mock.patch.object(gsync, "DashboardAPI", RecordingAPI), \
+                mock.patch.object(gsync, "search_gmail",
+                                  return_value=triage), \
+                mock.patch.object(gsync, "read_gmail", return_value=body):
+            rc = main(["--post", "--state", state_path, "--since-days",
+                       "3"])
+        return rc, out.getvalue(), err.getvalue(), api_holder.get("api")
+
+    def test_post_carries_resolved_category_id_no_shop(self):
+        # Uber (Merseyrail) matches no shop; Transport resolves to id 1.
+        path = self._tmp_state()
+        rc, out, err, api = self._run_post(path, FakeAPI)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(api.posted), 1)
+        payment, account_id, shop_id, category_id = api.posted[0]
+        self.assertEqual(payment["merchant"], "Uber (Merseyrail)")
+        self.assertIsNone(shop_id)
+        self.assertEqual(category_id, 1)
+        self.assertIn("category_id=1", out)
+        self.assertIn("shop_id=None", out)
+
+    def test_post_carries_resolved_shop_id(self):
+        class ShopAPI(FakeAPI):
+            def resolve_shop(self, merchant):
+                return {"shop_id": 7, "match": "alias_exact",
+                        "suggestion": None}
+
+        path = self._tmp_state()
+        rc, out, err, api = self._run_post(path, ShopAPI)
+        self.assertEqual(rc, 0)
+        _payment, _aid, shop_id, category_id = api.posted[0]
+        self.assertEqual(shop_id, 7)
+        self.assertEqual(category_id, 1)
+
+    def test_unreachable_shop_api_posts_without_shop_and_notes_it(self):
+        class DownAPI(FakeAPI):
+            def resolve_shop(self, merchant):
+                return None  # API unreachable
+
+        path = self._tmp_state()
+        rc, out, err, api = self._run_post(path, DownAPI)
+        self.assertEqual(rc, 0)
+        payment, _aid, shop_id, _cat = api.posted[0]
+        self.assertIsNone(shop_id)
+        self.assertIn("[shop unresolved", payment["note"])
+        self.assertIn("WARN", err)
+        self.assertIn("shop resolve failed", err)
 
 
 class TestLoadState(unittest.TestCase):

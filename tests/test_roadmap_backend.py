@@ -95,6 +95,26 @@ def build_v8_db(path):
     (account_id NULL, dated before the accounts were created)."""
     app_mod.init_db()
     conn = sqlite3.connect(path)
+    # The v11 schema.sql has no grocery_items table and no
+    # transactions.category / account columns, so the v8 shape is
+    # re-created here: the grocery table WITHOUT pack_date (that is
+    # what migration 009 adds), plus the two dropped text columns.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS grocery_items ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " name TEXT NOT NULL, quantity REAL, unit TEXT,"
+        " purchase_id INTEGER REFERENCES transactions(id)"
+        " ON DELETE SET NULL,"
+        " store TEXT, price REAL, expiry_date TEXT,"
+        " storage TEXT, status TEXT NOT NULL DEFAULT 'fresh',"
+        " notes TEXT,"
+        " created_at TEXT NOT NULL DEFAULT (datetime('now')) )")
+    for col in ("category", "account"):
+        cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(transactions)")}
+        if col not in cols:
+            conn.execute(
+                f"ALTER TABLE transactions ADD COLUMN {col} TEXT")
     # Model the live shape: the seeded accounts were created BEFORE
     # the scenario's activity (as on the live DB, seeded 30 Nov),
     # while the pre-seed transactions below are dated before that —
@@ -181,16 +201,22 @@ def main():
           (r.stderr + r.stdout)[-500:])
     conn = sql()
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 10 after migration", v == 10, f"got {v}")
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(grocery_items)")}
-    check("migration 009 adds grocery_items.pack_date",
-          "pack_date" in cols, str(sorted(cols)))
-    dosa = conn.execute(
-        "SELECT * FROM grocery_items WHERE name = 'Delight Dosa batter'"
-        ).fetchone()
-    check("migration 009 backfills the dosa pack date to 2026-11-25",
-          dosa is not None and dosa["pack_date"] == "2026-11-25",
-          str(dict(dosa)) if dosa else "no dosa row")
+    check("DB is user_version 11 after migration", v == 11, f"got {v}")
+    # Migration 009 backfilled the dosa pack date and 011 carried the
+    # row into a batch, then dropped grocery_items — so the pack date
+    # is asserted on the batch now, not on the old table.
+    batch = conn.execute(
+        "SELECT * FROM grocery_batches").fetchone()
+    check("migration 009 backfills the dosa pack date (carried onto"
+          " the batch by 011)",
+          batch is not None and batch["pack_date"] == "2026-11-25",
+          str(dict(batch)) if batch else "no batch row")
+    check("migration 011 drops grocery_items after migrating the row",
+          conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE"
+                       " type='table' AND name='grocery_items'"
+                       ).fetchone()[0] == 0
+          and conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+          == 1)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(transfers)")}
     check("migration 009 adds transfers.rollover_day",
           "rollover_day" in cols, str(sorted(cols)))
@@ -226,16 +252,15 @@ def main():
          "--db", DB], capture_output=True, text=True)
     check("second migrate.py run exits 0 (no-op)",
           r.returncode == 0, (r.stderr + r.stdout)[-300:])
-    check("second run reports already at user_version 10",
-          "Already at user_version 10" in r.stdout, r.stdout[-200:])
+    check("second run reports already at user_version 11",
+          "Already at user_version 11" in r.stdout, r.stdout[-200:])
     conn = sql()
     check("second run changes nothing (still 10 accounts, 2 budgets, "
-          "dosa pack date intact)",
+          "dosa pack date intact on the batch)",
           conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 10
           and conn.execute("SELECT COUNT(*) FROM budgets").fetchone()[0] == 2
           and conn.execute(
-              "SELECT pack_date FROM grocery_items "
-              "WHERE name = 'Delight Dosa batter'").fetchone()[0]
+              "SELECT pack_date FROM grocery_batches").fetchone()[0]
           == "2026-11-25")
     conn.close()
 
@@ -461,8 +486,11 @@ def main():
         "merchant": "Free Sample", "amount": 0.0,
         "date": TODAY.strftime("%Y-%m-%d"), "category": "Other",
         "account": "Something Else"})
+    # v11: the TEXT account column is gone (audit R7) — a legacy
+    # `account` label on an account-less row is accepted and ignored,
+    # so the row posts but carries no account.
     check("£0 transaction with an unrelated label posts",
-          r.status_code == 201 and r.json()["account"] == "Something Else",
+          r.status_code == 201 and r.json()["account"] is None,
           r.text[:150])
     other_tx = r.json().get("id")
     r = requests.patch(base + f"/api/accounts/{rename_id}", headers=hdr,
@@ -475,8 +503,8 @@ def main():
     other = [t for t in txs if t["id"] == other_tx][0]
     check("rename cascades: the transaction label follows the new name",
           renamed["account"] == "Renamed Pot", str(renamed))
-    check("rename leaves unrelated labels alone",
-          other["account"] == "Something Else", str(other))
+    check("rename leaves unrelated rows alone (no account either way)",
+          other["account"] is None, str(other))
     check("rename does not move the balance (still £45.00)",
           bal("Renamed Pot") == 45.00, str(bal("Renamed Pot")))
 
@@ -671,13 +699,14 @@ def main():
                if a["difference"]]))
     renamed = [a for a in rec["accounts"]
                if a["name"] == "Renamed Pot"][0]
-    check("API-created account: no recorded opening balance, so no "
-          "expected/difference — implied opening reported instead "
-          "(stored £45.00 minus movements -£5.00 = £50.00, the balance "
-          "it was created with)",
-          renamed["opening_balance"] is None
-          and renamed["expected_balance"] is None
-          and renamed["difference"] is None
+    check("API-created account: opening balance recorded at creation "
+          "(audit O2 — every account reconcilable), so expected is "
+          "computable (stored £45.00 = £50.00 opening minus the £5.00 "
+          "transaction, difference £0.00; implied opening still £50.00, "
+          "the balance it was created with)",
+          renamed["opening_balance"] == 50.00
+          and renamed["expected_balance"] == 45.00
+          and renamed["difference"] == 0.0
           and renamed["implied_opening_balance"] == 50.00,
           str(renamed))
 

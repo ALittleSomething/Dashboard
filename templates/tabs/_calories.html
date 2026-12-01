@@ -5,6 +5,41 @@
       <button class="icon-btn gear-btn" type="button" title="Calories settings" aria-label="Calories settings" data-open-settings="calories">{{ icon('gear', 16) }}</button>
       <button class="btn primary" type="button" data-open-modal="modal-add-entry">{{ icon('plus', 15) }} Add entry</button></span></div>
 
+    {% if dup_config or dup_recipe %}
+    <div class="card" style="border-color: var(--amber)">
+      <div class="big" style="font-size:15px">{{ copy.cal_dup_logged.format(time=dup_time or '?') }}</div>
+      <form method="post" action="/calories/log-{{ 'config' if dup_config else 'recipe' }}/{{ dup_config or dup_recipe }}" style="margin-top:8px">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="confirm" value="1">
+        <input type="hidden" name="entry_date" value="{{ today }}">
+        <button class="btn primary sm" type="submit">Log again</button>
+        <a class="btn sm" href="/dashboard?tab=calories">No, keep it as one</a>
+      </form>
+    </div>
+    {% endif %}
+    {% if deduction_offer %}
+    <div class="card" style="border-color: var(--teal)">
+      <div class="big" style="font-size:15px">{{ copy.cal_deduct_offer }}</div>
+      {% for s in deduction_offer %}
+      <div class="exp-row">
+        <div class="exp-main"><div class="exp-name">{{ s['product_name'] }} — {{ fmt_num(s['qty']) }} {{ s['unit'] }}</div>
+        <div class="exp-sub">{% if s['batch_id'] %}Batch {{ s['batch_id'] }} · {{ fmt_num(s['batch_remaining']) }} {{ s['batch_unit'] }} left{% if s['batch_expiry'] %} · expires {{ s['batch_expiry'] }}{% endif %}{% else %}No batch in stock{% endif %}</div></div>
+        {% if s['batch_id'] %}
+        <form method="post" action="/groceries/{{ s['batch_id'] }}/use" style="display:inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="qty" value="{{ s['qty'] }}">
+          <input type="hidden" name="unit" value="{{ s['unit'] }}">
+          <button class="btn sm" type="submit">Deduct</button>
+        </form>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if request.args.get('kcal_warn') %}
+    <div class="card" style="border-color: var(--amber)"><div class="sub">{{ copy.cal_kcal_warn }}</div></div>
+    {% endif %}
+
     {% if days %}
     {% set _ov = cal_overview %}
     {% set _today = _ov['today'] %}
@@ -13,7 +48,7 @@
       <div class="card hero-card grad">
         <div class="hero-label">Today · {{ _today['date'] }}</div>
         <div class="hero-amount num">{{ fmt_num(_today['kcal']) }} <small>kcal</small></div>
-        <div class="hero-sub">{{ _today['entries'] }} {{ 'entry' if _today['entries'] == 1 else 'entries' }}</div>
+        <div class="hero-sub">{{ _today['entries'] }} {{ 'entry' if _today['entries'] == 1 else 'entries' }}{% if _today['missing_kcal'] %} · {{ copy.cal_missing_kcal.format(n=_today['missing_kcal'], entries='entries' if _today['missing_kcal'] != 1 else 'entry') }}{% endif %}</div>
         <div class="macro-bars">
           {% for m in _today['macros'] %}
           <div class="macro-row">
@@ -71,6 +106,50 @@
     </div>
     {% endif %}
 
+    {# ---- One-tap starting points ---- #}
+    <div class="sec-head"><h2>{{ copy.cal_start }}</h2><span class="hint">Pick one — the form fills itself; only the time eaten and anything different that day is typed.</span></div>
+    <div class="card">
+      {% if saved_configs %}
+      <div class="start-group"><b>{{ copy.cal_start_config }}</b>
+        <div class="chip-row">
+        {% for c in saved_configs %}
+        <form method="post" action="/calories/log-config/{{ c['id'] }}" style="display:inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="entry_date" value="{{ today }}">
+          <button class="btn sm" type="submit" title="{{ c['name'] }} — {{ fmt_num(c['kcal']) }} kcal">{{ c['name'] }} · {{ fmt_num(c['kcal']) }} kcal</button>
+        </form>
+        {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+      {% if recipes %}
+      <div class="start-group"><b>{{ copy.cal_start_recipe }}</b>
+        <div class="chip-row">
+        {% for r in recipes %}
+        <form method="post" action="/calories/log-recipe/{{ r['id'] }}" style="display:inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="entry_date" value="{{ today }}">
+          <button class="btn sm" type="submit" title="{{ r['name'] }} — {{ fmt_num(r['kcal_per_serving']) }} kcal / serving, estimated">{{ r['name'] }} · {{ fmt_num(r['kcal_per_serving']) }} kcal</button>
+        </form>
+        {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+      {% if foods %}
+      <div class="start-group"><b>{{ copy.cal_start_food }}</b>
+        <div class="chip-row">
+        {% for f in foods[:12] %}
+        <button class="btn sm" type="button" data-start-food="{{ f['id'] }}" title="{{ f['name'] }}{% if f['kcal_per_serving'] is not none %} — {{ fmt_num(f['kcal_per_serving']) }} kcal / serving{% elif f['kcal_per_100g'] is not none %} — {{ fmt_num(f['kcal_per_100g']) }} kcal / 100 g{% endif %}">{{ f['name'] }}</button>
+        {% endfor %}
+        <a class="btn sm" href="#foods-library">All foods…</a>
+        </div>
+      </div>
+      {% endif %}
+      {% if not saved_configs and not recipes and not foods %}
+      <p class="empty" style="border:0; padding: 6px 0;">No saved configs, recipes or foods yet — add foods in the library below, or log an entry by hand.</p>
+      {% endif %}
+    </div>
+
     <div class="search-wrap">{{ icon('search', 17) }}<input class="search" id="cal-search" type="search" placeholder="Search brand, item, place, notes…"></div>
 
     {% if grouped %}
@@ -81,10 +160,10 @@
         <div class="day-card-head">
           <div>
             <h3>{{ date }}{% if group[0]['weekday'] %} · {{ group[0]['weekday'] }}{% endif %}</h3>
-            {% if totals %}<div class="muted">P {{ fmt_num(totals['protein']) }}g · C {{ fmt_num(totals['carbs']) }}g · F {{ fmt_num(totals['fat']) }}g{% if totals['sugars'] %} · Sugar {{ fmt_num(totals['sugars']) }}g{% endif %}{% if totals['sodium'] %} · Sodium {{ fmt_num(totals['sodium']) }}mg{% endif %} · Listed {{ fmt_money(totals['listed']) }} · Paid {{ fmt_money(totals['paid']) }}</div>{% endif %}
+            {% if totals %}<div class="muted">P {{ fmt_num(totals['protein']) }}g · C {{ fmt_num(totals['carbs']) }}g · F {{ fmt_num(totals['fat']) }}g{% if totals['sugars'] %} · Sugar {{ fmt_num(totals['sugars']) }}g{% endif %}{% if totals['sodium'] %} · Sodium {{ fmt_num(totals['sodium']) }}mg{% endif %} · Listed {{ fmt_money(totals['listed']) }} · Paid {{ fmt_money(totals['paid']) }}{% if totals['missing_kcal'] %} · {{ copy.cal_missing_kcal.format(n=totals['missing_kcal'], entries='entries' if totals['missing_kcal'] != 1 else 'entry') }}{% endif %}</div>{% endif %}
           </div>
           <div class="day-card-total">
-            {% if totals %}<span class="day-kcal">{{ fmt_num(totals['kcal']) }}</span> kcal · {{ totals['entries'] }} {{ 'entry' if totals['entries'] == 1 else 'entries' }}{% endif %}
+            {% if totals %}<span class="day-kcal">{{ fmt_num(totals['kcal']) }}</span> kcal · {{ totals['entries'] }} {{ 'entry' if totals['entries'] == 1 else 'entries' }}{% if totals['missing_kcal'] %} <span class="badge b-amber">{{ totals['missing_kcal'] }} missing kcal</span>{% endif %}{% endif %}
           </div>
         </div>
         {% for e in group %}
@@ -108,7 +187,7 @@
               {% for key, label, kind in cal_fields %}
                 {% if e[key] is not none and (e[key] | string) != '' and key not in ('entry_date','time_eaten','brand','item','kcal','purchase_id') %}
                 <div><b>{{ label }}</b>
-                  {% if key in ('price_listed','discount','amount_paid') %}{{ fmt_money(e[key]) }}
+                  {% if key in ('price_listed','amount_paid') %}{{ fmt_money(e[key]) }}
                   {% else %}{{ e[key] }}{% endif %}
                 </div>
                 {% endif %}
@@ -134,5 +213,42 @@
     </div>
     {% else %}
       <p class="empty">{{ icon('flame', 26) }}{{ copy.calories_empty }}</p>
+    {% endif %}
+
+    {# ---- Foods library ---- #}
+    <div class="sec-head" id="foods-library"><h2>{{ icon('flame', 17) }} {{ copy.cal_foods_library }}</h2>
+      <span class="sec-actions"><a class="btn" href="/library/foods">Manage foods</a></span></div>
+    <div class="search-wrap">{{ icon('search', 17) }}<input class="search" id="food-search" type="search" placeholder="{{ copy.cal_foods_search }}"></div>
+    {% if foods %}
+    <div class="scroll-list scroll-med">
+      {% for f in foods %}
+      <div class="card food-row" data-search="{{ ((f['name'] or '') ~ ' ' ~ (f['brand'] or '')) | lower }}">
+        <div class="exp-row">
+          <div class="exp-main">
+            <div class="exp-name">{{ f['name'] }}{% if f['brand'] %} <span class="muted">· {{ f['brand'] }}</span>{% endif %}
+              {% if not f['complete'] %}<span class="badge b-amber">Incomplete — missing {{ f['missing_macros'] | join(', ') }}</span>{% endif %}
+              {% if f['confidence'] %}<span class="badge b-neutral">{{ f['confidence'] }}</span>{% endif %}</div>
+            <div class="exp-sub">
+              {% if f['kcal_per_100g'] is not none %}Per 100 g: {{ fmt_num(f['kcal_per_100g']) }} kcal · P {{ fmt_num(f['protein_per_100g']) }}g · C {{ fmt_num(f['carbs_per_100g']) }}g · F {{ fmt_num(f['fat_per_100g']) }}g{% if f['salt_per_100g'] is not none %} · Salt {{ fmt_num(f['salt_per_100g']) }}g{% endif %}{% endif %}
+              {% if f['kcal_per_serving'] is not none %}{% if f['kcal_per_100g'] is not none %} · {% endif %}Per serving{% if f['serving_qty'] %} ({{ fmt_num(f['serving_qty']) }} {{ f['serving_unit'] or '' }}){% endif %}: {{ fmt_num(f['kcal_per_serving']) }} kcal · P {{ fmt_num(f['protein_per_serving']) }}g · C {{ fmt_num(f['carbs_per_serving']) }}g · F {{ fmt_num(f['fat_per_serving']) }}g{% if f['salt_per_serving'] is not none %} · Salt {{ fmt_num(f['salt_per_serving']) }}g{% endif %}{% endif %}
+              {% if f['barcode'] %} · Barcode {{ f['barcode'] }}{% endif %}
+              {% if f['times_used'] %} · Used {{ f['times_used'] }}x{% endif %}
+            </div>
+          </div>
+          <form method="post" action="/calories/log-food/{{ f['id'] }}" class="inline-form" style="display:inline-flex; gap:6px; align-items:center">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="entry_date" value="{{ today }}">
+            <label style="font-size:13px">Qty</label>
+            <input name="qty" type="number" step="any" min="0" value="1" style="width:64px" title="Servings">
+            {% if f['kcal_per_100g'] is not none %}<input name="grams" type="number" step="any" min="0" placeholder="grams" style="width:80px" title="Grams (per-100 g foods)">{% endif %}
+            <button class="btn sm" type="submit">Log</button>
+          </form>
+          <a class="btn sm" href="/library/foods/{{ f['id'] }}">Edit</a>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty">{{ icon('flame', 26) }}No foods in the library yet — add one from the Library, or by barcode.</p>
     {% endif %}
   </section>

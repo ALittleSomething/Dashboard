@@ -24,30 +24,88 @@ from ..services.agents import (
     queue_item_dict,
     valid_upload_kind,
 )
-from ..services.bills import bill_dict, bill_from_input
+from ..services.bills import (
+    bill_dict,
+    bill_from_input,
+    bills_with_paid,
+    set_override,
+)
 from ..services.calories import (
     day_summaries,
+    discount_for,
     entry_from_input,
-    month_spend,
     nutrition_overview,
+    salt_from_sodium,
+)
+from ..services.configs import (
+    check_config_change,
+    config_dict,
+    create_config,
+    create_recipe,
+    log_from_config,
+    log_from_recipe,
+    recipe_dict,
+    save_recipe_prompt,
+    update_config,
+    update_recipe,
+    validate_entry_kcal,
 )
 from ..services.finance import (
     add_transaction,
+    budget_category_ids,
+    budget_category_names,
     budget_from_input,
     budget_summary,
     create_transfer,
     delete_transaction,
     delete_transfer,
+    month_spend,
     reconcile_accounts,
+    resolve_category_id,
     rollover_day,
     transfer_dict,
     update_transaction,
 )
-from ..services.groceries import (
-    expiring_groups,
-    grocery_from_input,
-    grocery_with_days,
+from ..services.foods import (
+    cofid_search,
+    create_food,
+    create_unknown_food,
+    delete_food,
+    food_dict,
+    food_from_cofid,
+    lookup_barcode,
+    lookup_food_name,
+    retire_food,
+    search_foods,
 )
+from ..services.groceries import (
+    add_event,
+    auto_expire,
+    batch_stock,
+    create_batch,
+    create_product,
+    delete_category,
+    delete_shop,
+    expiring_groups,
+    find_product_by_barcode,
+    find_products,
+    get_or_create_shop,
+    grocery_counts,
+    grocery_from_input,
+    mark_all_used,
+    merge_products,
+    product_batches_grouped,
+    product_dict,
+    resolve_shop,
+    retire_category,
+    shop_dict,
+    category_dict,
+    throw_away,
+    use_some,
+    waste_summary,
+    add_shop_alias,
+)
+from ..services.reporting import monthly_report
 from ..services.work import (
     payslip_from_input,
     work_day_dict,
@@ -55,6 +113,83 @@ from ..services.work import (
     work_summary,
 )
 from ..util import as_int, num, valid_date
+
+
+def entry_dict(db, row):
+    """One calorie entry as JSON: salt is computed from sodium
+    (x 0.0025, 2dp — audit R3), discount is listed minus paid (audit
+    R4), both computed on display and never stored. missing_kcal
+    flags an entry whose calories are unknown (audit B12)."""
+    d = dict(row)
+    d["salt_g"] = salt_from_sodium(d.get("sodium_mg"))
+    d["discount"] = discount_for(d)
+    d["missing_kcal"] = False
+    if (d.get("kcal") or 0) == 0:
+        linked_null = False
+        if d.get("food_id"):
+            f = db.execute(
+                "SELECT kcal_per_serving, kcal_per_100g FROM foods "
+                "WHERE id = ?", (d["food_id"],)).fetchone()
+            linked_null = f is not None and f["kcal_per_serving"] is None \
+                and f["kcal_per_100g"] is None
+        elif d.get("config_id"):
+            c = db.execute(
+                "SELECT kcal FROM saved_configs WHERE id = ?",
+                (d["config_id"],)).fetchone()
+            linked_null = c is not None and c["kcal"] is None
+        elif d.get("recipe_id"):
+            r = db.execute(
+                "SELECT kcal_per_serving FROM recipes WHERE id = ?",
+                (d["recipe_id"],)).fetchone()
+            linked_null = r is not None and r["kcal_per_serving"] is None
+        d["missing_kcal"] = linked_null
+    return d
+
+
+def _linked_per_serving(db, food_id=None, config_id=None, recipe_id=None):
+    """The per-serving kcal of the food/config/recipe an entry was
+    logged from, for the B21 floor check. None when there is no
+    link, or the link publishes no per-serving figure."""
+    if config_id:
+        row = db.execute("SELECT kcal FROM saved_configs WHERE id = ?",
+                         (config_id,)).fetchone()
+        return row["kcal"] if row else None
+    if recipe_id:
+        row = db.execute(
+            "SELECT kcal_per_serving FROM recipes WHERE id = ?",
+            (recipe_id,)).fetchone()
+        return row["kcal_per_serving"] if row else None
+    if food_id:
+        row = db.execute(
+            "SELECT kcal_per_serving FROM foods WHERE id = ?",
+            (food_id,)).fetchone()
+        return row["kcal_per_serving"] if row else None
+    return None
+
+
+def _entry_links(data, db):
+    """food_id / config_id / recipe_id / batch_id from a payload,
+    validated against the tables they point at. Only the keys
+    present in `data` are returned (a present null clears the link).
+    Returns (links, error_response_or_None)."""
+    links = {}
+    for key, table, err in (
+            ("food_id", "foods", copy.ERR_FOOD_NOT_FOUND),
+            ("config_id", "saved_configs", copy.ERR_CONFIG_NOT_FOUND),
+            ("recipe_id", "recipes", copy.ERR_RECIPE_NOT_FOUND),
+            ("batch_id", "grocery_batches", copy.ERR_BATCH_NOT_FOUND)):
+        if key not in data:
+            continue
+        value = as_int(data.get(key))
+        if value is not None:
+            row = db.execute(f"SELECT 1 FROM {table} WHERE id = ?",
+                             (value,)).fetchone()
+            if row is None:
+                return None, api_error(400, {"error": err})
+            links[key] = value
+        else:
+            links[key] = None
+    return links, None
 
 
 @app.route("/api/calories", methods=["GET"])
@@ -69,7 +204,8 @@ def api_calories_list():
         q += " WHERE entry_date = ?"
         params.append(request.args["date"])
     q += " ORDER BY entry_date DESC, time_eaten DESC, id DESC"
-    return jsonify([dict(r) for r in db.execute(q, params).fetchall()])
+    return jsonify([entry_dict(db, r)
+                    for r in db.execute(q, params).fetchall()])
 
 
 @app.route("/api/calories/overview", methods=["GET"])
@@ -95,16 +231,35 @@ def api_calories_add():
     db = get_db()
     if not purchase_exists(db, entry.get("purchase_id")):
         return api_error(400, {"error": copy.ERR_LINKED_PURCHASE_NOT_FOUND_API})
-    cols = [k for k, _l, _t in CAL_FIELDS]
+    links, link_err = _entry_links(data, db)
+    if link_err:
+        return link_err
+    # B21 floor: warn (don't block) when kcal differs from the
+    # linked per-serving total x qty by more than rounding.
+    per_serving = _linked_per_serving(
+        db, links.get("food_id"), links.get("config_id"),
+        links.get("recipe_id"))
+    warning = validate_entry_kcal(entry.get("kcal"), per_serving,
+                                  entry.get("qty") or 1)
+    cal_cols = [k for k, _l, _t in CAL_FIELDS]
+    cols = cal_cols + list(links)
+    values = [entry[c] for c in cal_cols] + [links[c] for c in links]
     cur = db.execute(
         f"INSERT INTO calorie_entries ({', '.join(cols)}) "
         f"VALUES ({', '.join('?' for _ in cols)})",
-        [entry[c] for c in cols],
+        values,
     )
     db.commit()
     row = db.execute("SELECT * FROM calorie_entries WHERE id = ?",
                      (cur.lastrowid,)).fetchone()
-    return jsonify(dict(row)), 201
+    out = entry_dict(db, row)
+    if warning:
+        out["warning"] = warning
+    flag = save_recipe_prompt(db, out.get("item"),
+                              out.get("recipe_id"))
+    if flag:
+        out["save_as_recipe"] = flag
+    return jsonify(out), 201
 
 
 @app.route("/api/calories/<int:entry_id>", methods=["GET"])
@@ -117,10 +272,10 @@ def api_calories_get(entry_id):
                      (entry_id,)).fetchone()
     if row is None:
         return api_error(404, {"error": copy.ERR_ENTRY_NOT_FOUND_API})
-    d = dict(row)
+    d = entry_dict(db, row)
     if d.get("purchase_id"):
         p = db.execute(
-            "SELECT id, merchant, amount, tx_date, account "
+            "SELECT id, merchant, amount, tx_date, account_id "
             "FROM transactions WHERE id = ?", (d["purchase_id"],)).fetchone()
         d["purchase"] = dict(p) if p else None
     return jsonify(d)
@@ -150,16 +305,32 @@ def api_calories_update(entry_id):
         return api_error(400, {"error": copy.ERR_MISSING_FIELDS_API.format(fields=", ".join(missing))})
     if not purchase_exists(db, entry.get("purchase_id")):
         return api_error(400, {"error": copy.ERR_LINKED_PURCHASE_NOT_FOUND_API})
-    cols = [k for k, _l, _t in CAL_FIELDS]
+    links, link_err = _entry_links(
+        {k: (data[k] if k in data else row[k])
+         for k in ("food_id", "config_id", "recipe_id", "batch_id")},
+        db)
+    if link_err:
+        return link_err
+    per_serving = _linked_per_serving(
+        db, links.get("food_id"), links.get("config_id"),
+        links.get("recipe_id"))
+    warning = validate_entry_kcal(entry.get("kcal"), per_serving,
+                                  entry.get("qty") or 1)
+    cal_cols = [k for k, _l, _t in CAL_FIELDS]
+    cols = cal_cols + list(links)
+    values = [entry[c] for c in cal_cols] + [links[c] for c in links]
     db.execute(
         f"UPDATE calorie_entries SET {', '.join(c + ' = ?' for c in cols)} "
         f"WHERE id = ?",
-        [entry[c] for c in cols] + [entry_id],
+        values + [entry_id],
     )
     db.commit()
     row = db.execute("SELECT * FROM calorie_entries WHERE id = ?",
                      (entry_id,)).fetchone()
-    return jsonify(dict(row))
+    out = entry_dict(db, row)
+    if warning:
+        out["warning"] = warning
+    return jsonify(out)
 
 
 @app.route("/api/calories/<int:entry_id>", methods=["DELETE"])
@@ -176,16 +347,37 @@ def api_calories_delete(entry_id):
     return jsonify({"deleted": entry_id})
 
 
-def tx_dict(row):
+def tx_dict(row, db=None):
     """One transaction as JSON, with the earned rewards amount computed
     live from amount x reward_rate (never stored — it is derived, so it
-    can never go stale when either input changes)."""
+    can never go stale when either input changes). With a db handle,
+    the linked category, shop and account names are attached too —
+    "account" is the paying account's name, the display label the old
+    TEXT column used to carry (audit R7: the name is derived from
+    account_id now, never stored on the row)."""
     d = dict(row)
     rate = d.get("reward_rate")
     amt = d.get("amount")
     d["reward_earned"] = (
         round(amt * rate / 100, 2)
         if rate is not None and amt is not None else None)
+    if db is not None:
+        cat = None
+        if d.get("category_id"):
+            cat = db.execute(
+                "SELECT name FROM categories WHERE id = ?",
+                (d["category_id"],)).fetchone()
+        d["category_name"] = cat["name"] if cat else None
+        shop = None
+        if d.get("shop_id"):
+            shop = db.execute("SELECT name FROM shops WHERE id = ?",
+                              (d["shop_id"],)).fetchone()
+        d["shop_name"] = shop["name"] if shop else None
+        acct = None
+        if d.get("account_id"):
+            acct = db.execute("SELECT name FROM accounts WHERE id = ?",
+                              (d["account_id"],)).fetchone()
+        d["account"] = acct["name"] if acct else None
     return d
 
 
@@ -201,7 +393,7 @@ def api_transactions_list():
         q += " WHERE substr(tx_date,1,7) = ?"
         params.append(request.args["month"])
     q += " ORDER BY tx_date DESC, id DESC"
-    return jsonify([tx_dict(r) for r in db.execute(q, params).fetchall()])
+    return jsonify([tx_dict(r, db) for r in db.execute(q, params).fetchall()])
 
 
 @app.route("/api/transactions", methods=["POST"])
@@ -211,6 +403,24 @@ def api_transactions_add():
         return api_error(*err)
     data = request.get_json(silent=True) or {}
     db = get_db()
+    # Shop: an explicit "shop" name in the payload is a typed name,
+    # so create-via-match applies (exact match reuses, else create);
+    # a merchant on its own is only resolved, never created from
+    # (audit B18 — a typo'd merchant must not spawn a duplicate shop).
+    shop_id = as_int(data.get("shop_id"))
+    shop_info = {}
+    if shop_id is None and data.get("shop"):
+        shop_id, created, _s = get_or_create_shop(
+            db, str(data.get("shop")).strip())
+        shop_info = {"shop_id": shop_id, "shop_created": created}
+    elif shop_id is None and data.get("merchant"):
+        resolved, match, suggestion = resolve_shop(
+            db, str(data.get("merchant")))
+        if resolved:
+            shop_id = resolved
+            shop_info = {"shop_id": shop_id, "shop_match": match}
+        elif suggestion:
+            shop_info = {"shop_suggestion": suggestion}
     try:
         row = add_transaction(
             db,
@@ -218,18 +428,26 @@ def api_transactions_add():
             num(data.get("amount")),
             str(data.get("date") or data.get("tx_date") or "").strip()
             or datetime.now().strftime("%Y-%m-%d"),
-            str(data.get("category") or "Other").strip(),
-            str(data.get("account") or "").strip() or None,
+            str(data.get("category") or "").strip() or None,
+            None,
             as_int(data.get("account_id")),
             str(data.get("note") or "").strip() or None,
             payment_method=str(data.get("payment_method") or "").strip()
             or None,
             payment_path=str(data.get("payment_path") or "").strip()
             or None,
-            reward_rate=num(data.get("reward_rate")))
+            reward_rate=num(data.get("reward_rate")),
+            category_id=as_int(data.get("category_id")),
+            shop_id=shop_id,
+            kind=str(data.get("kind") or "").strip() or None,
+            refunds_transaction_id=as_int(
+                data.get("refunds_transaction_id")),
+            related_transfer_id=as_int(data.get("related_transfer_id")))
     except ValueError as e:
         return api_error(400, {"error": str(e)})
-    return jsonify(tx_dict(row)), 201
+    out = tx_dict(row, db)
+    out.update(shop_info)
+    return jsonify(out), 201
 
 
 @app.route("/api/transactions/<int:tx_id>", methods=["GET"])
@@ -243,14 +461,16 @@ def api_transactions_get(tx_id):
                      (tx_id,)).fetchone()
     if row is None:
         return api_error(404, {"error": copy.ERR_TRANSACTION_NOT_FOUND_API})
-    d = tx_dict(row)
+    d = tx_dict(row, db)
     d["linked_calories"] = [dict(r) for r in db.execute(
         "SELECT id, item, kcal, entry_date, time_eaten FROM calorie_entries "
         "WHERE purchase_id = ? ORDER BY entry_date DESC, id DESC",
         (tx_id,)).fetchall()]
     d["linked_groceries"] = [dict(r) for r in db.execute(
-        "SELECT id, name, quantity, unit, price, status FROM grocery_items "
-        "WHERE purchase_id = ? ORDER BY id",
+        "SELECT b.id AS batch_id, p.name AS product, b.qty_bought, "
+        "b.unit, b.price_per_unit, b.expiry_date FROM grocery_batches b "
+        "JOIN products p ON p.id = b.product_id "
+        "WHERE b.purchase_id = ? ORDER BY b.id",
         (tx_id,)).fetchall()]
     return jsonify(d)
 
@@ -276,8 +496,18 @@ def api_transactions_update(tx_id):
         fields["tx_date"] = str(data.get("tx_date") or "").strip() or None
     if "category" in data:
         fields["category"] = str(data.get("category") or "").strip() or None
-    if "account" in data:
-        fields["account"] = str(data.get("account") or "").strip() or None
+    if "category_id" in data:
+        fields["category_id"] = as_int(data.get("category_id"))
+    if "shop_id" in data:
+        fields["shop_id"] = as_int(data.get("shop_id"))
+    if "kind" in data:
+        fields["kind"] = str(data.get("kind") or "").strip() or None
+    if "refunds_transaction_id" in data:
+        fields["refunds_transaction_id"] = as_int(
+            data.get("refunds_transaction_id"))
+    if "related_transfer_id" in data:
+        fields["related_transfer_id"] = as_int(
+            data.get("related_transfer_id"))
     if "account_id" in data:
         fields["account_id"] = as_int(data.get("account_id"))
     if "payment_method" in data:
@@ -296,7 +526,7 @@ def api_transactions_update(tx_id):
         return api_error(404, {"error": copy.ERR_TRANSACTION_NOT_FOUND_API})
     except ValueError as e:
         return api_error(400, {"error": str(e)})
-    return jsonify(tx_dict(row))
+    return jsonify(tx_dict(row, db))
 
 
 @app.route("/api/transactions/<int:tx_id>", methods=["DELETE"])
@@ -358,11 +588,19 @@ def api_accounts_add():
         return api_error(400, {"error": copy.ERR_INVALID_TYPE})
     balance = num(data.get("balance"))
     db = get_db()
+    opening = num(data.get("opening_balance"))
+    if opening is None:
+        # The balance at creation IS the opening balance (audit O2):
+        # every account then has a computable expected balance.
+        opening = balance if balance is not None else 0
+    opened_at = str(data.get("opened_at") or "").strip() \
+        or datetime.now().strftime("%Y-%m-%d")
     try:
         cur = db.execute(
-            "INSERT INTO accounts (name, type, balance, currency, notes) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO accounts (name, type, balance, opening_balance, "
+            "opened_at, currency, notes) VALUES (?,?,?,?,?,?,?)",
             (name, type_, balance if balance is not None else 0,
+             opening, opened_at,
              str(data.get("currency") or "GBP").strip() or "GBP",
              str(data.get("notes") or "").strip() or None))
     except sqlite3.IntegrityError:
@@ -384,10 +622,9 @@ def api_accounts_update(account_id):
     for the difference, with a note saying what it corrects — the
     history then shows why the balance moved. Initial balances are
     set only at creation (POST /api/accounts).
-    A rename cascades to the `account` text label on transactions:
-    rows labelled with the old name are relabelled, so the Finance
-    list never shows a stale name after a rename (the label is a
-    display copy of the account name, not a separate identity)."""
+    A rename needs no cascade: transactions store account_id, not
+    the name, so the new name shows everywhere at once (the old
+    TEXT account label is gone, audit R7)."""
     err = api_auth()
     if err:
         return api_error(*err)
@@ -416,7 +653,6 @@ def api_accounts_update(account_id):
         updates["notes"] = str(data.get("notes") or "").strip() or None
     if not updates:
         return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
-    old_name = row["name"]
     try:
         db.execute(
             f"UPDATE accounts SET {', '.join(k + ' = ?' for k in updates)} "
@@ -424,12 +660,6 @@ def api_accounts_update(account_id):
             list(updates.values()) + [account_id])
     except sqlite3.IntegrityError:
         return api_error(400, {"error": copy.ERR_ACCOUNT_NAME_EXISTS})
-    if "name" in updates and updates["name"] != old_name:
-        # Rename cascade: the transaction `account` label is a display
-        # copy of the account name — relabel rows carrying the old
-        # name in the same commit, so no row keeps showing it.
-        db.execute("UPDATE transactions SET account = ? WHERE account = ?",
-                   (updates["name"], old_name))
     db.commit()
     row = db.execute("SELECT * FROM accounts WHERE id = ?",
                      (account_id,)).fetchone()
@@ -479,7 +709,53 @@ def api_budgets_list():
         rows = db.execute("SELECT * FROM budgets ORDER BY id").fetchall()
     except sqlite3.Error:
         return jsonify([])
-    return jsonify([dict(r) for r in rows])
+    return jsonify([_budget_dict(db, r) for r in rows])
+
+
+def _budget_dict(db, row):
+    """A budget row with its linked category ids + names attached
+    (budget_categories, audit B20)."""
+    d = dict(row)
+    d["category_ids"] = budget_category_ids(db, d["id"])
+    d["categories"] = budget_category_names(db, d["id"])
+    return d
+
+
+def _resolve_budget_categories(db, budget):
+    """category_ids (preferred) or category names -> a list of
+    transaction-kind category ids. Raises ValueError when a name or
+    id is not a transaction category (audit D6)."""
+    ids = list(budget.get("category_ids") or [])
+    if not ids and budget.get("categories"):
+        names = budget["categories"]
+        if isinstance(names, str):
+            # The old API took a comma-separated string; keep
+            # accepting it.
+            names = [n.strip() for n in names.split(",") if n.strip()]
+        for name in names:
+            cid = resolve_category_id(db, name, "transaction")
+            if cid is None:
+                raise ValueError(
+                    f"no transaction category named '{name}'")
+            ids.append(cid)
+    for cid in ids:
+        row = db.execute(
+            "SELECT kind FROM categories WHERE id = ?", (cid,)).fetchone()
+        if row is None:
+            raise ValueError(copy.ERR_CATEGORY_NOT_FOUND)
+        if row["kind"] != "transaction":
+            raise ValueError(copy.ERR_CATEGORY_WRONG_KIND.format(
+                kind="transaction"))
+    return sorted(set(ids))
+
+
+def _write_budget_categories(db, budget_id, category_ids):
+    db.execute("DELETE FROM budget_categories WHERE budget_id = ?",
+               (budget_id,))
+    for cid in category_ids:
+        db.execute(
+            "INSERT INTO budget_categories (budget_id, category_id) "
+            "VALUES (?, ?)", (budget_id, cid))
 
 
 @app.route("/api/budgets", methods=["POST"])
@@ -496,11 +772,12 @@ def api_budgets_add():
         return api_error(400, {"error": copy.ERR_POT_NOT_FOUND})
     if not account_exists(db, budget.get("rollover_account_id")):
         return api_error(400, {"error": copy.ERR_ROLLOVER_NOT_FOUND})
-    if (budget.get("period_start") and budget.get("period_end")
-            and budget["period_end"] < budget["period_start"]):
-        return api_error(400, {"error": copy.ERR_PERIOD_ORDER})
-    cols = ["name", "categories", "daily_target", "pot_account_id",
-            "rollover_account_id", "period_start", "period_end", "notes"]
+    try:
+        category_ids = _resolve_budget_categories(db, budget)
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    cols = ["name", "daily_target", "pot_account_id",
+            "rollover_account_id", "notes"]
     try:
         cur = db.execute(
             f"INSERT INTO budgets ({', '.join(cols)}) "
@@ -508,10 +785,11 @@ def api_budgets_add():
             [budget[c] for c in cols])
     except sqlite3.IntegrityError:
         return api_error(400, {"error": copy.ERR_BUDGET_NAME_EXISTS})
+    _write_budget_categories(db, cur.lastrowid, category_ids)
     db.commit()
     row = db.execute("SELECT * FROM budgets WHERE id = ?",
                      (cur.lastrowid,)).fetchone()
-    return jsonify(dict(row)), 201
+    return jsonify(_budget_dict(db, row)), 201
 
 
 @app.route("/api/budgets/<int:budget_id>", methods=["PATCH"])
@@ -526,10 +804,14 @@ def api_budgets_update(budget_id):
     if row is None:
         return api_error(404, {"error": copy.ERR_BUDGET_NOT_FOUND_API})
     merged = dict(row)
-    for key in ("name", "categories", "daily_target", "pot_account_id",
-                "rollover_account_id", "period_start", "period_end", "notes"):
+    for key in ("name", "daily_target", "pot_account_id",
+                "rollover_account_id", "notes"):
         if key in data:
             merged[key] = data.get(key)
+    # Category links arrive as category_ids or category names.
+    if "category_ids" in data or "categories" in data:
+        merged["category_ids"] = data.get("category_ids")
+        merged["categories"] = data.get("categories")
     budget = budget_from_input(merged, lambda d, k: d.get(k))
     if not budget.get("name"):
         return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
@@ -537,11 +819,8 @@ def api_budgets_update(budget_id):
         return api_error(400, {"error": copy.ERR_POT_NOT_FOUND})
     if not account_exists(db, budget.get("rollover_account_id")):
         return api_error(400, {"error": copy.ERR_ROLLOVER_NOT_FOUND})
-    if (budget.get("period_start") and budget.get("period_end")
-            and budget["period_end"] < budget["period_start"]):
-        return api_error(400, {"error": copy.ERR_PERIOD_ORDER})
-    cols = ["name", "categories", "daily_target", "pot_account_id",
-            "rollover_account_id", "period_start", "period_end", "notes"]
+    cols = ["name", "daily_target", "pot_account_id",
+            "rollover_account_id", "notes"]
     try:
         db.execute(
             f"UPDATE budgets SET {', '.join(c + ' = ?' for c in cols)} "
@@ -549,10 +828,17 @@ def api_budgets_update(budget_id):
             [budget[c] for c in cols] + [budget_id])
     except sqlite3.IntegrityError:
         return api_error(400, {"error": copy.ERR_BUDGET_NAME_EXISTS})
+    if "category_ids" in data or "categories" in data:
+        try:
+            category_ids = _resolve_budget_categories(db, budget)
+        except ValueError as e:
+            db.rollback()
+            return api_error(400, {"error": str(e)})
+        _write_budget_categories(db, budget_id, category_ids)
     db.commit()
     row = db.execute("SELECT * FROM budgets WHERE id = ?",
                      (budget_id,)).fetchone()
-    return jsonify(dict(row))
+    return jsonify(_budget_dict(db, row))
 
 
 @app.route("/api/budgets/<int:budget_id>", methods=["DELETE"])
@@ -607,16 +893,21 @@ def api_budgets_rollover():
 @app.route("/api/bills", methods=["GET"])
 def api_bills_list():
     """List bills & subscriptions, due-day order. Every row carries
-    name, payee, amount, due_day and payment_method (how it is paid)."""
+    name, payee, amount, due_day and payment_method (how it is paid),
+    plus "paid" — the paid-this-month match, computed on read by
+    payee + amount inside the month (audit C3/B19). ?month=YYYY-MM
+    picks the month; default is the current month."""
     err = api_auth()
     if err:
         return api_error(*err)
     db = get_db()
+    month = request.args.get("month") or None
+    if month and not valid_date(month + "-01"):
+        return api_error(400, {"error": "month must be YYYY-MM"})
     try:
-        rows = db.execute("SELECT * FROM bills ORDER BY due_day").fetchall()
+        return jsonify(bills_with_paid(db, month=month))
     except sqlite3.Error:
         return jsonify([])
-    return jsonify([bill_dict(r) for r in rows])
 
 
 @app.route("/api/bills", methods=["POST"])
@@ -709,6 +1000,38 @@ def api_bills_update(bill_id):
     return jsonify(bill_dict(row))
 
 
+@app.route("/api/bills/<int:bill_id>/mark-paid", methods=["POST"])
+def api_bills_mark_paid(bill_id):
+    """Manually correct a bill's paid-this-month match (audit B19):
+    {"transaction_id": 13, "month": "2026-12"} records that the bill
+    was paid by that transaction; {"transaction_id": null} clears
+    the correction and goes back to the computed match. No new
+    column — corrections live in settings (bill_paid_overrides)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM bills WHERE id = ?",
+                     (bill_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_BILL_NOT_FOUND_API})
+    month = str(data.get("month") or "").strip() \
+        or datetime.now().strftime("%Y-%m")
+    if not valid_date(month + "-01"):
+        return api_error(400, {"error": "month must be YYYY-MM"})
+    tx_id = as_int(data.get("transaction_id"))
+    if tx_id is not None and db.execute(
+            "SELECT 1 FROM transactions WHERE id = ?",
+            (tx_id,)).fetchone() is None:
+        return api_error(404, {"error": copy.ERR_TRANSACTION_NOT_FOUND_API})
+    set_override(db, bill_id, month, tx_id)
+    d = bill_dict(row)
+    from ..services.bills import bill_paid_match
+    d["paid"] = bill_paid_match(db, d, month=month)
+    return jsonify(d)
+
+
 @app.route("/api/bills/<int:bill_id>", methods=["DELETE"])
 def api_bills_delete(bill_id):
     """Delete a bill. Nothing references bills (no other table has a
@@ -787,66 +1110,82 @@ def api_transfers_delete(transfer_id):
 
 @app.route("/api/groceries", methods=["GET"])
 def api_groceries_list():
+    """List batches with computed stock (qty remaining, contents
+    remaining, status). Filters: ?status=fresh|partially_used|used|
+    expired, ?product_id=, ?shop_id=, ?category_id=. Batches are
+    grouped by (product, expiry) in the product view, never merged
+    (audit B8) — this list shows the individual batches."""
     err = api_auth()
     if err:
         return api_error(*err)
     db = get_db()
-    q = "SELECT * FROM grocery_items"
-    params = []
     status = (request.args.get("status") or "").strip().lower()
+    if status and status not in config.GROCERY_STATUSES:
+        return api_error(400, {"error": copy.ERR_INVALID_STATUS_API})
+    product_id = as_int(request.args.get("product_id"))
+    shop_id = as_int(request.args.get("shop_id"))
+    category_id = as_int(request.args.get("category_id"))
+    q = ("SELECT b.id FROM grocery_batches b")
+    conds = []
+    params = []
+    if category_id:
+        q += " JOIN products p ON p.id = b.product_id"
+        conds.append("p.category_id = ?")
+        params.append(category_id)
+    if product_id:
+        conds.append("b.product_id = ?")
+        params.append(product_id)
+    if shop_id:
+        conds.append("b.shop_id = ?")
+        params.append(shop_id)
+    if conds:
+        q += " WHERE " + " AND ".join(conds)
+    q += (" ORDER BY b.expiry_date IS NULL, b.expiry_date ASC, "
+          "b.created_at DESC")
+    batches = [batch_stock(db, r["id"])
+               for r in db.execute(q, params).fetchall()]
     if status:
-        if status not in config.GROCERY_STATUSES:
-            return api_error(400, {"error": copy.ERR_INVALID_STATUS_API})
-        q += " WHERE status = ?"
-        params.append(status)
-    q += (" ORDER BY CASE WHEN status = 'fresh' THEN 0 ELSE 1 END, "
-          "expiry_date IS NULL, expiry_date ASC, created_at DESC")
-    today = datetime.now().date()
-    return jsonify([grocery_with_days(r, today)
-                    for r in db.execute(q, params).fetchall()])
+        # Filter on the London-date status, not the view's UTC one —
+        # the two can differ around midnight (see london_today()).
+        batches = [b for b in batches if b and b["status"] == status]
+    return jsonify([b for b in batches if b])
 
 
 @app.route("/api/groceries", methods=["POST"])
 def api_groceries_add():
+    """Create a batch: {"product_id" | "product_name", "qty_bought",
+    "unit", "price_per_unit", "expiry_date", ...}. The product is
+    resolved search-then-create (an exact name match reuses it);
+    the shop resolves through aliases, or is created on an exact
+    typed name. Accepts the legacy shape FRIDAY posts (name,
+    quantity, store, price) — it resolves to the same batch.
+    A past expiry date warns, it does not block (audit B22)."""
     err = api_auth()
     if err:
         return api_error(*err)
     data = request.get_json(silent=True) or {}
     item = grocery_from_input(data, lambda d, k: d.get(k))
-    if not item.get("name"):
+    if not item.get("product_id") and not item.get("product_name"):
         return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
     db = get_db()
-    if not purchase_exists(db, item.get("purchase_id")):
-        return api_error(400, {"error": copy.ERR_LINKED_PURCHASE_NOT_FOUND_API})
-    item["pack_date"] = valid_date(data.get("pack_date"))
-    cols = ["name", "quantity", "unit", "purchase_id", "store", "price",
-            "expiry_date", "pack_date", "storage", "status", "notes"]
     try:
-        cur = db.execute(
-            f"INSERT INTO grocery_items ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' for _ in cols)})",
-            [item[c] for c in cols],
-        )
-    except sqlite3.Error:
-        # Pre-migration-009 DB has no pack_date column — insert
-        # without it (same fallback shape as bills payment_method).
-        cols = [c for c in cols if c != "pack_date"]
-        cur = db.execute(
-            f"INSERT INTO grocery_items ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' for _ in cols)})",
-            [item[c] for c in cols],
-        )
-    db.commit()
-    row = db.execute("SELECT * FROM grocery_items WHERE id = ?",
-                     (cur.lastrowid,)).fetchone()
-    return jsonify(grocery_with_days(row)), 201
+        batch, warning, info = create_batch(db, item)
+    except (ValueError, LookupError) as e:
+        return api_error(400, {"error": str(e)})
+    out = dict(batch)
+    if warning:
+        out["warning"] = warning
+    out["product"] = info["product"]
+    out["created_product"] = info["created_product"]
+    return jsonify(out), 201
 
 
 @app.route("/api/groceries/expiring", methods=["GET"])
 def api_groceries_expiring():
-    """Fresh items grouped by expiry urgency — for the Overview panel and
-    the scheduled daily reminder. Groups: expired, today, tomorrow,
-    this_week (in 2-7 days). Each item carries days_left."""
+    """Batches with stock left, grouped by expiry urgency — for the
+    Overview panel and the scheduled daily reminder. Groups:
+    expired, today, tomorrow, this_week (in 2-7 days), no_expiry.
+    Each batch carries days_left (London dates)."""
     err = api_auth()
     if err:
         return api_error(*err)
@@ -859,119 +1198,253 @@ def api_groceries_expiring():
     })
 
 
-@app.route("/api/groceries/<int:item_id>", methods=["GET"])
-@login_required
-def api_groceries_get(item_id):
-    """One grocery item (with days_left), for the linked-record pop-up
-    (browser session auth, not the API key)."""
+@app.route("/api/groceries/counts", methods=["GET"])
+def api_groceries_counts():
+    """Per-shop and per-category counts for the Groceries tab."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    return jsonify(grocery_counts(get_db()))
+
+
+@app.route("/api/groceries/waste", methods=["GET"])
+def api_groceries_waste():
+    """Waste maths for one month (?month=YYYY-MM, default current):
+    expired + wasted events valued at the batch price. A missing
+    price never silently reads as £0 — the display is "£X + N items
+    with no price" (audit B17)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    month = request.args.get("month") or None
+    if month and not valid_date(month + "-01"):
+        return api_error(400, {"error": "month must be YYYY-MM"})
+    return jsonify(waste_summary(get_db(), month))
+
+
+@app.route("/api/groceries/auto-expire", methods=["POST"])
+def api_groceries_auto_expire():
+    """The nightly auto-expire run (design §13): every batch whose
+    expiry date passed gets one `expired` event for whatever is
+    left (audit B9 — a half-used batch only expires what's left).
+    FRIDAY calls this once a day, just after midnight, alongside
+    the rollover. ?day=YYYY-MM-DD runs it for a given day."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
     db = get_db()
-    row = db.execute("SELECT * FROM grocery_items WHERE id = ?",
-                     (item_id,)).fetchone()
-    if row is None:
+    day = (request.args.get("day") or "").strip()
+    today = None
+    if day:
+        if not valid_date(day):
+            return api_error(400, {"error": copy.ERR_INVALID_DATE})
+        today = datetime.strptime(day, "%Y-%m-%d").date()
+    expired = auto_expire(db, today=today)
+    day = (today or datetime.now().date()).strftime("%Y-%m-%d")
+    return jsonify({"day": day, "expired": expired,
+                    "count": len(expired)})
+
+
+@app.route("/api/groceries/<int:batch_id>", methods=["GET"])
+@login_required
+def api_groceries_get(batch_id):
+    """One batch with computed stock, its event history, and its
+    product's batches grouped by expiry (browser session auth, not
+    the API key — for the linked-record pop-up)."""
+    db = get_db()
+    batch = batch_stock(db, batch_id)
+    if batch is None:
         return api_error(404, {"error": copy.ERR_ITEM_NOT_FOUND_API})
-    d = grocery_with_days(row)
-    if d.get("purchase_id"):
+    batch["events"] = [dict(r) for r in db.execute(
+        "SELECT e.*, w.label AS reason_label FROM grocery_events e "
+        "LEFT JOIN waste_reasons w ON w.id = e.reason_id "
+        "WHERE e.batch_id = ? ORDER BY e.event_date DESC, e.id DESC",
+        (batch_id,)).fetchall()]
+    batch["product_batches"] = product_batches_grouped(
+        db, batch["product_id"])
+    if batch.get("purchase_id"):
         p = db.execute(
-            "SELECT id, merchant, amount, tx_date, account "
-            "FROM transactions WHERE id = ?", (d["purchase_id"],)).fetchone()
-        d["purchase"] = dict(p) if p else None
-    return jsonify(d)
+            "SELECT id, merchant, amount, tx_date, account_id "
+            "FROM transactions WHERE id = ?",
+            (batch["purchase_id"],)).fetchone()
+        batch["purchase"] = dict(p) if p else None
+    return jsonify(batch)
 
 
-@app.route("/api/groceries/<int:item_id>", methods=["PATCH"])
-def api_groceries_update(item_id):
+@app.route("/api/groceries/<int:batch_id>", methods=["PATCH"])
+def api_groceries_update(batch_id):
+    """Edit a batch (qty bought, unit, price, dates, storage, shop,
+    purchase). Stock and status are computed — they are never
+    edited here; use the event endpoints to move stock."""
     err = api_auth()
     if err:
         return api_error(*err)
     data = request.get_json(silent=True) or {}
     db = get_db()
-    row = db.execute("SELECT * FROM grocery_items WHERE id = ?",
-                     (item_id,)).fetchone()
+    row = db.execute("SELECT * FROM grocery_batches WHERE id = ?",
+                     (batch_id,)).fetchone()
     if row is None:
         return api_error(404, {"error": copy.ERR_ITEM_NOT_FOUND_API})
     updates = {}
-    if "status" in data:
-        status = str(data.get("status") or "").strip().lower()
-        if status not in config.GROCERY_STATUSES:
-            return api_error(400, {"error": copy.ERR_INVALID_STATUS_API})
-        updates["status"] = status
-    for key in ("name", "unit", "store", "storage", "notes"):
-        if key in data:
-            v = str(data.get(key) or "").strip() or None
-            if key == "storage" and v and v.lower() not in config.GROCERY_STORAGE:
-                v = "other"
-            updates[key] = v.lower() if key == "storage" and v else v
-    for key in ("quantity", "price"):
-        if key in data:
-            updates[key] = num(data.get(key))
+    if "qty_bought" in data:
+        qty = num(data.get("qty_bought"))
+        if qty is None or qty <= 0:
+            return api_error(400, {"error": copy.ERR_BATCH_QTY})
+        updates["qty_bought"] = qty
+    if "unit" in data:
+        unit = str(data.get("unit") or "").strip() or None
+        if unit and unit not in config.UNITS:
+            unit = "other"
+        updates["unit"] = unit
+    if "price_per_unit" in data:
+        updates["price_per_unit"] = num(data.get("price_per_unit"))
+    if "pack_date" in data:
+        updates["pack_date"] = valid_date(data.get("pack_date"))
+    if "expiry_date" in data:
+        updates["expiry_date"] = valid_date(data.get("expiry_date"))
+    if "storage" in data:
+        storage = str(data.get("storage") or "").strip().lower() or None
+        if storage and storage not in config.GROCERY_STORAGE:
+            storage = "other"
+        updates["storage"] = storage
+    if "notes" in data:
+        updates["notes"] = str(data.get("notes") or "").strip() or None
+    if "shop_id" in data:
+        shop_id = as_int(data.get("shop_id"))
+        if shop_id is not None and db.execute(
+                "SELECT 1 FROM shops WHERE id = ?",
+                (shop_id,)).fetchone() is None:
+            return api_error(400, {"error": copy.ERR_SHOP_NOT_FOUND})
+        updates["shop_id"] = shop_id
     if "purchase_id" in data:
         pid = as_int(data.get("purchase_id"))
         if not purchase_exists(db, pid):
             return api_error(400, {"error": copy.ERR_LINKED_PURCHASE_NOT_FOUND_API})
         updates["purchase_id"] = pid
-    if "expiry_date" in data:
-        updates["expiry_date"] = valid_date(data.get("expiry_date"))
-    if "pack_date" in data:
-        updates["pack_date"] = valid_date(data.get("pack_date"))
     if not updates:
         return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
-    try:
-        db.execute(
-            f"UPDATE grocery_items SET {', '.join(k + ' = ?' for k in updates)} "
-            f"WHERE id = ?",
-            list(updates.values()) + [item_id],
-        )
-    except sqlite3.Error:
-        # Pre-migration-009 DB has no pack_date column — retry
-        # without it (and skip the update entirely if pack_date was
-        # the only change).
-        if "pack_date" not in updates:
-            raise
-        updates.pop("pack_date")
-        if updates:
-            db.execute(
-                f"UPDATE grocery_items SET "
-                f"{', '.join(k + ' = ?' for k in updates)} WHERE id = ?",
-                list(updates.values()) + [item_id],
-            )
+    db.execute(
+        f"UPDATE grocery_batches SET {', '.join(k + ' = ?' for k in updates)} "
+        f"WHERE id = ?",
+        list(updates.values()) + [batch_id],
+    )
     db.commit()
-    row = db.execute("SELECT * FROM grocery_items WHERE id = ?",
-                     (item_id,)).fetchone()
-    return jsonify(grocery_with_days(row))
+    return jsonify(batch_stock(db, batch_id))
 
 
-@app.route("/api/groceries/<int:item_id>/status", methods=["POST"])
-def api_groceries_set_status(item_id):
-    """Shortcut: POST {"status": "used"} to mark an item used/expired/fresh."""
+@app.route("/api/groceries/<int:batch_id>", methods=["DELETE"])
+def api_groceries_delete(batch_id):
+    """Delete a batch — only when it has no stock events (deleting
+    one would erase its history). Use "throw away" for a batch that
+    was used or wasted."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM grocery_batches WHERE id = ?",
+                     (batch_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_ITEM_NOT_FOUND_API})
+    events = db.execute(
+        "SELECT COUNT(*) c FROM grocery_events WHERE batch_id = ?",
+        (batch_id,)).fetchone()["c"]
+    if events:
+        return api_error(400, {"error": "batch has stock events — "
+                                        "throw it away instead of "
+                                        "deleting it"})
+    db.execute("DELETE FROM grocery_batches WHERE id = ?", (batch_id,))
+    db.commit()
+    return jsonify({"deleted": batch_id})
+
+
+def _event_response(db, batch_id, fn, **kwargs):
+    """Run a stock-event service call and shape the response: the
+    event plus the batch with its resulting remaining."""
+    try:
+        event, after = fn(db, batch_id, **kwargs)
+    except (ValueError, LookupError) as e:
+        return api_error(400, {"error": str(e)})
+    if event is None:
+        return jsonify({"batch": after, "event": None,
+                        "note": "nothing left to move"})
+    return jsonify({"event": event, "batch": after})
+
+
+@app.route("/api/groceries/<int:batch_id>/use", methods=["POST"])
+def api_groceries_use(batch_id):
+    """Use some: {"qty": 2, "unit": "egg"} — the unit must be the
+    batch unit or the contents unit, qty no more than what is left
+    (audit B5/B16). Without a unit, defaults to the contents unit
+    when the product has pack contents. Returns the event and the
+    batch with its resulting remaining."""
     err = api_auth()
     if err:
         return api_error(*err)
     data = request.get_json(silent=True) or {}
-    status = str(data.get("status") or "").strip().lower()
-    if status not in config.GROCERY_STATUSES:
-        return api_error(400, {"error": copy.ERR_INVALID_STATUS_API})
-    db = get_db()
-    cur = db.execute("UPDATE grocery_items SET status = ? WHERE id = ?",
-                     (status, item_id))
-    if cur.rowcount == 0:
-        return api_error(404, {"error": copy.ERR_ITEM_NOT_FOUND_API})
-    db.commit()
-    row = db.execute("SELECT * FROM grocery_items WHERE id = ?",
-                     (item_id,)).fetchone()
-    return jsonify(grocery_with_days(row))
+    return _event_response(
+        get_db(), batch_id, use_some, qty=data.get("qty"),
+        unit=(str(data.get("unit")) if data.get("unit") else None),
+        calorie_entry_id=as_int(data.get("calorie_entry_id")),
+        event_date=valid_date(data.get("event_date")),
+        created_by=str(data.get("created_by") or "Wenura").strip()
+        or "Wenura",
+        confirm_expired=bool(data.get("confirm_expired")))
 
 
-@app.route("/api/groceries/<int:item_id>", methods=["DELETE"])
-def api_groceries_delete(item_id):
+@app.route("/api/groceries/<int:batch_id>/use-all", methods=["POST"])
+def api_groceries_use_all(batch_id):
+    """Mark all used: one event for everything left, in the batch unit."""
     err = api_auth()
     if err:
         return api_error(*err)
-    db = get_db()
-    cur = db.execute("DELETE FROM grocery_items WHERE id = ?", (item_id,))
-    if cur.rowcount == 0:
-        return api_error(404, {"error": copy.ERR_ITEM_NOT_FOUND_API})
-    db.commit()
-    return jsonify({"deleted": item_id})
+    data = request.get_json(silent=True) or {}
+    return _event_response(
+        get_db(), batch_id, mark_all_used,
+        calorie_entry_id=as_int(data.get("calorie_entry_id")),
+        event_date=valid_date(data.get("event_date")),
+        created_by=str(data.get("created_by") or "Wenura").strip()
+        or "Wenura")
+
+
+@app.route("/api/groceries/<int:batch_id>/throw-away", methods=["POST"])
+def api_groceries_throw_away(batch_id):
+    """Expired / throw away: {"reason_id": 3, "reason_note": "..."} —
+    one event for everything left, with a waste reason (audit §7)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    return _event_response(
+        get_db(), batch_id, throw_away,
+        reason_id=as_int(data.get("reason_id")),
+        reason_note=str(data.get("reason_note") or "").strip() or None,
+        event_date=valid_date(data.get("event_date")),
+        created_by=str(data.get("created_by") or "Wenura").strip()
+        or "Wenura")
+
+
+@app.route("/api/groceries/<int:batch_id>/event", methods=["POST"])
+def api_groceries_event(batch_id):
+    """Generic stock event: {"event_type": "used"|"expired"|"wasted"|
+    "returned"|"adjusted", "qty", "unit", ...}. A 'returned' event
+    pairs with a negative transaction (kind='refund', audit B10)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    return _event_response(
+        get_db(), batch_id, add_event,
+        event_type=str(data.get("event_type") or "").strip().lower(),
+        qty=data.get("qty"),
+        unit=str(data.get("unit") or "").strip() or None,
+        reason_id=as_int(data.get("reason_id")),
+        reason_note=str(data.get("reason_note") or "").strip() or None,
+        calorie_entry_id=as_int(data.get("calorie_entry_id")),
+        event_date=valid_date(data.get("event_date")),
+        created_by=str(data.get("created_by") or "Wenura").strip()
+        or "Wenura",
+        confirm_expired=bool(data.get("confirm_expired")))
+
 
 
 @app.route("/api/work-days", methods=["GET"])
@@ -1003,7 +1476,7 @@ def api_work_days_add():
     db = get_db()
     if not purchase_exists(db, day.get("purchase_id")):
         return api_error(400, {"error": copy.ERR_LINKED_PURCHASE_NOT_FOUND_API})
-    cols = ["work_date", "weekday", "start_time", "end_time",
+    cols = ["work_date", "start_time", "end_time",
             "break_minutes", "work_minutes", "transport_status",
             "ticket_ref", "purchase_id", "notes"]
     try:
@@ -1200,6 +1673,7 @@ SETTING_KEYS = (
     "budget_anchor_day",
     "agent_events_retention_days",
     "agent_events_retention_warn_days",
+    "bill_paid_overrides",
 )
 
 
@@ -1251,6 +1725,18 @@ def api_settings_update():
                 return api_error(400, {"error": "category_budgets must be a JSON object"})
             if not isinstance(parsed, dict):
                 return api_error(400, {"error": "category_budgets must be a JSON object"})
+    if "bill_paid_overrides" in data:
+        v = data.get("bill_paid_overrides")
+        if isinstance(v, dict):
+            data = dict(data)
+            data["bill_paid_overrides"] = json.dumps(v)
+        elif isinstance(v, str):
+            try:
+                parsed = json.loads(v or "{}")
+            except json.JSONDecodeError:
+                return api_error(400, {"error": "bill_paid_overrides must be a JSON object"})
+            if not isinstance(parsed, dict):
+                return api_error(400, {"error": "bill_paid_overrides must be a JSON object"})
     db = get_db()
     for key, value in data.items():
         db.execute(
@@ -1792,7 +2278,8 @@ def api_summary():
         "SELECT * FROM bills ORDER BY due_day").fetchall()]
     expiring = expiring_groups(db)
     fresh_groceries = db.execute(
-        "SELECT COUNT(*) c FROM grocery_items WHERE status = 'fresh'").fetchone()["c"]
+        "SELECT COUNT(*) c FROM grocery_batch_stock "
+        "WHERE qty_remaining > 0").fetchone()["c"]
     try:
         accounts = [dict(r) for r in db.execute(
             "SELECT * FROM accounts ORDER BY id").fetchall()]
@@ -1818,8 +2305,1068 @@ def api_summary():
             "entries": db.execute("SELECT COUNT(*) c FROM calorie_entries").fetchone()["c"],
             "total_kcal": db.execute("SELECT COALESCE(SUM(kcal),0) s FROM calorie_entries").fetchone()["s"],
             "transactions": db.execute("SELECT COUNT(*) c FROM transactions").fetchone()["c"],
-            "grocery_items": db.execute("SELECT COUNT(*) c FROM grocery_items").fetchone()["c"],
+            "grocery_batches": db.execute("SELECT COUNT(*) c FROM grocery_batches").fetchone()["c"],
         },
     })
 
 
+
+
+# ----------------------------------------------------------------------
+# Shops / categories (v11) — one list each, shared across the app.
+# ----------------------------------------------------------------------
+
+@app.route("/api/shops", methods=["GET"])
+def api_shops_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    active_only = (request.args.get("active") or "").strip() != "0"
+    q = "SELECT * FROM shops"
+    if active_only:
+        q += " WHERE is_active = 1"
+    q += " ORDER BY name"
+    return jsonify([shop_dict(db, r)
+                    for r in db.execute(q).fetchall()])
+
+
+@app.route("/api/shops", methods=["POST"])
+def api_shops_add():
+    """Create-via-match (audit B18): an exact name (or alias) match
+    reuses the shop; otherwise a new shop is created. Returns the
+    shop plus "created" so the caller knows which happened."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    if not name:
+        return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
+    kind = str(data.get("kind") or "").strip().lower() or None
+    if kind and kind not in config.SHOP_KINDS:
+        kind = "other"
+    db = get_db()
+    shop_id, created, _s = get_or_create_shop(db, name, kind)
+    row = db.execute("SELECT * FROM shops WHERE id = ?",
+                     (shop_id,)).fetchone()
+    out = shop_dict(db, row)
+    out["created"] = created
+    return jsonify(out), 201 if created else 200
+
+
+@app.route("/api/shops/resolve", methods=["GET"])
+def api_shops_resolve():
+    """Resolve merchant text to a shop (aliases, then names) without
+    creating anything. ?merchant=TESCO STORES 1234 -> Tesco."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    shop_id, match, suggestion = resolve_shop(
+        db, request.args.get("merchant") or "")
+    return jsonify({"shop_id": shop_id, "match": match,
+                    "suggestion": suggestion})
+
+
+@app.route("/api/shops/<int:shop_id>", methods=["GET"])
+def api_shops_get(shop_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM shops WHERE id = ?",
+                     (shop_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_SHOP_NOT_FOUND})
+    return jsonify(shop_dict(db, row))
+
+
+@app.route("/api/shops/<int:shop_id>", methods=["PATCH"])
+def api_shops_update(shop_id):
+    """Rename a shop — it renames everywhere at once, because
+    transactions and batches store the shop's id, not its name
+    (audit B13). Aliases live in the DB, so matching follows the
+    rename too."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM shops WHERE id = ?",
+                     (shop_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_SHOP_NOT_FOUND})
+    updates = {}
+    if "name" in data:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
+        updates["name"] = name
+    if "kind" in data:
+        kind = str(data.get("kind") or "").strip().lower() or None
+        if kind and kind not in config.SHOP_KINDS:
+            kind = "other"
+        updates["kind"] = kind
+    if "notes" in data:
+        updates["notes"] = str(data.get("notes") or "").strip() or None
+    if not updates:
+        return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
+    try:
+        db.execute(
+            f"UPDATE shops SET {', '.join(k + ' = ?' for k in updates)} "
+            f"WHERE id = ?",
+            list(updates.values()) + [shop_id])
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a shop with that name already "
+                                        "exists"})
+    db.commit()
+    row = db.execute("SELECT * FROM shops WHERE id = ?",
+                     (shop_id,)).fetchone()
+    return jsonify(shop_dict(db, row))
+
+
+@app.route("/api/shops/<int:shop_id>", methods=["DELETE"])
+def api_shops_delete(shop_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        delete_shop(db, shop_id)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_SHOP_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify({"deleted": shop_id})
+
+
+@app.route("/api/shops/<int:shop_id>/retire", methods=["POST"])
+def api_shops_retire(shop_id):
+    """Retire a shop (is_active=0): it vanishes from pickers, but
+    history keeps working because the links stay."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM shops WHERE id = ?",
+                     (shop_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_SHOP_NOT_FOUND})
+    db.execute("UPDATE shops SET is_active = 0 WHERE id = ?", (shop_id,))
+    db.commit()
+    row = db.execute("SELECT * FROM shops WHERE id = ?",
+                     (shop_id,)).fetchone()
+    return jsonify(shop_dict(db, row))
+
+
+@app.route("/api/shops/<int:shop_id>/aliases", methods=["POST"])
+def api_shops_alias_add(shop_id):
+    """Record a receipt spelling for a shop (audit C2), e.g.
+    "TESCO STORES 1234" means Tesco."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        row = add_shop_alias(db, shop_id,
+                             str(data.get("alias") or ""))
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_SHOP_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(row), 201
+
+
+@app.route("/api/shops/<int:shop_id>/aliases", methods=["GET"])
+def api_shops_alias_list(shop_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    if db.execute("SELECT 1 FROM shops WHERE id = ?",
+                  (shop_id,)).fetchone() is None:
+        return api_error(404, {"error": copy.ERR_SHOP_NOT_FOUND})
+    return jsonify([dict(r) for r in db.execute(
+        "SELECT * FROM shop_aliases WHERE shop_id = ? ORDER BY alias",
+        (shop_id,)).fetchall()])
+
+
+# ----------------------------------------------------------------------
+# Categories (v11) — one list, three kinds, enforced in the service.
+# ----------------------------------------------------------------------
+
+@app.route("/api/categories", methods=["GET"])
+def api_categories_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    q = "SELECT * FROM categories"
+    params = []
+    kind = (request.args.get("kind") or "").strip().lower()
+    if kind:
+        if kind not in ("grocery", "transaction", "food"):
+            return api_error(400, {"error": copy.ERR_CATEGORY_KIND})
+        q += " WHERE kind = ?"
+        params.append(kind)
+    if (request.args.get("active") or "").strip() != "0":
+        q += " AND is_active = 1" if params else " WHERE is_active = 1"
+    q += " ORDER BY kind, name"
+    return jsonify([category_dict(db, r)
+                    for r in db.execute(q, params).fetchall()])
+
+
+@app.route("/api/categories", methods=["POST"])
+def api_categories_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    kind = str(data.get("kind") or "").strip().lower()
+    if not name:
+        return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
+    if kind not in ("grocery", "transaction", "food"):
+        return api_error(400, {"error": copy.ERR_CATEGORY_KIND})
+    db = get_db()
+    try:
+        cur = db.execute(
+            "INSERT INTO categories (name, kind, colour) VALUES (?,?,?)",
+            (name, kind,
+             str(data.get("colour") or "").strip() or None))
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a category with that name "
+                                        "already exists for this kind"})
+    db.commit()
+    row = db.execute("SELECT * FROM categories WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify(category_dict(db, row)), 201
+
+
+@app.route("/api/categories/<int:category_id>", methods=["GET"])
+def api_categories_get(category_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM categories WHERE id = ?",
+                     (category_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_CATEGORY_NOT_FOUND})
+    return jsonify(category_dict(db, row))
+
+
+@app.route("/api/categories/<int:category_id>", methods=["PATCH"])
+def api_categories_update(category_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM categories WHERE id = ?",
+                     (category_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_CATEGORY_NOT_FOUND})
+    updates = {}
+    if "name" in data:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
+        updates["name"] = name
+    if "colour" in data:
+        updates["colour"] = str(data.get("colour") or "").strip() or None
+    if not updates:
+        return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
+    try:
+        db.execute(
+            f"UPDATE categories SET {', '.join(k + ' = ?' for k in updates)} "
+            f"WHERE id = ?",
+            list(updates.values()) + [category_id])
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a category with that name "
+                                        "already exists for this kind"})
+    db.commit()
+    row = db.execute("SELECT * FROM categories WHERE id = ?",
+                     (category_id,)).fetchone()
+    return jsonify(category_dict(db, row))
+
+
+@app.route("/api/categories/<int:category_id>", methods=["DELETE"])
+def api_categories_delete(category_id):
+    """Hard delete only when nothing references the row (audit B14);
+    otherwise retire it — the API refuses and says so."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        delete_category(db, category_id)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_CATEGORY_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify({"deleted": category_id})
+
+
+@app.route("/api/categories/<int:category_id>/retire", methods=["POST"])
+def api_categories_retire(category_id):
+    """Retire a category (is_active=0) — the safe delete (audit B14)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        out = retire_category(db, category_id)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_CATEGORY_NOT_FOUND})
+    return jsonify(out)
+
+
+# ----------------------------------------------------------------------
+# Products / batches (v11) — what a thing is, and each purchase of it.
+# ----------------------------------------------------------------------
+
+@app.route("/api/products", methods=["GET"])
+def api_products_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    q = request.args.get("q") or ""
+    category_id = as_int(request.args.get("category_id"))
+    if q:
+        rows = find_products(db, q, limit=50)
+        if category_id:
+            rows = [r for r in rows if r.get("category_id") == category_id]
+        return jsonify(rows)
+    sql = "SELECT * FROM products"
+    params = []
+    if category_id:
+        sql += " WHERE category_id = ?"
+        params.append(category_id)
+    sql += " ORDER BY name"
+    return jsonify([dict(r) for r in db.execute(sql, params).fetchall()])
+
+
+@app.route("/api/products", methods=["POST"])
+def api_products_add():
+    """Search-then-create (audit B7/B23): an exact name match returns
+    the existing product (no duplicate); otherwise a new product is
+    created, with any contains-matches listed as candidates so the
+    caller can merge if it was a near-duplicate."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        product, created, candidates = create_product(db, {
+            "name": data.get("name"),
+            "brand": data.get("brand"),
+            "category_id": as_int(data.get("category_id")),
+            "food_id": as_int(data.get("food_id")),
+            "barcode": data.get("barcode"),
+            "default_unit": data.get("default_unit"),
+            "pack_contents_qty": data.get("pack_contents_qty"),
+            "pack_contents_unit": data.get("pack_contents_unit"),
+            "notes": data.get("notes")})
+    except (ValueError, LookupError) as e:
+        return api_error(400, {"error": str(e)})
+    out = product_dict(db, product)
+    out["created"] = created
+    out["candidates"] = candidates
+    return jsonify(out), 201 if created else 200
+
+
+@app.route("/api/products/by-barcode", methods=["GET"])
+def api_products_by_barcode():
+    """A barcode -> product (own barcode, then product_barcodes)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    barcode = (request.args.get("barcode") or "").strip()
+    if not barcode:
+        return api_error(400, {"error": copy.ERR_BARCODE_REQUIRED})
+    product = find_product_by_barcode(get_db(), barcode)
+    if product is None:
+        return api_error(404, {"error": copy.ERR_NO_MATCH})
+    return jsonify(product_dict(get_db(), product))
+
+
+@app.route("/api/products/<int:product_id>", methods=["GET"])
+def api_products_get(product_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM products WHERE id = ?",
+                     (product_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_PRODUCT_NOT_FOUND})
+    out = product_dict(db, row)
+    out["batches_grouped"] = product_batches_grouped(db, product_id)
+    return jsonify(out)
+
+
+@app.route("/api/products/<int:product_id>", methods=["PATCH"])
+def api_products_update(product_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM products WHERE id = ?",
+                     (product_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_PRODUCT_NOT_FOUND})
+    updates = {}
+    if "name" in data:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
+        updates["name"] = name
+    for key in ("brand", "default_unit", "pack_contents_unit", "notes"):
+        if key in data:
+            updates[key] = str(data.get(key) or "").strip() or None
+    if "category_id" in data:
+        cid = as_int(data.get("category_id"))
+        if cid is not None:
+            cat = db.execute("SELECT kind FROM categories WHERE id = ?",
+                             (cid,)).fetchone()
+            if cat is None:
+                return api_error(400, {"error": copy.ERR_CATEGORY_NOT_FOUND})
+            if cat["kind"] != "grocery":
+                return api_error(400, {"error": copy.ERR_CATEGORY_WRONG_KIND.format(kind="grocery")})
+        updates["category_id"] = cid
+    if "food_id" in data:
+        fid = as_int(data.get("food_id"))
+        if fid is not None and db.execute(
+                "SELECT 1 FROM foods WHERE id = ?", (fid,)).fetchone() \
+                is None:
+            return api_error(400, {"error": copy.ERR_FOOD_NOT_FOUND})
+        updates["food_id"] = fid
+    if "barcode" in data:
+        updates["barcode"] = str(data.get("barcode") or "").strip() or None
+    if "pack_contents_qty" in data:
+        updates["pack_contents_qty"] = num(data.get("pack_contents_qty"))
+    if not updates:
+        return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
+    db.execute(
+        f"UPDATE products SET {', '.join(k + ' = ?' for k in updates)} "
+        f"WHERE id = ?",
+        list(updates.values()) + [product_id])
+    db.commit()
+    row = db.execute("SELECT * FROM products WHERE id = ?",
+                     (product_id,)).fetchone()
+    return jsonify(product_dict(db, row))
+
+
+@app.route("/api/products/<int:product_id>", methods=["DELETE"])
+def api_products_delete(product_id):
+    """Delete a product only when no batch or recipe ingredient
+    references it; otherwise merge it into the surviving product."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM products WHERE id = ?",
+                     (product_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_PRODUCT_NOT_FOUND})
+    refs = db.execute(
+        "SELECT COUNT(*) c FROM grocery_batches WHERE product_id = ?",
+        (product_id,)).fetchone()["c"]
+    refs += db.execute(
+        "SELECT COUNT(*) c FROM recipe_ingredients WHERE product_id = ?",
+        (product_id,)).fetchone()["c"]
+    if refs:
+        return api_error(400, {"error": copy.ERR_PRODUCT_REFERENCED})
+    db.execute("DELETE FROM product_barcodes WHERE product_id = ?",
+               (product_id,))
+    db.execute("DELETE FROM products WHERE id = ?", (product_id,))
+    db.commit()
+    return jsonify({"deleted": product_id})
+
+
+@app.route("/api/products/merge", methods=["POST"])
+def api_products_merge():
+    """Merge two products (audit B7/B23): {"keep_id", "drop_id"}.
+    Batches, barcodes and recipe ingredients are re-pointed at the
+    surviving product, then the duplicate is deleted."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    keep_id = as_int(data.get("keep_id"))
+    drop_id = as_int(data.get("drop_id"))
+    if keep_id is None or drop_id is None:
+        return api_error(400, {"error": "keep_id and drop_id are required"})
+    db = get_db()
+    try:
+        out = merge_products(db, keep_id, drop_id)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_PRODUCT_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(out)
+
+
+@app.route("/api/products/<int:product_id>/barcodes", methods=["POST"])
+def api_products_barcode_add(product_id):
+    """Add another barcode for a product (audit B1 — one product,
+    several barcodes, one per shop)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    barcode = str(data.get("barcode") or "").strip()
+    if not barcode:
+        return api_error(400, {"error": copy.ERR_BARCODE_REQUIRED})
+    db = get_db()
+    if db.execute("SELECT 1 FROM products WHERE id = ?",
+                  (product_id,)).fetchone() is None:
+        return api_error(404, {"error": copy.ERR_PRODUCT_NOT_FOUND})
+    shop_id = as_int(data.get("shop_id"))
+    if shop_id is not None and db.execute(
+            "SELECT 1 FROM shops WHERE id = ?", (shop_id,)).fetchone() \
+            is None:
+        return api_error(400, {"error": copy.ERR_SHOP_NOT_FOUND})
+    cur = db.execute(
+        "INSERT OR IGNORE INTO product_barcodes "
+        "(product_id, barcode, shop_id) VALUES (?,?,?)",
+        (product_id, barcode, shop_id))
+    db.commit()
+    row = db.execute(
+        "SELECT * FROM product_barcodes WHERE product_id = ? "
+        "AND barcode = ?", (product_id, barcode)).fetchone()
+    return jsonify(dict(row)), 201 if cur.rowcount else 200
+
+
+@app.route("/api/waste-reasons", methods=["GET"])
+def api_waste_reasons_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    active_only = (request.args.get("active") or "").strip() != "0"
+    q = "SELECT * FROM waste_reasons"
+    if active_only:
+        q += " WHERE is_active = 1"
+    q += " ORDER BY id"
+    return jsonify([dict(r) for r in db.execute(q).fetchall()])
+
+
+@app.route("/api/waste-reasons", methods=["POST"])
+def api_waste_reasons_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    label = str(data.get("label") or "").strip()
+    if not label:
+        return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
+    db = get_db()
+    try:
+        cur = db.execute("INSERT INTO waste_reasons (label) VALUES (?)",
+                         (label,))
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a waste reason with that "
+                                        "label already exists"})
+    db.commit()
+    row = db.execute("SELECT * FROM waste_reasons WHERE id = ?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify(dict(row)), 201
+
+
+# ----------------------------------------------------------------------
+# Foods library + barcode lookup (v11).
+# ----------------------------------------------------------------------
+
+@app.route("/api/foods", methods=["GET"])
+def api_foods_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    q = request.args.get("q") or ""
+    if q:
+        return jsonify(search_foods(db, q, limit=50))
+    rows = db.execute(
+        "SELECT * FROM foods WHERE is_active = 1 ORDER BY name").fetchall()
+    return jsonify([food_dict(db, r) for r in rows])
+
+
+@app.route("/api/foods", methods=["POST"])
+def api_foods_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        food, created = create_food(db, {
+            **data,
+            "category_id": as_int(data.get("category_id"))})
+    except (ValueError, LookupError) as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(food), 201 if created else 200
+
+
+@app.route("/api/foods/lookup", methods=["GET"])
+def api_foods_lookup():
+    """Generic ingredient lookup, in order: own foods, then CoFID,
+    then Open Food Facts search. ?q=egg"""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return api_error(400, {"error": "q is required"})
+    return jsonify(lookup_food_name(get_db(), q))
+
+
+@app.route("/api/foods/lookup-barcode", methods=["POST"])
+def api_foods_lookup_barcode():
+    """Barcode lookup, local-first: own products, then own foods,
+    then Open Food Facts (cached in foods). Unknown -> a food with
+    NULL macros + confidence 'unknown', flagged needs_review."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    barcode = str(data.get("barcode") or "").strip()
+    if not barcode:
+        return api_error(400, {"error": copy.ERR_BARCODE_REQUIRED})
+    db = get_db()
+    result = lookup_barcode(db, barcode)
+    if result["source"] == "unknown":
+        food, _created = create_unknown_food(
+            db, barcode, name=data.get("name"))
+        return jsonify({"source": "unknown", "food": food,
+                        "needs_review": True})
+    if result["source"] == "product":
+        return jsonify({"source": "product",
+                        "product": result["product"]})
+    return jsonify(result)
+
+
+@app.route("/api/foods/from-cofid", methods=["POST"])
+def api_foods_from_cofid():
+    """Import one CoFID row into the foods library. {"code": "13-145"}"""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    code = str(data.get("code") or "").strip()
+    if not code:
+        return api_error(400, {"error": "code is required"})
+    db = get_db()
+    try:
+        food, created = food_from_cofid(db, code)
+    except LookupError as e:
+        return api_error(404, {"error": str(e)})
+    return jsonify(food), 201 if created else 200
+
+
+@app.route("/api/cofid/search", methods=["GET"])
+def api_cofid_search():
+    """Search the local CoFID import (generic ingredients)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return api_error(400, {"error": "q is required"})
+    return jsonify(cofid_search(get_db(), q))
+
+
+@app.route("/api/foods/<int:food_id>", methods=["GET"])
+def api_foods_get(food_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM foods WHERE id = ?",
+                     (food_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_FOOD_NOT_FOUND})
+    return jsonify(food_dict(db, row))
+
+
+@app.route("/api/foods/<int:food_id>", methods=["PATCH"])
+def api_foods_update(food_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM foods WHERE id = ?",
+                     (food_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_FOOD_NOT_FOUND})
+    updates = {}
+    for key in ("name", "brand", "serving_unit", "allergens",
+                "confidence", "nutrition_source", "notes"):
+        if key in data:
+            updates[key] = str(data.get(key) or "").strip() or None
+    for key in ("serving_qty", "kcal_per_100g", "protein_per_100g",
+                "carbs_per_100g", "sugars_per_100g", "fat_per_100g",
+                "saturated_fat_per_100g", "fibre_per_100g",
+                "sodium_per_100g", "kcal_per_serving",
+                "protein_per_serving", "carbs_per_serving",
+                "sugars_per_serving", "fat_per_serving",
+                "saturated_fat_per_serving", "fibre_per_serving",
+                "sodium_per_serving"):
+        if key in data:
+            updates[key] = num(data.get(key))
+    if "category_id" in data:
+        cid = as_int(data.get("category_id"))
+        if cid is not None:
+            cat = db.execute("SELECT kind FROM categories WHERE id = ?",
+                             (cid,)).fetchone()
+            if cat is None:
+                return api_error(400, {"error": copy.ERR_CATEGORY_NOT_FOUND})
+            if cat["kind"] != "food":
+                return api_error(400, {"error": copy.ERR_CATEGORY_WRONG_KIND.format(kind="food")})
+        updates["category_id"] = cid
+    if "barcode" in data:
+        updates["barcode"] = str(data.get("barcode") or "").strip() or None
+    if "salt_per_100g" in data and updates.get("sodium_per_100g") is None \
+            and "sodium_per_100g" not in data:
+        salt = num(data.get("salt_per_100g"))
+        if salt is not None:
+            updates["sodium_per_100g"] = salt * 400
+    if "salt_per_serving" in data \
+            and updates.get("sodium_per_serving") is None \
+            and "sodium_per_serving" not in data:
+        salt = num(data.get("salt_per_serving"))
+        if salt is not None:
+            updates["sodium_per_serving"] = salt * 400
+    if not updates:
+        return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
+    if "name" in updates and not updates["name"]:
+        return api_error(400, {"error": copy.ERR_NAME_REQUIRED})
+    try:
+        db.execute(
+            f"UPDATE foods SET {', '.join(k + ' = ?' for k in updates)} "
+            f"WHERE id = ?",
+            list(updates.values()) + [food_id])
+    except sqlite3.IntegrityError:
+        return api_error(400, {"error": "a food with that barcode "
+                                        "already exists"})
+    db.commit()
+    row = db.execute("SELECT * FROM foods WHERE id = ?",
+                     (food_id,)).fetchone()
+    return jsonify(food_dict(db, row))
+
+
+@app.route("/api/foods/<int:food_id>", methods=["DELETE"])
+def api_foods_delete(food_id):
+    """Delete a food only when nothing references it (audit B15);
+    otherwise retire it."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        delete_food(db, food_id)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_FOOD_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify({"deleted": food_id})
+
+
+@app.route("/api/foods/<int:food_id>/retire", methods=["POST"])
+def api_foods_retire(food_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        out = retire_food(db, food_id)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_FOOD_NOT_FOUND})
+    return jsonify(out)
+
+
+# ----------------------------------------------------------------------
+# Saved configs + recipes (v11) — one-tap re-logging.
+# ----------------------------------------------------------------------
+
+@app.route("/api/configs", methods=["GET"])
+def api_configs_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    active_only = (request.args.get("active") or "").strip() != "0"
+    q = "SELECT * FROM saved_configs"
+    if active_only:
+        q += " WHERE is_active = 1"
+    q += " ORDER BY name"
+    return jsonify([config_dict(db, r)
+                    for r in db.execute(q).fetchall()])
+
+
+@app.route("/api/configs", methods=["POST"])
+def api_configs_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        out = create_config(db, data)
+    except (ValueError, LookupError) as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(out), 201
+
+
+@app.route("/api/configs/<int:config_id>", methods=["GET"])
+def api_configs_get(config_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM saved_configs WHERE id = ?",
+                     (config_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_CONFIG_NOT_FOUND})
+    return jsonify(config_dict(db, row))
+
+
+@app.route("/api/configs/<int:config_id>", methods=["PATCH"])
+def api_configs_update(config_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    fields = {}
+    for key in ("name", "food_id", "brand", "outlet", "size_portion",
+                "kcal", "protein_g", "carbs_g", "sugars_g", "fat_g",
+                "saturated_fat_g", "fibre_g", "sodium_mg", "allergens",
+                "price_listed", "confidence", "nutrition_source",
+                "is_active"):
+        if key in data:
+            fields[key] = data.get(key)
+    if "salt_g" in data and "sodium_mg" not in data:
+        salt = num(data.get("salt_g"))
+        if salt is not None:
+            fields["sodium_mg"] = salt * 400
+    if "addons" in data:
+        fields["addons"] = data.get("addons")
+    if not fields:
+        return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
+    try:
+        out = update_config(db, config_id, fields)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_CONFIG_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(out)
+
+
+@app.route("/api/configs/<int:config_id>", methods=["DELETE"])
+def api_configs_delete(config_id):
+    """Retire a config (is_active=0) — history keeps working off its
+    own totals, so there is no hard delete for configs."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM saved_configs WHERE id = ?",
+                     (config_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_CONFIG_NOT_FOUND})
+    db.execute("UPDATE saved_configs SET is_active = 0 WHERE id = ?",
+               (config_id,))
+    db.commit()
+    return jsonify(config_dict(db, db.execute(
+        "SELECT * FROM saved_configs WHERE id = ?",
+        (config_id,)).fetchone()))
+
+
+@app.route("/api/configs/<int:config_id>/log", methods=["POST"])
+def api_configs_log(config_id):
+    """One-tap re-log: {"entry_date", "time_eaten", "price_listed"
+    (pre-filled, editable), "qty", "confirm_duplicate"}. Money stays
+    separate — no transaction is created. When the config was
+    already logged today and confirm_duplicate is not set, nothing
+    is created and the flag is returned instead (audit B11)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        out = log_from_config(
+            db, config_id,
+            entry_date=str(data.get("entry_date") or "").strip()
+            or None,
+            time_eaten=str(data.get("time_eaten") or "").strip() or None,
+            price_listed=num(data.get("price_listed")),
+            qty=num(data.get("qty")) or 1,
+            confirm_duplicate=bool(data.get("confirm_duplicate")))
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_CONFIG_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    if not out["created"]:
+        return jsonify({"created": False,
+                        "already_logged": out["already_logged"],
+                        "needs_confirm": True}), 200
+    out["entry"] = entry_dict(db, out["entry"])
+    return jsonify(out), 201
+
+
+@app.route("/api/configs/<int:config_id>/verify", methods=["POST"])
+def api_configs_verify(config_id):
+    """A new verified total for a config: {"kcal": 640}. Returns the
+    B6 flag when it disagrees with the saved total by more than 10%
+    — "update it?" — without changing anything."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM saved_configs WHERE id = ?",
+                     (config_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_CONFIG_NOT_FOUND})
+    flag = check_config_change(dict(row), num(data.get("kcal")))
+    return jsonify({"config_id": config_id,
+                    "saved_kcal": row["kcal"],
+                    "new_kcal": num(data.get("kcal")),
+                    "flag": flag})
+
+
+@app.route("/api/recipes", methods=["GET"])
+def api_recipes_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    rows = db.execute("SELECT * FROM recipes ORDER BY name").fetchall()
+    return jsonify([recipe_dict(db, r) for r in rows])
+
+
+@app.route("/api/recipes", methods=["POST"])
+def api_recipes_add():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        out = create_recipe(db, data)
+    except (ValueError, LookupError) as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(out), 201
+
+
+@app.route("/api/recipes/<int:recipe_id>", methods=["GET"])
+def api_recipes_get(recipe_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM recipes WHERE id = ?",
+                     (recipe_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_RECIPE_NOT_FOUND})
+    return jsonify(recipe_dict(db, row))
+
+
+@app.route("/api/recipes/<int:recipe_id>", methods=["PATCH"])
+def api_recipes_update(recipe_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        out = update_recipe(db, recipe_id, data)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_RECIPE_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(out)
+
+
+@app.route("/api/recipes/<int:recipe_id>", methods=["DELETE"])
+def api_recipes_delete(recipe_id):
+    """Delete a recipe only when no entry was logged from it;
+    otherwise it stays (history points at it)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    row = db.execute("SELECT * FROM recipes WHERE id = ?",
+                     (recipe_id,)).fetchone()
+    if row is None:
+        return api_error(404, {"error": copy.ERR_RECIPE_NOT_FOUND})
+    refs = db.execute(
+        "SELECT COUNT(*) c FROM calorie_entries WHERE recipe_id = ?",
+        (recipe_id,)).fetchone()["c"]
+    if refs:
+        return api_error(400, {"error": "recipe is referenced by "
+                                        "calorie entries"})
+    db.execute("DELETE FROM recipe_ingredients WHERE recipe_id = ?",
+               (recipe_id,))
+    db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
+    db.commit()
+    return jsonify({"deleted": recipe_id})
+
+
+@app.route("/api/recipes/<int:recipe_id>/log", methods=["POST"])
+def api_recipes_log(recipe_id):
+    """One-tap log from a recipe: {"entry_date", "time_eaten",
+    "qty" (servings), "confirm_duplicate"}. The entry stores qty x
+    per-serving (audit B25). The response also carries a deduction
+    suggestion (ingredients + FIFO batch pre-selected) — it is NEVER
+    applied by the API; the UI/FRIDAY confirms first (audit B5)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        out = log_from_recipe(
+            db, recipe_id,
+            entry_date=str(data.get("entry_date") or "").strip()
+            or None,
+            time_eaten=str(data.get("time_eaten") or "").strip() or None,
+            qty=num(data.get("qty")) or 1,
+            confirm_duplicate=bool(data.get("confirm_duplicate")))
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_RECIPE_NOT_FOUND})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    if not out["created"]:
+        return jsonify({"created": False,
+                        "already_logged": out["already_logged"],
+                        "needs_confirm": True}), 200
+    out["entry"] = entry_dict(db, out["entry"])
+    return jsonify(out), 201
+
+
+# ----------------------------------------------------------------------
+# Monthly reporting (v11) — everything computed live.
+# ----------------------------------------------------------------------
+
+@app.route("/api/monthly", methods=["GET"])
+def api_monthly():
+    """One monthly page, four sections (design §2/§13): money, food,
+    groceries, work — all computed live for ?month=YYYY-MM (default
+    current month)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    month = request.args.get("month") or None
+    if month and not valid_date(month + "-01"):
+        return api_error(400, {"error": "month must be YYYY-MM"})
+    return jsonify(monthly_report(get_db(), month))

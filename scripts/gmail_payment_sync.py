@@ -332,7 +332,25 @@ class DashboardAPI:
     def list_accounts(self):
         return self.call("GET", "/api/accounts")
 
-    def post_transaction(self, payment, account_id=None):
+    def list_categories(self, kind="transaction"):
+        """Categories of one kind (GET /api/categories?kind=...)."""
+        return self.call("GET", "/api/categories?kind=%s" % kind)
+
+    def resolve_shop(self, merchant):
+        """Resolve merchant text to a shop via the API (GET
+        /api/shops/resolve — the shop_aliases table, then shop names;
+        audit C2/B18). Returns {"shop_id", "match", "suggestion"} or
+        None when the API is unreachable. shop_id None = no match:
+        the caller posts without shop_id, never inventing a shop."""
+        if not merchant:
+            return None
+        import urllib.parse
+        return self.call(
+            "GET", "/api/shops/resolve?merchant="
+            + urllib.parse.quote(str(merchant), safe=""))
+
+    def post_transaction(self, payment, account_id=None, shop_id=None,
+                         category_id=None):
         payload = {
             "merchant": payment["merchant"],
             "amount": payment["amount"],
@@ -346,6 +364,10 @@ class DashboardAPI:
         }
         if account_id is not None:
             payload["account_id"] = account_id
+        if shop_id is not None:
+            payload["shop_id"] = shop_id
+        if category_id is not None:
+            payload["category_id"] = category_id
         return self.call("POST", "/api/transactions", payload)
 
 
@@ -481,6 +503,43 @@ def resolve_account_id(payment, accounts):
     return None
 
 
+def resolve_category_id(payment, categories):
+    """Map the payment's text category to a dashboard category id, so
+    the transaction links the real category row (audit B20). Exact
+    name match (case-insensitive) among transaction-kind categories.
+    Returns None when the list is unavailable or the name doesn't
+    match — the caller then posts the text category and lets the
+    server resolve it, never inventing an id."""
+    name = (payment.get("category") or "").strip().lower()
+    if not name or not categories:
+        return None
+    for c in categories:
+        if not isinstance(c, dict):
+            continue
+        if (c.get("name", "").strip().lower() == name
+                and (c.get("kind") or "transaction") == "transaction"):
+            return c.get("id")
+    return None
+
+
+def resolve_shop_id(api, merchant):
+    """Resolve a merchant to a shop id through the API (audit C2).
+
+    Returns (shop_id, api_failed): shop_id is None when there is no
+    match; api_failed is True only when the API call itself failed
+    (as opposed to no match) — the caller notes that and posts
+    shop_id NULL, never inventing a shop."""
+    if not merchant:
+        return None, False
+    try:
+        res = api.resolve_shop(merchant)
+    except Exception:  # noqa: BLE001 — ssh/curl failure, never fatal here
+        return None, True
+    if not isinstance(res, dict):
+        return None, True
+    return res.get("shop_id"), False
+
+
 def split_postable(to_post, accounts):
     """No spending without an account: money-out payments whose
     account cannot be resolved are held for review instead of
@@ -576,6 +635,16 @@ def main(argv=None):
         print("API read failed (%s) — aborting, nothing posted."
               % e, file=sys.stderr)
         return 1
+    # Categories are resolved client-side when the list is available;
+    # a failure here is not fatal — the text category is posted and
+    # the server resolves it (see resolve_category_id).
+    try:
+        categories = api.list_categories()
+    except Exception as e:
+        categories = None
+        print("WARNING: could not list categories (%s) — posting text "
+              "categories, the server will resolve them." % e,
+              file=sys.stderr)
     # Normalise existing rows to the parser's shape for same_payment.
     existing_norm = [{"merchant": t.get("merchant"),
                       "amount": t.get("amount"),
@@ -589,11 +658,30 @@ def main(argv=None):
                                               accounts)
     actions["needs_review"].extend(held)
 
+    # Resolve shop + category through the API (audit C2/B20). A shop
+    # the API cannot match stays NULL — never invented. An API failure
+    # resolving the shop is noted on the payment (and printed below),
+    # not silently treated as "no match".
+    resolved = []
     for p in actions["to_post"]:
         aid = resolve_account_id(p, accounts)
-        print("  POST  £%.2f %-22s %s [%s] account_id=%s"
+        shop_id, shop_failed = resolve_shop_id(api, p.get("merchant"))
+        if shop_failed:
+            p = dict(p)
+            p["note"] = ((p.get("note") or "")
+                         + " [shop unresolved — API unreachable]").strip()
+            print("  WARN  shop resolve failed for %s (API unreachable) "
+                  "— posting without shop_id" % p["merchant"],
+                  file=sys.stderr)
+        cat_id = resolve_category_id(p, categories) \
+            if categories is not None else None
+        resolved.append((p, aid, shop_id, cat_id))
+
+    for p, aid, shop_id, cat_id in resolved:
+        print("  POST  £%.2f %-22s %s [%s] account_id=%s shop_id=%s "
+              "category_id=%s"
               % (p["amount"], p["merchant"][:22], p["tx_date"],
-                 p["category"], aid))
+                 p["category"], aid, shop_id, cat_id))
     for p in actions["skipped_seen"]:
         print("  SKIP (already in dashboard) £%.2f %s %s"
               % (p["amount"], p["merchant"], p["tx_date"]))
@@ -620,10 +708,10 @@ def main(argv=None):
         return 0
 
     posted = 0
-    for p in actions["to_post"]:
-        aid = resolve_account_id(p, accounts)
+    for p, aid, shop_id, cat_id in resolved:
         try:
-            row = api.post_transaction(p, account_id=aid)
+            row = api.post_transaction(p, account_id=aid, shop_id=shop_id,
+                                       category_id=cat_id)
         except Exception as e:
             print("  FAILED to post %s: %s" % (p["merchant"], e),
                   file=sys.stderr)

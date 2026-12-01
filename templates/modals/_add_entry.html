@@ -1,9 +1,37 @@
-{# Add calorie entry #}
+{# Add calorie entry — with one-tap starting points at the top:
+   a saved config, a recipe, or a food (by name or barcode). Picking
+   one fills the form; only the time eaten and anything different
+   that day is typed. #}
 <div class="modal-overlay" id="modal-add-entry" hidden>
   <div class="modal wide" role="dialog" aria-modal="true" aria-label="Add calorie entry">
     <div class="modal-head">
       <div><h3>Add entry</h3><p>{{ copy.add_entry_sub }}</p></div>
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
+    </div>
+    <div class="start-pickers" style="margin-bottom:12px">
+      <div class="form-grid">
+        <div class="field"><label for="pick-config">{{ copy.cal_start_config }}</label>
+          <select id="pick-config">
+            <option value="">—</option>
+            {% for c in saved_configs %}<option value="{{ c['id'] }}">{{ c['name'] }} · {{ fmt_num(c['kcal']) }} kcal</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="pick-recipe">{{ copy.cal_start_recipe }}</label>
+          <select id="pick-recipe">
+            <option value="">—</option>
+            {% for r in recipes %}<option value="{{ r['id'] }}">{{ r['name'] }} · {{ fmt_num(r['kcal_per_serving']) }} kcal</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="pick-food">{{ copy.cal_start_food }}</label>
+          <select id="pick-food">
+            <option value="">—</option>
+            {% for f in foods %}<option value="{{ f['id'] }}">{{ f['name'] }}{% if f['brand'] %} ({{ f['brand'] }}){% endif %}</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="pick-barcode">Barcode</label>
+          <div class="inline-form">
+            <input id="pick-barcode" type="text" placeholder="Scan or type a barcode" style="flex:1">
+            <button class="btn sm" type="button" id="pick-barcode-btn">Look up</button>
+          </div></div>
+      </div>
+      <p class="sub muted" id="pick-note" style="margin:4px 0 0"></p>
     </div>
     {% set entry = {} %}
     {% set action = '/calories/add' %}
@@ -11,4 +39,3 @@
     {% include 'entry_form.html' with context %}
   </div>
 </div>
-

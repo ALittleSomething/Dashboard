@@ -19,6 +19,16 @@
           <select id="et-category" name="category">
             {% for c in tx_categories %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
           </select></div>
+        <div class="field"><label for="et-shop">Shop</label>
+          <select id="et-shop" name="shop_id">
+            <option value="">No shop</option>
+            {% for s in shops_list %}<option value="{{ s['id'] }}">{{ s['name'] }}</option>{% endfor %}
+          </select></div>
+        <div class="field"><label for="et-kind">Kind</label>
+          <select id="et-kind" name="kind">
+            <option value="spend">Spend</option>
+            <option value="refund">Refund (negative amount)</option>
+          </select></div>
         <div class="field"><label for="et-account">Paid from</label>
           <select id="et-account" name="account_id">
             <option value="">—</option>

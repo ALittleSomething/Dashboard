@@ -21,16 +21,46 @@ DONUT_COLORS = ["#2dd4bf", "#8b5cf6", "#f59e0b", "#34d399",
                 "#f472b6", "#38bdf8", "#a78bfa", "#fb7185"]
 
 
-CAL_NUMERIC = {"qty", "energy_kj", "kcal", "protein_g", "carbs_g", "sugars_g",
-               "fat_g", "saturated_fat_g", "fibre_g", "sodium_mg", "salt_g",
-               "price_listed", "discount", "amount_paid", "points_shown",
-               "points_earned"}
-
-
 CAL_REQUIRED = ("entry_date", "item", "kcal")
 
 
-GROCERY_STATUSES = ("fresh", "used", "expired")
+# Units (audit R2 — a closed set that belongs in code, not a table).
+# Each unit maps to (base unit, factor to base): g<->kg and ml<->L
+# convert through the factor; every other unit converts only to
+# itself. Eggs never convert to grams (no density is stored).
+UNITS = {
+    "pack": ("pack", 1),
+    "carton": ("carton", 1),
+    "item": ("item", 1),
+    "egg": ("egg", 1),
+    "g": ("g", 1),
+    "kg": ("g", 1000),
+    "ml": ("ml", 1),
+    "L": ("ml", 1000),
+    "bottle": ("bottle", 1),
+    "slice": ("slice", 1),
+    "tsp": ("tsp", 1),
+    "other": ("other", 1),
+}
+
+
+def convert_qty(qty, from_unit, to_unit):
+    """Convert qty from one unit to another, or None when there is no
+    conversion path (eggs to grams, packs to ml, ...). g<->kg and
+    ml<->L convert; everything else only converts to itself."""
+    if from_unit == to_unit:
+        return qty
+    f_base, f_factor = UNITS.get(from_unit, (None, None))
+    t_base, t_factor = UNITS.get(to_unit, (None, None))
+    if f_base is None or t_base is None or f_base != t_base:
+        return None
+    return qty * f_factor / t_factor
+
+
+# Computed batch statuses (from the grocery_batch_stock view):
+# fresh / partially_used / used / expired. There is no stored
+# status anywhere — these are the values the view can return.
+GROCERY_STATUSES = ("fresh", "partially_used", "used", "expired")
 
 
 GROCERY_STORAGE = ("fridge", "freezer", "cupboard", "pantry", "other")

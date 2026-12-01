@@ -102,10 +102,23 @@ def main():
     check("deploy.sh checks out main before pulling (rollback detaches HEAD)",
           "git checkout main" in src
           and src.find("git checkout main") < src.find("git pull --ff-only"))
-    check("deploy.sh waits for the app to answer before migrating",
+    check("deploy.sh waits for the app to answer after the restart,"
+          " before the smoke test (migration 011 / B20: the app is"
+          " stopped while the migration runs, so there is nothing to"
+          " wait for until after the restart)",
           'step "wait for app to answer"' in src
-          and src.find('step "wait for app to answer"') < src.find('step "migrate"')
+          and src.find('step "migrate"')
+          < src.find('step "wait for app to answer"')
+          < src.find('step "smoke test"')
           and "did not answer /login within 90s" in src)
+    check("deploy.sh migrates in a one-off container from the new"
+          " image, before the app restarts (B20: new code must never"
+          " read a column the migration has not created yet)",
+          "run --rm" in src
+          and "python migrations/migrate.py" in src
+          and src.find('step "migrate"') < src.find('step "restart app')
+          and "up -d" not in src[src.find('step "rebuild'):
+                                  src.find('step "migrate"')])
     mig_src = open(os.path.join(REPO, "migrations", "migrate.py"),
                    encoding="utf-8").read()
     check("migrate.py sets busy_timeout=30000 (same as connect_db)",

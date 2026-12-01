@@ -1,0 +1,130 @@
+{% from '_icons.html' import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Library{% if table_def is defined %} — {{ table_def['title'] }}{% endif %}</title>
+<script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+<style>{% include '_styles.html' %}</style>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tailwind.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <span class="brand-mark">{{ icon('box', 22) }}</span>
+      <div><h1>Library</h1><p>{{ copy.library_hint }}</p></div>
+    </div>
+    <div class="top-actions">
+      <a class="btn" href="/dashboard">{{ icon('grid', 15) }} {{ copy.library_back }}</a>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  {% macro field_input(key, label, kind, opts, value) %}
+  <div class="field{% if kind == 'textarea' %} wide{% endif %}">
+    <label for="lib-{{ key }}">{{ label }}{% if opts.get('required') %} *{% endif %}</label>
+    {% if kind == 'textarea' %}
+    <textarea id="lib-{{ key }}" name="{{ key }}" rows="2">{{ value if value is not none else '' }}</textarea>
+    {% elif kind == 'select' %}
+    <select id="lib-{{ key }}" name="{{ key }}">
+      <option value="">—</option>
+      {% for o in opts['options'] %}<option value="{{ o }}" {% if value == o %}selected{% endif %}>{{ o }}</option>{% endfor %}
+    </select>
+    {% elif kind == 'checkbox' %}
+    <input id="lib-{{ key }}" name="{{ key }}" type="checkbox" value="1" {% if value %}checked{% endif %}>
+    {% elif kind == 'fk' %}
+    <select id="lib-{{ key }}" name="{{ key }}">
+      <option value="">—</option>
+      {% for oid, olabel in fk_options.get(key, []) %}<option value="{{ oid }}" {% if value == oid %}selected{% endif %}>{{ olabel }}</option>{% endfor %}
+    </select>
+    {% elif kind == 'number' %}
+    <input id="lib-{{ key }}" name="{{ key }}" type="number" step="any" value="{{ value if value is not none else '' }}" {% if opts.get('required') %}required{% endif %}>
+    {% else %}
+    <input id="lib-{{ key }}" name="{{ key }}" type="text" value="{{ value if value is not none else '' }}" {% if opts.get('required') %}required{% endif %}>
+    {% endif %}
+  </div>
+  {% endmacro %}
+
+  {% if mode == 'index' %}
+  <div class="sec-head"><h2>{{ icon('box', 17) }} {{ copy.library_title }}</h2></div>
+  <div class="kpi-grid">
+    {% for t in tables %}
+    <a class="card hoverable" href="/library/{{ t['key'] }}" style="text-decoration:none; color:inherit">
+      <div class="big num" style="font-size:20px">{{ t['title'] }}</div>
+      <div class="label">{{ t['count'] }} {{ 'row' if t['count'] == 1 else 'rows' }}</div>
+    </a>
+    {% endfor %}
+  </div>
+
+  {% elif mode == 'list' %}
+  <div class="sec-head"><h2><a class="link-btn" href="/library">{{ icon('box', 15) }} Library</a> · {{ table_def['title'] }}</h2>
+    <span class="sec-actions"><a class="btn primary" href="/library/{{ table }}/new">{{ icon('plus', 15) }} {{ copy.library_add }}</a></span></div>
+  {% if rows %}
+  <div class="tbl-wrap scrollable scroll-list"><table>
+    <tr>{% for c in table_def['list_columns'] %}<th>{{ table_def['columns'] | selectattr('0', 'equalto', c) | map(attribute='1') | first }}</th>{% endfor %}<th></th></tr>
+    {% for r in rows %}
+    <tr>
+      {% for c in table_def['list_columns'] %}
+      <td>{% if r.get(c + '_label') %}{{ r[c + '_label'] }}{% elif r[c] is not none %}{{ r[c] }}{% else %}—{% endif %}</td>
+      {% endfor %}
+      <td><a class="btn sm" href="/library/{{ table }}/{{ r['id'] }}">{{ copy.library_edit }}</a></td>
+    </tr>
+    {% endfor %}
+  </table></div>
+  {% else %}
+  <p class="empty">Nothing here yet — add one above.</p>
+  {% endif %}
+
+  {% elif mode == 'new' %}
+  <div class="sec-head"><h2><a class="link-btn" href="/library/{{ table }}">{{ table_def['title'] }}</a> · {{ copy.library_add }} {{ table_def['singular'] }}</h2></div>
+  <div class="card">
+    <form method="post" action="/library/{{ table }}/add" class="entry-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="form-grid">
+        {% for key, label, kind, opts in table_def['columns'] %}
+          {{ field_input(key, label, kind, opts, 1 if kind == 'checkbox' else None) }}
+        {% endfor %}
+      </div>
+      <button class="btn primary" type="submit">{{ copy.library_add }} {{ table_def['singular'] }}</button>
+    </form>
+  </div>
+  {% if table == 'saved_configs' %}<p class="muted" style="font-size:13px">{{ copy.library_retire_note }}</p>{% endif %}
+
+  {% elif mode == 'detail' %}
+  <div class="sec-head"><h2><a class="link-btn" href="/library/{{ table }}">{{ table_def['title'] }}</a> · {{ row['name'] or row['label'] or ('#' ~ row['id']) }}</h2>
+    <span class="sec-actions"><a class="btn" href="/library/{{ table }}">Back to list</a></span></div>
+  <div class="card" style="margin-bottom:14px">
+    <div class="detail-grid">
+      {% for key, label, kind, opts in table_def['columns'] %}
+      <div><b>{{ label }}</b>
+        {% if kind == 'fk' %}{{ row.get(key + '_label') or '—' }}
+        {% elif kind == 'checkbox' %}{{ 'Yes' if row[key] else 'No' }}
+        {% elif row[key] is not none %}{{ row[key] }}
+        {% else %}—{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">{{ copy.library_edit }}</h3>
+    <form method="post" action="/library/{{ table }}/{{ row['id'] }}/save" class="entry-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="form-grid">
+        {% for key, label, kind, opts in table_def['columns'] %}
+          {{ field_input(key, label, kind, opts, row.get(key)) }}
+        {% endfor %}
+      </div>
+      <button class="btn primary" type="submit">Save changes</button>
+    </form>
+    <form method="post" action="/library/{{ table }}/{{ row['id'] }}/delete" style="margin-top:12px" onsubmit="return confirm('Delete this {{ table_def['singular'] }}? Referenced rows block the delete; configs are retired instead.')">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn danger" type="submit">{{ icon('trash', 14) }} {{ copy.library_delete }}</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+</body>
+</html>

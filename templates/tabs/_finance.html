@@ -6,6 +6,7 @@
       <button class="btn primary add-record-btn" type="button" data-open-modal="modal-add-record">{{ icon('plus', 15) }} Add record</button></span></div>
 
     {# ---- Hero: left to spend today + left in the period ---- #}
+    {% if period_label %}<p class="muted" style="font-size:13px; margin:0 0 12px">Budget period: {{ period_label }}</p>{% endif %}
     {% if budgets_sum['budgets'] %}
     <div class="hero-grid">
       {% for b in budgets_sum['budgets'] | sort(attribute='daily_target', reverse=True) %}
@@ -48,8 +49,13 @@
     <div class="tbl-wrap scrollable scroll-list"><table>
       <tr><th>Date</th><th>Merchant</th><th>Category</th><th>Paid from</th><th>How paid</th><th class="num">Rewards</th><th class="num">Amount</th><th>Note</th><th></th></tr>
       {% for t in transactions %}
-      <tr><td class="num">{{ t['tx_date'] }}</td>
+      <tr class="{{ 'refund-row' if t['kind'] == 'refund' else '' }}"><td class="num">{{ t['tx_date'] }}</td>
           <td>{{ t['merchant'] }}
+            {% if t['kind'] == 'refund' %}<span class="badge b-amber">Refund</span>{% endif %}
+            <div class="sub-line">
+              {% if t['shop_id'] %}<a class="link-btn" href="/library/shops/{{ t['shop_id'] }}">{{ icon('store', 13) }} {{ t['shop_name'] }}</a>{% endif %}
+              {% if t['category_id'] %}<a class="link-btn" href="/library/categories/{{ t['category_id'] }}">{{ t['category'] }}</a>{% endif %}
+            </div>
             {% if linked.get(t['id']) %}
             <div class="sub-line">{% for e in linked[t['id']] %}<button type="button" class="link-btn" data-linked="calories" data-linked-id="{{ e['id'] }}">{{ icon('link', 13) }} {{ e['item'] }} ({{ fmt_num(e['kcal']) }} kcal)</button>{% if not loop.last %} · {% endif %}{% endfor %}</div>
             {% endif %}
@@ -67,6 +73,7 @@
                   data-tx-id="{{ t['id'] }}" data-merchant="{{ t['merchant'] }}"
                   data-amount="{{ t['amount'] }}" data-tx-date="{{ t['tx_date'] }}"
                   data-category="{{ t['category'] or '' }}" data-account-id="{{ t['account_id'] or '' }}"
+                  data-shop-id="{{ t['shop_id'] or '' }}" data-kind="{{ t['kind'] or 'spend' }}"
                   data-payment-method="{{ t['payment_method'] or '' }}"
                   data-payment-path="{{ t['payment_path'] or '' }}"
                   data-reward-rate="{{ t['reward_rate'] if t['reward_rate'] is not none else '' }}"
@@ -93,6 +100,23 @@
       {% for row in cat_spend %}{% set _ = _donut['colors'].append(donut_colors[loop.index0 % donut_colors | length]) %}{% endfor %}
       <script type="application/json" id="cat-spend-data">{{ _donut | tojson }}</script>
     </div>
+    {% endif %}
+
+    {% if monthly and monthly['money']['spend_per_shop'] %}
+    <h3>Spending by shop — {{ monthly['month'] }}</h3>
+    <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
+      <tr><th>Shop</th><th class="num">Transactions</th><th class="num">Total</th><th class="num">Refunds</th></tr>
+      {% for row in monthly['money']['spend_per_shop'] %}
+      <tr><td>{% if row['shop_id'] %}<a class="link-btn" href="/library/shops/{{ row['shop_id'] }}">{{ row['shop'] }}</a>{% else %}{{ row['shop'] }}{% endif %}</td>
+          <td class="num">{{ row['n'] }}</td>
+          <td class="num">{{ fmt_money(row['total']) }}</td>
+          <td class="num">{{ fmt_money(row['refunds']) if row['refunds'] else '—' }}</td></tr>
+      {% endfor %}
+      <tr><td><strong>Total</strong></td><td class="num">{{ monthly['money']['count'] }}</td>
+          <td class="num"><strong>{{ fmt_money(monthly['money']['total']) }}</strong></td>
+          <td class="num">{{ fmt_money(monthly['money']['refunds']) if monthly['money']['refunds'] else '—' }}</td></tr>
+    </table></div>
+    <p class="muted" style="font-size:13px">{{ copy.monthly_gross_net.format(gross=fmt_money(monthly['money']['gross']), refunds=fmt_money(monthly['money']['refunds']), net=fmt_money(monthly['money']['total'])) }}</p>
     {% endif %}
 
     <h3>Budgets by category — {{ spend['month'] }}</h3>

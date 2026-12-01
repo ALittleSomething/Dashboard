@@ -38,6 +38,7 @@
       {% set fresh_n = groceries | selectattr('status', 'equalto', 'fresh') | list | length %}
       {% if fresh_n %}<span class="count">{{ fresh_n }}</span>{% endif %}
     </button>
+    <button type="button" data-tab="monthly" class="{{ 'active' if tab == 'monthly' else '' }}">{{ icon('calendar', 16) }} Monthly</button>
     <button type="button" data-tab="work" class="{{ 'active' if tab == 'work' else '' }}">{{ icon('clock', 16) }} Work
       {% set needs_n = work_summary['needs_ticket'] | length %}
       {% if needs_n %}<span class="count">{{ needs_n }}</span>{% endif %}
@@ -50,12 +51,14 @@
       {% set pending_n = queue_items | selectattr('status', 'equalto', 'pending') | list | length %}
       {% if pending_n %}<span class="count">{{ pending_n }}</span>{% endif %}
     </button>
+    <a class="tab-link" href="/library">{{ icon('box', 16) }} Library</a>
   </nav>
 
 {% include 'tabs/_overview.html' %}
 {% include 'tabs/_calories.html' %}
 {% include 'tabs/_finance.html' %}
 {% include 'tabs/_groceries.html' %}
+{% include 'tabs/_monthly.html' %}
 {% include 'tabs/_work.html' %}
 {% include 'tabs/_agents.html' %}
 {% include 'tabs/_uploads.html' %}

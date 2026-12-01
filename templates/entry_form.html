@@ -1,7 +1,13 @@
 {# Shared calorie-entry form. Expects: action (url), entry (dict, may be empty),
    cal_fields (list of (key, label, kind)), submit_label. #}
-<form method="post" action="{{ action }}" class="entry-form">
+<form method="post" action="{{ action }}" class="entry-form" id="entry-form">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  {# Links to the library (v11): a food / config / recipe the entry was
+     logged from. The entry keeps its own snapshot of the numbers. #}
+  <input type="hidden" name="food_id" id="f-food-id" value="{{ entry.get('food_id') or '' }}">
+  <input type="hidden" name="config_id" id="f-config-id" value="{{ entry.get('config_id') or '' }}">
+  <input type="hidden" name="recipe_id" id="f-recipe-id" value="{{ entry.get('recipe_id') or '' }}">
+  <div id="entry-kcal-warn" class="sub" style="color:var(--amber); margin-bottom:8px" hidden></div>
   <div class="form-grid">
     {% for key, label, kind in cal_fields %}
     <div class="field{% if kind == 'textarea' %} wide{% endif %}">

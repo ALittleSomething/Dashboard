@@ -58,8 +58,15 @@ def work_day_from_input(data, get, today=None):
 
 
 def work_day_dict(row):
-    """A work-day row as a dict, with hours attached for the UI/API."""
+    """A work-day row as a dict, with hours attached for the UI/API.
+    The weekday is computed from the date here (audit R6) — it is
+    never stored, the date spells it out."""
     d = dict(row)
+    try:
+        d["weekday"] = datetime.strptime(
+            d.get("work_date"), "%Y-%m-%d").strftime("%A")
+    except (ValueError, TypeError):
+        d["weekday"] = None
     d["onsite_minutes"] = (
         (parse_hhmm(d.get("end_time")) or 0)
         - (parse_hhmm(d.get("start_time")) or 0))

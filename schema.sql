@@ -1,7 +1,66 @@
--- Dashboard schema (SQLite) — v10
--- Tables: calorie_entries, transactions, settings, bills, grocery_items,
+-- Dashboard schema (SQLite) — v11
+-- Tables: calorie_entries, transactions, settings, bills,
 -- agents, agent_events, upload_queue, agent_messages, agent_tasks,
--- work_days, payslips, accounts, budgets, transfers
+-- work_days, payslips, accounts, budgets, transfers,
+-- shops, categories, products, grocery_batches, grocery_events,
+-- waste_reasons, foods, saved_configs, config_addons, recipes,
+-- recipe_ingredients, budget_categories, shop_aliases, product_barcodes
+-- (grocery_items is gone — replaced by products + grocery_batches +
+-- grocery_events; see migration 011)
+--
+-- v11 changes vs v10 (migration 011, system redesign):
+--   * NEW: shops, categories, products, grocery_batches,
+--     grocery_events, waste_reasons, foods, saved_configs,
+--     config_addons, recipes, recipe_ingredients, budget_categories,
+--     shop_aliases, product_barcodes. NOT built: units, food_prices
+--     (audit R1/R2 — derivable / a closed set that belongs in code).
+--   * grocery_batches has NO qty_remaining / status columns: stock
+--     is COMPUTED from grocery_events (audit O1). The
+--     grocery_batch_stock VIEW below is the one place that computes
+--     it: remaining = qty_bought - SUM(events, converted to the
+--     batch unit via product.pack_contents_qty); status is derived
+--     (expired if the date passed or nothing remains via
+--     expired/wasted events; used if nothing remains via used
+--     events; partially_used if some remains and some was used;
+--     fresh otherwise). Events of type 'adjusted' are recorded in
+--     the log but do NOT move the computed remaining — their sign
+--     convention is undefined, so a correction is a manual fix, not
+--     an automatic one.
+--   * foods holds per-100g AND per-serving macros (audit D1, keep
+--     both — packets publish per 100g, menus per serving) and NO
+--     salt columns (audit R3): salt = sodium x 0.0025 on display.
+--     If a source publishes salt only, store sodium = salt x 400
+--     at write time.
+--   * saved_configs: no salt_g / energy_kj (R3/R5), no times_used /
+--     last_used (R9 — COUNT/MAX over calorie_entries instead).
+--   * config_addons: names only, no numeric columns (R8).
+--   * recipe_ingredients: no food_id (R10 — nutrition resolves
+--     through products.food_id).
+--   * products: no default_shop_id (O9 — usual shop is the most
+--     frequent shop among the product's batches, computed).
+--   * transactions: + shop_id, category_id, related_transfer_id,
+--     kind ('spend'/'refund', audit B10). The TEXT account column
+--     is gone (R7 — backfilled to account_id in 011, unmatched
+--     labels moved into the note first). The TEXT category column
+--     is gone (B20 — backfilled to category_id first, unmatched
+--     rows NULLed with a note).
+--   * calorie_entries: + food_id, config_id, recipe_id, batch_id.
+--     Dropped: weekday (R6 — it is the date, spelled out),
+--     discount (R4 — listed minus paid), energy_kj (R5 — unread),
+--     salt_g (R3). The free-text columns (brand/outlet/address/
+--     addons/milk_base/ingredients/size_portion/category) stay for
+--     now — that tidy-up is deferred, not part of this migration.
+--   * budgets: categories (comma-separated text) and period_start /
+--     period_end are gone (replaced by budget_categories; the
+--     period is computed live from the salary anchor day, 28th).
+--   * work_days: weekday dropped (R6).
+--   * accounts: + opening_balance (NULL = unknown, e.g. accounts
+--     added later via the API) + opened_at, so the stored balance
+--     is fully reconcilable: expected = opening + transfers in -
+--     transfers out - transactions (audit O2). Seeded accounts get
+--     their 2026-11-30 consolidation values as opening balances.
+--   * settings is NOT touched by this migration (the dead period
+--     keys are removed by the services worker).
 --
 -- v10 changes vs v9:
 --   * upload_queue.claimed_at — when a worker claimed the item
@@ -82,7 +141,6 @@ CREATE TABLE IF NOT EXISTS calorie_entries (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     entry_date          TEXT    NOT NULL,   -- YYYY-MM-DD (date eaten)
     time_eaten          TEXT,               -- HH:MM, time eaten only (no order time)
-    weekday             TEXT,
     meal                TEXT,
     brand               TEXT,
     outlet              TEXT,
@@ -95,7 +153,6 @@ CREATE TABLE IF NOT EXISTS calorie_entries (
     milk_base           TEXT,
     addons              TEXT,
     other_customisations TEXT,
-    energy_kj           REAL,
     kcal                REAL    NOT NULL DEFAULT 0,
     protein_g           REAL,
     carbs_g             REAL,
@@ -104,12 +161,10 @@ CREATE TABLE IF NOT EXISTS calorie_entries (
     saturated_fat_g     REAL,
     fibre_g             REAL,
     sodium_mg           REAL,
-    salt_g              REAL,
     allergens           TEXT,
     data_confidence     TEXT,               -- Verified / Published / Estimated ...
     nutrition_basis     TEXT,               -- source detail / method
     price_listed        REAL,
-    discount            REAL,
     amount_paid         REAL,
     how_paid            TEXT,
     points_shown        REAL,
@@ -118,7 +173,15 @@ CREATE TABLE IF NOT EXISTS calorie_entries (
     nutrition_source    TEXT,
     notes               TEXT,
     purchase_id         INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    food_id             INTEGER REFERENCES foods(id) ON DELETE SET NULL,   -- v11
+    config_id           INTEGER REFERENCES saved_configs(id) ON DELETE SET NULL,  -- v11
+    recipe_id           INTEGER REFERENCES recipes(id) ON DELETE SET NULL, -- v11
+    batch_id            INTEGER REFERENCES grocery_batches(id) ON DELETE SET NULL,  -- v11
     created_at          TEXT    NOT NULL DEFAULT (datetime('now'))
+    -- v11 dropped: weekday (the date, spelled out), energy_kj
+    -- (nothing read it), discount (listed - paid), salt_g
+    -- (sodium x 0.0025 on display). The snapshot columns above stay:
+    -- if the library is corrected later, history must not move.
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -126,31 +189,22 @@ CREATE TABLE IF NOT EXISTS transactions (
     tx_date     TEXT    NOT NULL,           -- YYYY-MM-DD
     merchant    TEXT    NOT NULL,
     amount      REAL    NOT NULL,           -- always positive = money out
-    category    TEXT,
-    account     TEXT,                       -- Revolut Metal / Uber Money / ...
+                                            -- (a refund is a negative amount
+                                            -- with kind = 'refund')
+    kind        TEXT    NOT NULL DEFAULT 'spend',  -- spend / refund (v11, B10)
+    shop_id     INTEGER REFERENCES shops(id) ON DELETE SET NULL,  -- v11
+    category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,  -- v11
     account_id  INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                                             -- the account that paid (v6)
     payment_method TEXT,                    -- card tapped, e.g. Zilch (v7)
     payment_path   TEXT,                    -- full route, e.g. Zilch → PayPal+ → Revolut Savings (v7)
     reward_rate REAL,                       -- cashback % that applied, e.g. 0.5 or 2.0 (v7)
+    related_transfer_id INTEGER REFERENCES transfers(id) ON DELETE SET NULL,  -- v11
+    refunds_transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,  -- v11 (B10: a refund points at the original purchase)
     note        TEXT,
     created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS grocery_items (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    name        TEXT    NOT NULL,           -- e.g. "Chicken breasts"
-    quantity    REAL,                       -- e.g. 1, 500
-    unit        TEXT,                       -- e.g. "pack", "g", "kg", "bottle"
-    purchase_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
-    store       TEXT,                       -- shop / place it was bought
-    price       REAL,                       -- price of this item (£), or NULL
-    expiry_date TEXT,                       -- YYYY-MM-DD, or NULL if unknown
-    pack_date   TEXT,                       -- YYYY-MM-DD, date packed (v9)
-    storage     TEXT,                       -- fridge / freezer / cupboard / ...
-    status      TEXT    NOT NULL DEFAULT 'fresh',  -- fresh / used / expired
-    notes       TEXT,
-    created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+    -- v11 dropped: category TEXT (now category_id), account TEXT
+    -- (now account_id only — R7/B20).
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -172,8 +226,6 @@ CREATE TABLE IF NOT EXISTS bills (
 CREATE INDEX IF NOT EXISTS idx_calories_date     ON calorie_entries(entry_date);
 CREATE INDEX IF NOT EXISTS idx_calories_purchase ON calorie_entries(purchase_id);
 CREATE INDEX IF NOT EXISTS idx_tx_date          ON transactions(tx_date);
-CREATE INDEX IF NOT EXISTS idx_grocery_expiry   ON grocery_items(expiry_date);
-CREATE INDEX IF NOT EXISTS idx_grocery_status   ON grocery_items(status);
 
 -- Agents roster: one row per personified agent. status is one of
 -- online / working / standby / warning / off. Agents heartbeat their own
@@ -265,7 +317,6 @@ CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status);
 CREATE TABLE IF NOT EXISTS work_days (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     work_date        TEXT    NOT NULL UNIQUE,
-    weekday          TEXT,
     start_time       TEXT    NOT NULL DEFAULT '09:00',
     end_time         TEXT    NOT NULL DEFAULT '17:30',
     break_minutes    INTEGER NOT NULL DEFAULT 60,
@@ -275,6 +326,7 @@ CREATE TABLE IF NOT EXISTS work_days (
     purchase_id      INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
     notes            TEXT,
     created_at       TEXT    NOT NULL DEFAULT (datetime('now'))
+    -- v11 dropped: weekday (it is the date, spelled out).
 );
 
 -- Payslips (v5): one row per monthly payslip. All money fields are
@@ -311,6 +363,13 @@ CREATE TABLE IF NOT EXISTS accounts (
     type       TEXT    NOT NULL DEFAULT 'main',
                    -- main / savings / credit / linked / wallet
     balance    REAL    NOT NULL DEFAULT 0,
+    opening_balance REAL,               -- v11 (O2): balance at the
+                   -- time the account was opened/seeded; NULL =
+                   -- unknown (e.g. added later via the API). The
+                   -- stored balance is a cache: expected = opening
+                   -- + transfers in - transfers out - transactions.
+    opened_at  TEXT,                    -- v11: YYYY-MM-DD the account
+                   -- was opened/seeded (2026-11-30 for the seeded ones)
     currency   TEXT    NOT NULL DEFAULT 'GBP',
     notes      TEXT,
     created_at TEXT    NOT NULL DEFAULT (datetime('now'))
@@ -319,14 +378,14 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE TABLE IF NOT EXISTS budgets (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     name                TEXT    NOT NULL UNIQUE,
-    categories          TEXT,    -- comma-separated transaction categories
     daily_target        REAL,    -- £ per day, NULL = no daily target
     pot_account_id      INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     rollover_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
-    period_start        TEXT,    -- YYYY-MM-DD
-    period_end          TEXT,    -- YYYY-MM-DD
     notes               TEXT,
     created_at          TEXT    NOT NULL DEFAULT (datetime('now'))
+    -- v11 dropped: categories (now budget_categories) and
+    -- period_start / period_end (the period is computed live from
+    -- the salary anchor day, 28th).
 );
 
 CREATE TABLE IF NOT EXISTS transfers (
@@ -348,3 +407,350 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_rollover_unique
     ON transfers(to_account_id, rollover_day)
     WHERE rollover_day IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id);
+
+-- ============================================================
+-- v11 — system redesign tables (migration 011)
+-- ============================================================
+
+-- Shops: one list, shared by money and groceries. Transactions keep
+-- their free-text merchant as well (the receipt's exact words) and
+-- gain shop_id as the clean link.
+CREATE TABLE IF NOT EXISTS shops (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT    NOT NULL UNIQUE,   -- e.g. "Tesco"
+    kind       TEXT,    -- supermarket / corner shop / market / online /
+                        -- takeaway / restaurant / other
+    notes      TEXT,
+    is_active  INTEGER NOT NULL DEFAULT 1,  -- retire, never hard-delete
+    created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Categories: one editable list for groceries, food and money.
+-- kind is grocery / transaction / food; one category serves one
+-- kind (enforced in the service layer — SQLite cannot do a
+-- cross-table CHECK). The same name may exist under different
+-- kinds (UNIQUE(name, kind)): "Drinks" is both a grocery category
+-- and a food category, and they are different rows.
+CREATE TABLE IF NOT EXISTS categories (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT    NOT NULL,
+    kind       TEXT    NOT NULL,          -- grocery / transaction / food
+    colour     TEXT,
+    is_active  INTEGER NOT NULL DEFAULT 1,  -- retire, never hard-delete
+    created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (name, kind)
+);
+
+-- Products: what a grocery thing IS. Never expires, never gets
+-- used up. No default_shop_id (O9 — the usual shop is the most
+-- frequent shop among the product's batches, computed).
+CREATE TABLE IF NOT EXISTS products (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                TEXT    NOT NULL,  -- e.g. "Delight Dosa batter"
+    brand               TEXT,
+    category_id         INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    food_id             INTEGER REFERENCES foods(id) ON DELETE SET NULL,
+    barcode             TEXT,    -- one barcode; more go in product_barcodes
+    default_unit        TEXT,    -- pack / item / g / kg / ml / L / bottle / carton
+    pack_contents_qty   REAL,    -- how much is inside one pack, e.g. 15 (eggs)
+    pack_contents_unit  TEXT,    -- the unit of what's inside, e.g. egg
+    notes               TEXT,
+    created_at          TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Batches: each actual purchase of a product. NO qty_remaining and
+-- NO status columns (O1) — stock is computed from grocery_events;
+-- see the grocery_batch_stock VIEW below. The money link
+-- (purchase_id) is never deleted when the batch is used or expires.
+CREATE TABLE IF NOT EXISTS grocery_batches (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id     INTEGER NOT NULL REFERENCES products(id),
+    shop_id        INTEGER REFERENCES shops(id) ON DELETE SET NULL,
+    purchase_id    INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    qty_bought     REAL    NOT NULL,  -- in `unit`, e.g. 2 (packs)
+    unit           TEXT    NOT NULL,  -- pack / carton / item / g / kg
+    price_per_unit REAL,               -- £ per unit; NULL = price unknown
+    pack_date      TEXT,               -- YYYY-MM-DD, or NULL
+    expiry_date    TEXT,               -- YYYY-MM-DD, or NULL = no known expiry
+    storage        TEXT,               -- fridge / freezer / cupboard / pantry / other
+    notes          TEXT,
+    created_at     TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Stock events: everything that happens to a batch. Waste is not a
+-- table — it is the expired + wasted rows here. event_type is used /
+-- expired / wasted / adjusted / returned (returned: B10).
+CREATE TABLE IF NOT EXISTS grocery_events (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id         INTEGER NOT NULL REFERENCES grocery_batches(id),
+    event_type       TEXT    NOT NULL,  -- used / expired / wasted / adjusted / returned
+    qty              REAL    NOT NULL,  -- in `unit`
+    unit             TEXT    NOT NULL,  -- pack / egg / g — the batch unit
+                                        -- or the contents unit, nothing else
+    reason_id        INTEGER REFERENCES waste_reasons(id) ON DELETE SET NULL,
+    reason_note      TEXT,    -- free text when the reason is "other"
+    calorie_entry_id INTEGER REFERENCES calorie_entries(id) ON DELETE SET NULL,
+    event_date       TEXT    NOT NULL,  -- YYYY-MM-DD
+    created_by       TEXT,    -- Wenura / FRIDAY / auto-expire
+    created_at       TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Waste reasons: the user-editable "why?" list.
+CREATE TABLE IF NOT EXISTS waste_reasons (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    label     TEXT    NOT NULL UNIQUE,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+
+-- Foods: the nutrition library. Per-100g AND per-serving macros
+-- (D1 — packets publish per 100g, menus per serving; either may be
+-- empty). NO salt columns (R3): salt = sodium x 0.0025 on display;
+-- if a source publishes salt only, store sodium = salt x 400 at
+-- write time. NULL means "unknown", 0 means "zero" — never store 0
+-- for unknown (B2/B12).
+CREATE TABLE IF NOT EXISTS foods (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                    TEXT    NOT NULL,
+    brand                   TEXT,
+    category_id             INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    barcode                 TEXT    UNIQUE,
+    serving_qty             REAL,
+    serving_unit            TEXT,    -- oz / piece / g / ml
+    kcal_per_100g           REAL,
+    protein_per_100g        REAL,
+    carbs_per_100g          REAL,
+    sugars_per_100g         REAL,
+    fat_per_100g            REAL,
+    saturated_fat_per_100g  REAL,
+    fibre_per_100g          REAL,
+    sodium_per_100g         REAL,    -- mg
+    kcal_per_serving        REAL,
+    protein_per_serving     REAL,
+    carbs_per_serving       REAL,
+    sugars_per_serving      REAL,
+    fat_per_serving         REAL,
+    saturated_fat_per_serving REAL,
+    fibre_per_serving       REAL,
+    sodium_per_serving      REAL,    -- mg
+    allergens               TEXT,
+    confidence              TEXT,    -- verified / published / estimated
+    nutrition_source        TEXT,
+    notes                   TEXT,
+    is_active               INTEGER NOT NULL DEFAULT 1,  -- retire, never
+                        -- hard-delete (audit B15: configs/entries keep
+                        -- working off their own snapshots)
+    created_at              TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Saved configs: a named, saved version of a food (base food + size
+-- + add-ons) with the total nutrition already worked out. No salt_g
+-- / energy_kj (R3/R5), no times_used / last_used (R9 — COUNT/MAX
+-- over calorie_entries instead).
+CREATE TABLE IF NOT EXISTS saved_configs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    name             TEXT    NOT NULL,  -- e.g. "Coffee Shake 16oz + Vanilla Milk + Extra Collagen & Whey"
+    food_id          INTEGER NOT NULL REFERENCES foods(id),
+    brand            TEXT,
+    outlet           TEXT,    -- e.g. "Joe & The Juice, 60 Bold Street"
+    size_portion     TEXT,    -- e.g. "16 oz"
+    kcal             REAL    NOT NULL,
+    protein_g        REAL,
+    carbs_g          REAL,
+    sugars_g         REAL,
+    fat_g            REAL,
+    saturated_fat_g  REAL,
+    fibre_g          REAL,
+    sodium_mg        REAL,
+    allergens        TEXT,
+    price_listed     REAL,
+    confidence       TEXT,    -- verified / published / estimated
+    nutrition_source TEXT,
+    is_active        INTEGER NOT NULL DEFAULT 1,
+    created_at       TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Add-ons inside a config: names only, no numeric columns (R8 —
+-- brands publish the config total, never the per-add-on deltas).
+CREATE TABLE IF NOT EXISTS config_addons (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    config_id  INTEGER NOT NULL REFERENCES saved_configs(id),
+    addon_name TEXT    NOT NULL,  -- e.g. "Vanilla Milk"
+    notes      TEXT,
+    created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Recipes: home-cooked food with estimated macros, honestly
+-- labelled. confidence is almost always 'estimated'.
+CREATE TABLE IF NOT EXISTS recipes (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    name               TEXT    NOT NULL,  -- e.g. "Egg fried rice"
+    servings           REAL    NOT NULL DEFAULT 1,
+    kcal_per_serving   REAL,
+    protein_per_serving REAL,
+    carbs_per_serving  REAL,
+    fat_per_serving    REAL,
+    confidence         TEXT    NOT NULL DEFAULT 'estimated',
+    estimation_note    TEXT,    -- how the estimate was reached
+    notes              TEXT,
+    created_at         TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Ingredient lines in a recipe (the working-out). Nutrition
+-- resolves through products.food_id — there is no food_id column
+-- here (R10).
+CREATE TABLE IF NOT EXISTS recipe_ingredients (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    recipe_id  INTEGER NOT NULL REFERENCES recipes(id),
+    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    qty        REAL    NOT NULL,
+    unit       TEXT    NOT NULL,  -- egg / g / ml / pack / tsp
+    kcal       REAL,               -- this ingredient's kcal in the whole recipe
+    created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Which categories a budget covers. (budget_id, category_id) is the
+-- primary key, so the same category cannot be added twice.
+CREATE TABLE IF NOT EXISTS budget_categories (
+    budget_id   INTEGER NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+    category_id INTEGER NOT NULL REFERENCES categories(id),
+    PRIMARY KEY (budget_id, category_id)
+);
+
+-- Shop aliases (C2): merchant spellings that mean a shop, so a
+-- receipt saying "TESCO STORES 1234" resolves to Tesco and a rename
+-- propagates to matching as well as to display.
+CREATE TABLE IF NOT EXISTS shop_aliases (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    shop_id    INTEGER NOT NULL REFERENCES shops(id),
+    alias      TEXT    NOT NULL UNIQUE,  -- e.g. "TESCO STORES 1234"
+    created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- One product, many barcodes (B1): the same branded product can
+-- carry a different barcode per retailer. Lookup checks all of
+-- them; the product stays one row and the price history stays whole.
+CREATE TABLE IF NOT EXISTS product_barcodes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    barcode    TEXT    NOT NULL,
+    shop_id    INTEGER REFERENCES shops(id) ON DELETE SET NULL,
+    created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (product_id, barcode)
+);
+
+-- Computed stock (O1): the ONE place that turns events into
+-- "how much is left". remaining = qty_bought - SUM(events in the
+-- batch unit, or in the contents unit converted via
+-- product.pack_contents_qty); events in any other unit are rejected
+-- at write time and count as 0 here. 'returned' events reduce the
+-- remaining like 'used' does (audit B10 — a returned pack leaves
+-- stock); 'adjusted' events are log-only and never move it. status
+-- is derived:
+--   expired        — expiry_date is past, or nothing remains and
+--                    an expired/wasted event exists
+--   returned       — nothing remains and the reducing events were
+--                    all returns
+--   used           — nothing remains, all reducing events were used
+--   partially_used — something remains, less than bought
+--   fresh          — nothing used and the date has not passed
+-- A batch with no expiry date can never be 'expired' by date, only
+-- by a manual wasted event (B4). NULL expiry sorts last in the UI:
+-- ORDER BY expiry_date IS NULL, expiry_date.
+-- DROP + CREATE (not IF NOT EXISTS): init_db runs this file on
+-- every app start, so a view definition fixed here heals DBs that
+-- were already migrated to v11 with the old definition.
+DROP VIEW IF EXISTS grocery_batch_stock;
+CREATE VIEW grocery_batch_stock AS
+SELECT
+    b.id AS batch_id,
+    b.product_id,
+    b.qty_bought,
+    b.unit,
+    b.expiry_date,
+    b.qty_bought - COALESCE(SUM(
+        CASE
+            WHEN e.unit = b.unit THEN e.qty
+            WHEN p.pack_contents_qty IS NOT NULL
+                 AND p.pack_contents_qty > 0
+                 AND e.unit = p.pack_contents_unit
+            THEN e.qty / p.pack_contents_qty
+            ELSE 0
+        END), 0) AS qty_remaining,
+    CASE
+        WHEN b.expiry_date IS NOT NULL
+             AND b.expiry_date < date('now') THEN 'expired'
+        WHEN b.qty_bought - COALESCE(SUM(
+            CASE
+                WHEN e.unit = b.unit THEN e.qty
+                WHEN p.pack_contents_qty IS NOT NULL
+                     AND p.pack_contents_qty > 0
+                     AND e.unit = p.pack_contents_unit
+                THEN e.qty / p.pack_contents_qty
+                ELSE 0
+            END), 0) <= 0
+             AND EXISTS (SELECT 1 FROM grocery_events e2
+                         WHERE e2.batch_id = b.id
+                           AND e2.event_type IN ('expired', 'wasted'))
+        THEN 'expired'
+        WHEN b.qty_bought - COALESCE(SUM(
+            CASE
+                WHEN e.unit = b.unit THEN e.qty
+                WHEN p.pack_contents_qty IS NOT NULL
+                     AND p.pack_contents_qty > 0
+                     AND e.unit = p.pack_contents_unit
+                THEN e.qty / p.pack_contents_qty
+                ELSE 0
+            END), 0) <= 0
+             AND EXISTS (SELECT 1 FROM grocery_events e2
+                         WHERE e2.batch_id = b.id
+                           AND e2.event_type = 'returned')
+             AND NOT EXISTS (SELECT 1 FROM grocery_events e2
+                             WHERE e2.batch_id = b.id
+                               AND e2.event_type IN
+                                   ('used', 'expired', 'wasted'))
+        THEN 'returned'
+        WHEN b.qty_bought - COALESCE(SUM(
+            CASE
+                WHEN e.unit = b.unit THEN e.qty
+                WHEN p.pack_contents_qty IS NOT NULL
+                     AND p.pack_contents_qty > 0
+                     AND e.unit = p.pack_contents_unit
+                THEN e.qty / p.pack_contents_qty
+                ELSE 0
+            END), 0) <= 0 THEN 'used'
+        WHEN COALESCE(SUM(
+            CASE
+                WHEN e.unit = b.unit THEN e.qty
+                WHEN p.pack_contents_qty IS NOT NULL
+                     AND p.pack_contents_qty > 0
+                     AND e.unit = p.pack_contents_unit
+                THEN e.qty / p.pack_contents_qty
+                ELSE 0
+            END), 0) > 0 THEN 'partially_used'
+        ELSE 'fresh'
+    END AS status
+FROM grocery_batches b
+LEFT JOIN products p ON p.id = b.product_id
+LEFT JOIN grocery_events e ON e.batch_id = b.id
+    AND e.event_type IN ('used', 'expired', 'wasted', 'returned')
+GROUP BY b.id;
+
+-- v11 indexes (design §15, as amended by the audit — no food_prices
+-- or units indexes; grocery_batches(expiry_date) without status,
+-- which no longer exists).
+CREATE INDEX IF NOT EXISTS idx_batches_product   ON grocery_batches(product_id);
+CREATE INDEX IF NOT EXISTS idx_batches_expiry    ON grocery_batches(expiry_date);
+CREATE INDEX IF NOT EXISTS idx_batches_purchase  ON grocery_batches(purchase_id);
+CREATE INDEX IF NOT EXISTS idx_events_batch      ON grocery_events(batch_id);
+CREATE INDEX IF NOT EXISTS idx_events_type_date  ON grocery_events(event_type, event_date);
+CREATE INDEX IF NOT EXISTS idx_foods_barcode     ON foods(barcode);
+CREATE INDEX IF NOT EXISTS idx_products_barcode  ON products(barcode);
+CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
+CREATE INDEX IF NOT EXISTS idx_configs_food      ON saved_configs(food_id);
+CREATE INDEX IF NOT EXISTS idx_addons_config     ON config_addons(config_id);
+CREATE INDEX IF NOT EXISTS idx_recipe_ing_recipe ON recipe_ingredients(recipe_id);
+CREATE INDEX IF NOT EXISTS idx_tx_shop_date      ON transactions(shop_id, tx_date);
+CREATE INDEX IF NOT EXISTS idx_tx_category_date  ON transactions(category_id, tx_date);
+CREATE INDEX IF NOT EXISTS idx_aliases_shop      ON shop_aliases(shop_id);
+CREATE INDEX IF NOT EXISTS idx_barcodes_product  ON product_barcodes(product_id);
+CREATE INDEX IF NOT EXISTS idx_barcodes_barcode  ON product_barcodes(barcode);

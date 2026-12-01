@@ -873,3 +873,34 @@ html[data-theme="dark"] .hub-edge.lit { filter: drop-shadow(0 0 8px rgba(74, 222
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
+
+/* ---------- v11: groceries levels, calories starting points, ask, library ---------- */
+.tabs .tab-link {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 8px 16px; border: 0; border-radius: var(--pill);
+  background: transparent; color: var(--muted);
+  font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  text-decoration: none;
+}
+.tabs .tab-link:hover { color: var(--ink); }
+.chip-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.start-group { margin-bottom: 12px; }
+.start-group:last-child { margin-bottom: 0; }
+.food-row { padding: 12px 16px; margin-bottom: 9px; }
+.groc-batch { padding: 14px 16px; margin-bottom: 10px; }
+.groc-batch .groc-main { flex: 1; min-width: 0; }
+.groc-batch .groc-name { font-weight: 650; font-size: 15px; }
+.groc-batch .groc-sub { font-size: 13px; color: var(--muted); margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.groc-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.use-form .use-label { font-size: 13px; font-weight: 600; }
+.use-form .use-preview { font-size: 13px; }
+.use-form .use-error { font-size: 13px; }
+tr.refund-row td { background: var(--amber-soft, rgba(245, 158, 11, .08)); }
+tr.refund-row .act-amount, tr.refund-row td.num:last-of-type { color: var(--amber); }
+.ask-box input[type="text"] { min-height: 40px; }
+.fridge-strip { margin-bottom: 4px; }
+@media (max-width: 640px) {
+  .groc-row, .exp-row { flex-wrap: wrap; }
+  .groc-row .groc-side, .exp-row .exp-when { text-align: left; }
+  .use-form { width: 100%; }
+}

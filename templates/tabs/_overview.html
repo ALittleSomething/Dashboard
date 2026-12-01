@@ -1,6 +1,100 @@
   <!-- ================= OVERVIEW ================= -->
   <section id="tab-overview" class="tab-panel {{ 'active' if tab == 'overview' else '' }}">
+  <div style="display:flex; flex-direction:column">
+    {# ---- Fridge-alert strip: expiring in the next 2 days + already expired ---- #}
+    {% set _fridge = expiring['expired'] + expiring['today'] + expiring['tomorrow'] %}
+    {% if _fridge %}
+    <div style="order:1">
+    <div class="card fridge-strip" style="border-color: var(--red)">
+      <div class="sec-head" style="margin-bottom:6px"><h2>{{ icon('alert', 17) }} Fridge — act on this</h2>
+        <span class="sec-actions"><a class="btn sm" href="/dashboard?tab=groceries">Groceries</a></span></div>
+      <div class="scroll-list scroll-med"><div class="exp-list">
+      {% for g in _fridge %}
+      <div class="exp-row">
+        <span class="exp-dot {{ 'red' if g['days_left'] is not none and g['days_left'] <= 0 else 'amber' }}"></span>
+        <div class="exp-main">
+          <div class="exp-name"><a class="link-btn" href="/dashboard?tab=groceries&amp;gprod={{ g['product_id'] }}">{{ g['name'] }}</a>{% if g['qty_remaining'] is not none %} · {{ fmt_num(g['qty_remaining']) }} {{ g['unit'] }} left{% endif %}{% if g['contents_remaining'] is not none %} — {{ fmt_num(g['contents_remaining']) }} of {{ fmt_num(g['contents_total']) }} {{ g['contents_unit'] }}{{ 's' if g['contents_unit'] == 'egg' else '' }} left{% endif %}</div>
+          <div class="exp-sub">{% if g['shop_name'] %}{{ g['shop_name'] }} · {% endif %}{{ g['expiry_date'] }}</div>
+        </div>
+        <div class="exp-when">
+          {% if g['days_left'] < 0 %}<span class="badge b-red">Expired {{ -g['days_left'] }}d ago</span>
+          {% elif g['days_left'] == 0 %}<span class="badge b-red">Today</span>
+          {% else %}<span class="badge b-amber">Tomorrow</span>{% endif %}
+        </div>
+        <form method="post" action="/groceries/{{ g['id'] }}/use-all">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn sm" type="submit" title="Mark as used">{{ icon('check', 14) }} Used</button>
+        </form>
+      </div>
+      {% endfor %}
+      </div></div>
+    </div>
+    </div>
+    {% endif %}
+
+    {# ---- Ask for a view ---- #}
+    <div style="order:2">
+    <div class="card ask-box">
+      <div class="sec-head" style="margin-bottom:6px"><h2>{{ icon('search', 17) }} {{ copy.ask_title }}</h2><span class="hint">{{ copy.ask_hint }}</span></div>
+      <form method="get" action="/dashboard" class="inline-form">
+        <input type="hidden" name="tab" value="overview">
+        <input name="ask" type="text" value="{{ ask_q or '' }}" placeholder="{{ copy.ask_box_placeholder }}" style="flex:1; min-width:200px" autocomplete="off">
+        <button class="btn primary" type="submit">Ask</button>
+      </form>
+      {% if ask_result %}
+      <div style="margin-top:12px">
+        {% if ask_result['intent'] %}
+        <h3>{{ ask_result['title'] }}</h3>
+        {% if ask_result['note'] %}<p class="muted">{{ ask_result['note'] }}</p>{% endif %}
+        {% if ask_result['chart'] %}
+        <div class="chart-box" style="height:220px"><canvas id="ask-chart"></canvas></div>
+        <script type="application/json" id="ask-chart-data">{{ ask_result['chart'] | tojson }}</script>
+        {% endif %}
+        {% if ask_result['rows'] %}
+        <div class="tbl-wrap scrollable scroll-list scroll-med"><table>
+          {% if ask_result['intent'] == 'waste' %}
+          <tr><th>Date</th><th>Item</th><th class="num">Qty</th><th>Reason</th><th class="num">Value</th></tr>
+          {% for r in ask_result['rows'] %}
+          <tr><td class="num">{{ r['event_date'] }}</td><td>{{ r['product'] }} ({{ r['event_type'] }})</td><td class="num">{{ fmt_num(r['qty']) }} {{ r['unit'] }}</td><td>{{ r['reason'] or '—' }}</td><td class="num">{{ fmt_money(r['value']) if r['value'] is not none else 'no price' }}</td></tr>
+          {% endfor %}
+          {% elif ask_result['intent'] in ('spend_shop', 'spend_category') %}
+          <tr><th>{{ 'Shop' if ask_result['intent'] == 'spend_shop' else 'Category' }}</th><th class="num">Transactions</th><th class="num">Total</th></tr>
+          {% for r in ask_result['rows'] %}
+          <tr><td>{{ r['shop'] if ask_result['intent'] == 'spend_shop' else r['category'] }}</td><td class="num">{{ r['n'] }}</td><td class="num">{{ fmt_money(r['total']) }}</td></tr>
+          {% endfor %}
+          {% elif ask_result['intent'] == 'calories' %}
+          <tr><th>Date</th><th class="num">kcal</th><th class="num">Protein</th><th class="num">Carbs</th><th class="num">Fat</th></tr>
+          {% for r in ask_result['rows'] %}
+          <tr><td class="num">{{ r['date'] }}</td><td class="num">{{ fmt_num(r['kcal']) }}</td><td class="num">{{ fmt_num(r['protein']) }}g</td><td class="num">{{ fmt_num(r['carbs']) }}g</td><td class="num">{{ fmt_num(r['fat']) }}g</td></tr>
+          {% endfor %}
+          {% elif ask_result['intent'] == 'stock' %}
+          <tr><th>Item</th><th>When</th><th class="num">Left</th><th>Expiry</th></tr>
+          {% for r in ask_result['rows'] %}
+          <tr><td>{{ r['name'] }}</td><td>{{ r['when'] }}</td><td class="num">{{ fmt_num(r['qty_remaining']) }} {{ r['unit'] }}</td><td class="num">{{ r['expiry_date'] }}</td></tr>
+          {% endfor %}
+          {% endif %}
+        </table></div>
+        {% else %}
+        <p class="empty" style="border:0; padding: 6px 0;">{{ ask_result['note'] or copy.ask_stock_empty }}</p>
+        {% endif %}
+        {% else %}
+        <p style="margin-top:8px">{{ ask_result['note'] }}</p>
+        <p class="muted">{{ copy.ask_try }}</p>
+        <div class="chip-row">
+          <a class="btn sm" href="/dashboard?tab=overview&amp;ask={{ 'what did I waste this month?' | urlencode }}">What did I waste this month?</a>
+          <a class="btn sm" href="/dashboard?tab=overview&amp;ask={{ 'spend by shop this month' | urlencode }}">Spend by shop this month</a>
+          <a class="btn sm" href="/dashboard?tab=overview&amp;ask={{ 'spend by category this month' | urlencode }}">Spend by category this month</a>
+          <a class="btn sm" href="/dashboard?tab=overview&amp;ask={{ 'calories this week' | urlencode }}">Calories this week</a>
+          <a class="btn sm" href="/dashboard?tab=overview&amp;ask={{ 'what is expiring soon?' | urlencode }}">What is expiring soon?</a>
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+    </div>
+
     {% if latest %}
+    <div style="order:{{ ov_order['calories'] }}">
     <div class="sec-head"><h2>{{ icon('grid', 17) }} Latest day — {{ latest['entry_date'] }}</h2>
       <span class="sec-actions"><button class="icon-btn gear-btn" type="button" title="Overview settings" aria-label="Overview settings" data-open-settings="overview">{{ icon('gear', 16) }}</button></span>
     </div>
@@ -8,7 +102,7 @@
       <div class="card hoverable grad">
         <div class="ic-chip">{{ icon('flame', 19) }}</div>
         <div class="big num">{{ fmt_num(latest['kcal']) }} kcal</div>
-        <div class="label">{{ latest['entries'] }} {{ 'entry' if latest['entries'] == 1 else 'entries' }}</div>
+        <div class="label">{{ latest['entries'] }} {{ 'entry' if latest['entries'] == 1 else 'entries' }}{% if latest['missing_kcal'] %} · {{ copy.cal_missing_kcal.format(n=latest['missing_kcal'], entries='entries' if latest['missing_kcal'] != 1 else 'entry') }}{% endif %}</div>
         {% if target %}
         <div class="sub">Target {{ fmt_num(target) }} kcal —
           <span class="badge {{ 'b-green' if latest['kcal'] <= target else 'b-amber' }}">{{ fmt_num(latest['kcal'] - target) }} vs target</span></div>
@@ -37,14 +131,18 @@
         </div>
       </div>
     </div>
+    </div>
     {% else %}
+    <div style="order:{{ ov_order['calories'] }}">
     <div class="sec-head"><h2>{{ icon('grid', 17) }} Overview</h2>
       <span class="sec-actions"><button class="icon-btn gear-btn" type="button" title="Overview settings" aria-label="Overview settings" data-open-settings="overview">{{ icon('gear', 16) }}</button></span>
     </div>
     <p class="empty">{{ icon('flame', 26) }}{{ copy.overview_empty }}</p>
+    </div>
     {% endif %}
 
-    {# ---- Expiring soon ---- #}
+    {# ---- Expiring soon (full 7-day list) ---- #}
+    <div style="order:{{ ov_order['expiring'] }}">
     <div class="sec-head">
       <h2>{{ icon('alert', 17) }} Expiring soon</h2>
       <span class="hint">Today is {{ today }} · fresh items only</span>
@@ -67,8 +165,8 @@
           <div class="exp-row">
             <span class="exp-dot {{ dot }}"></span>
             <div class="exp-main">
-              <div class="exp-name">{{ g['name'] }}{% if g['quantity'] %} · {{ fmt_num(g['quantity']) }} {{ g['unit'] or '' }}{% endif %}</div>
-              <div class="exp-sub">{% if g['store'] %}{{ g['store'] }} · {% endif %}{{ g['expiry_date'] }}{% if g['storage'] %} · {{ g['storage'] }}{% endif %}</div>
+              <div class="exp-name"><a class="link-btn" href="/dashboard?tab=groceries&amp;gprod={{ g['product_id'] }}">{{ g['name'] }}</a>{% if g['qty_remaining'] is not none %} · {{ fmt_num(g['qty_remaining']) }} {{ g['unit'] }}{% endif %}{% if g['contents_remaining'] is not none %} — {{ fmt_num(g['contents_remaining']) }} of {{ fmt_num(g['contents_total']) }} {{ g['contents_unit'] }}{{ 's' if g['contents_unit'] == 'egg' else '' }} left{% endif %}</div>
+              <div class="exp-sub">{% if g['shop_name'] %}{{ g['shop_name'] }} · {% endif %}{{ g['expiry_date'] }}{% if g['storage'] %} · {{ g['storage'] }}{% endif %}</div>
             </div>
             <div class="exp-when">
               {% if g['days_left'] < 0 %}<span class="badge b-red">Expired {{ -g['days_left'] }}d ago</span>
@@ -76,9 +174,8 @@
               {% elif g['days_left'] == 1 %}<span class="badge b-amber">Tomorrow</span>
               {% else %}<span class="badge b-amber">in {{ g['days_left'] }} days</span>{% endif %}
             </div>
-            <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <form method="post" action="/groceries/{{ g['id'] }}/use-all">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <input type="hidden" name="status" value="used">
               <button class="btn sm" type="submit" title="Mark as used">{{ icon('check', 14) }} Used</button>
             </form>
           </div>
@@ -89,9 +186,11 @@
       </div></div>
     {% endif %}
     </div>
+    </div>
 
-    <div class="sec-head"><h2>{{ icon('calendar', 17) }} Recent days</h2></div>
     {% if days %}
+    <div style="order:5">
+    <div class="sec-head"><h2>{{ icon('calendar', 17) }} Recent days</h2></div>
     {% set maxkcal = days | map(attribute='kcal') | max %}
     <div class="chart">
       {% for d in days[:14] | reverse %}
@@ -102,8 +201,10 @@
       </div>
       {% endfor %}
     </div>
-    {% else %}<p class="empty">{{ copy.chart_empty }}</p>{% endif %}
+    </div>
+    {% endif %}
 
+    <div style="order:{{ ov_order['money'] }}">
     <div class="sec-head"><h2>{{ icon('wallet', 17) }} Money this month — {{ spend['month'] }}</h2></div>
     <div class="kpi-grid">
       <div class="card hoverable grad">
@@ -113,6 +214,14 @@
         {% if budget %}<div class="sub">Monthly budget {{ fmt_money(budget) }} — {{ fmt_money(budget - spend['total']) }} left</div>
         {% else %}<div class="sub">Monthly budget not set</div>{% endif %}
       </div>
+      {% if waste_month %}
+      <div class="card hoverable">
+        <div class="ic-chip {{ 'red' if waste_month['events'] else 'green' }}">{{ icon('trash', 19) }}</div>
+        <div class="big num">{{ waste_month['display'] }}</div>
+        <div class="label">Waste this month</div>
+        <div class="sub">{{ waste_month['events'] }} {{ 'item' if waste_month['events'] == 1 else 'items' }} wasted or expired</div>
+      </div>
+      {% endif %}
     </div>
     <div class="ov-money-grid" style="margin-top: 14px">
       <div class="card chart-card">
@@ -130,8 +239,8 @@
           <div class="act-row">
             <span class="act-ic">{{ icon('wallet', 17) }}</span>
             <div class="act-main">
-              <div class="act-name">{{ t['merchant'] }}</div>
-              <div class="act-sub">{{ t['tx_date'] }}{% if t['category'] %} · {{ t['category'] }}{% endif %}</div>
+              <div class="act-name">{{ t['merchant'] }}{% if t['kind'] == 'refund' %} <span class="badge b-amber">Refund</span>{% endif %}</div>
+              <div class="act-sub">{{ t['tx_date'] }}{% if t['category'] %} · {{ t['category'] }}{% endif %}{% if t['shop_name'] %} · {{ t['shop_name'] }}{% endif %}</div>
             </div>
             <span class="act-amount num">{{ fmt_money(t['amount']) }}</span>
           </div>
@@ -140,9 +249,11 @@
         {% else %}<p class="empty" style="border:0; padding: 6px 0;">{{ copy.transactions_empty }}</p>{% endif %}
       </div>
     </div>
+    </div>
 
-    <div class="sec-head"><h2>{{ icon('receipt', 17) }} Recurring bills</h2></div>
     {% if bills %}
+    <div style="order:{{ ov_order['bills'] }}">
+    <div class="sec-head"><h2>{{ icon('receipt', 17) }} Recurring bills</h2></div>
     <div class="card chart-card">
       <div class="act-list">
         {% for b in bills %}
@@ -159,6 +270,7 @@
         {% endfor %}
       </div>
     </div>
-    {% else %}<p class="empty">{{ copy.bills_empty }}</p>{% endif %}
+    </div>
+    {% endif %}
+  </div>
   </section>
-

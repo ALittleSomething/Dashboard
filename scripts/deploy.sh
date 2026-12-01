@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # Deploy the dashboard on the VPS — backup -> pull -> build -> migrate
-# -> smoke-test, with automatic rollback on ANY failure.
+# (one-off container, before the app restarts) -> restart -> smoke-test,
+# with automatic rollback on ANY failure.
+#
+# WHY migrate before restart (migration 011 / audit B20): the new code
+# reads category_id, and the migration drops the old text `category`
+# column. If the app restarted first, new code would read a column
+# that does not exist yet (budget math reads 0 spent, the rollover
+# then over-moves money) — and the still-running old code would read
+# a column the migration just dropped. So: build the new image, stop
+# the old container, migrate in a one-off container from the NEW
+# image, and only then start the app. The migration code is baked
+# into the image, so the new image must exist before migrations run.
+# Downtime is the migration itself (seconds on this size of DB).
 #
 # RUNS ON THE VPS ONLY, from ~/stacks/dashboard/ (the git checkout
 # there). Do NOT run this from a laptop / this VM: it talks to the
@@ -125,16 +137,32 @@ git pull --ff-only
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] \
     || { echo "!! HEAD ($(git rev-parse --short HEAD)) != origin/main ($(git rev-parse --short origin/main)) — checkout main and re-run"; exit 1; }
 
-# --- 3. Rebuild BEFORE migrating ------------------------------------
+# --- 3. Rebuild the image BEFORE migrating (no restart yet) --------
 # The migration code is baked into the image, so the new image must
-# exist before migrations run against the live DB.
-step "rebuild + restart (docker compose up -d --build)"
-${COMPOSE} up -d --build
+# exist before migrations run against the live DB. `build` only —
+# `up -d` would restart the app on new code before the DB has the
+# columns that code reads (B20).
+step "rebuild image (docker compose build — no restart yet)"
+${COMPOSE} build
 
-# Wait for the app to answer before migrating / smoke-testing:
+# --- 4. Migrate (one-off container from the new image) --------------
+# Stop the old container first: while it runs, old code would read
+# columns the migration is about to drop. Then run the migration in
+# a throwaway container from the new image (`run --rm` mounts the
+# same data volume and env, publishes no ports). The app container
+# itself is not restarted until the DB is migrated.
+step "stop old app container"
+${COMPOSE} stop "${CONTAINER}"
+step "migrate"
+${COMPOSE} run --rm "${CONTAINER}" python migrations/migrate.py
+
+# --- 5. Restart the app on the migrated DB --------------------------
+step "restart app (docker compose up -d)"
+${COMPOSE} up -d
+
+# Wait for the app to answer before smoke-testing:
 # `up -d` returns as soon as the container starts, not when the app
-# is listening — the smoke test used to race startup (and the
-# migration used to race the app's own first writes) and trigger a
+# is listening — the smoke test used to race startup and trigger a
 # spurious rollback. Retry /login for up to ~90s.
 step "wait for app to answer"
 code=""
@@ -146,11 +174,7 @@ done
 [ "$code" = "200" ] \
     || { echo "!! app did not answer /login within 90s"; exit 1; }
 
-# --- 4. Migrate -----------------------------------------------------
-step "migrate"
-${COMPOSE} exec -T "${CONTAINER}" python migrations/migrate.py
-
-# --- 5. Smoke-test --------------------------------------------------
+# --- 6. Smoke-test --------------------------------------------------
 step "smoke test"
 smoke_test
 

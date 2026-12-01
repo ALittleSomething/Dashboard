@@ -57,25 +57,27 @@ def _d(days_ago):
     return (TODAY - timedelta(days=days_ago)).strftime("%Y-%m-%d")
 
 
-# (days_ago, item, kcal, protein, carbs, fat, sugars, sodium, salt)
+# (days_ago, item, kcal, protein, carbs, fat, sugars, sodium)
+# No salt column any more (v11, audit R3): salt is sodium x 0.0025
+# on display, so the seed carries sodium only.
 SEED = (
-    (0, "Coffee Shake", 595, 26, 86, 18, 85, 335, 0.84),
-    (0, "Chicken Cruncher", 268, 15, 20, 12, None, None, None),
-    (1, "Large Mixed Popcorn", 736, None, None, None, None, None, None),
-    (3, "Test Meal", 500, 10, 50, 20, None, None, None),
-    (6, "Test Snack", 300, None, None, None, None, None, None),
-    (10, "Test Lunch", 400, None, None, None, None, None, None),
-    (13, "Test Breakfast", 200, None, None, None, None, None, None),
+    (0, "Coffee Shake", 595, 26, 86, 18, 85, 335),
+    (0, "Chicken Cruncher", 268, 15, 20, 12, None, None),
+    (1, "Large Mixed Popcorn", 736, None, None, None, None, None),
+    (3, "Test Meal", 500, 10, 50, 20, None, None),
+    (6, "Test Snack", 300, None, None, None, None, None),
+    (10, "Test Lunch", 400, None, None, None, None, None),
+    (13, "Test Breakfast", 200, None, None, None, None, None),
 )
 
 
 def seed_entries(conn):
-    for days_ago, item, kcal, p, c, f, sugars, sodium, salt in SEED:
+    for days_ago, item, kcal, p, c, f, sugars, sodium in SEED:
         conn.execute(
             "INSERT INTO calorie_entries (entry_date, item, kcal, "
-            "protein_g, carbs_g, fat_g, sugars_g, sodium_mg, salt_g) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            (_d(days_ago), item, kcal, p, c, f, sugars, sodium, salt))
+            "protein_g, carbs_g, fat_g, sugars_g, sodium_mg) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (_d(days_ago), item, kcal, p, c, f, sugars, sodium))
     conn.execute(
         "UPDATE settings SET value = '' WHERE key = 'daily_calorie_target'")
     conn.commit()
