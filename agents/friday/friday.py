@@ -401,6 +401,18 @@ class DashboardAPI:
         comes back with a "warning" instead."""
         return self.call("POST", "/api/transfers", transfer)
 
+    def rollover(self, day=None):
+        """Run the daily budget rollover (POST /api/budgets/rollover).
+
+        No day = yesterday (the endpoint's default). Returns the
+        parsed {"day": ..., "results": [...]} or None on failure.
+        The endpoint does ALL the work server-side — it computes each
+        budget's unspent for the day and creates the transfer into
+        the rollover pot, idempotently by date. FRIDAY never computes
+        the rollover herself and never writes to the DB directly."""
+        payload = {"day": day} if day else {}
+        return self.call("POST", "/api/budgets/rollover", payload)
+
     def add_grocery(self, item):
         return self.call("POST", "/api/groceries", item)
 
@@ -540,11 +552,28 @@ CREW = ("JARVIS", "FRIDAY", "EDITH", "DUM-E", "U")
 CAPABILITY_LIST = (
     "restart a service or container (jellyfin, nginx, mysql, dashboard, "
     "portainer, ollama, open-webui); a status/health report; a disk, memory "
-    "and load report; a certificate report; the upload-queue status; or "
-    "tell you what I'm doing right now. I can't restart docker or "
-    "tailscaled myself — that would cut my own connection, so a human has "
-    "to do those."
+    "and load report; a certificate report; the upload-queue status; run "
+    "the daily budget rollover; or tell you what I'm doing right now. I "
+    "can't restart docker or tailscaled myself — that would cut my own "
+    "connection, so a human has to do those."
 )
+
+
+def should_rollover(now, last_rollover_date):
+    """Pure decision: should FRIDAY roll yesterday's budgets now?
+
+    `now` is a datetime, `last_rollover_date` is the day string she
+    last rolled for (or None when she has never rolled). Rolls once
+    per day, for the day that just ended — i.e. whenever the day she
+    last rolled for is not yesterday. Returns the day string to roll,
+    or None when yesterday is already done. A restart is safe: the
+    endpoint is idempotent, so a duplicate call for the same day
+    moves nothing twice.
+    """
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    if last_rollover_date == yesterday:
+        return None
+    return yesterday
 
 
 def parse_task_request(request):
@@ -552,7 +581,7 @@ def parse_task_request(request):
 
     Pure function (no I/O) so it can be unit-tested without a server.
     Intents: restart_service, restart_container, status, resources,
-    certs, queue, doing, unknown. target is a service/container name
+    certs, queue, rollover, doing, unknown. target is a service/container name
     for restarts, else None.
     """
     text = re.sub(r"[-_]", " ", (request or "").strip().lower())
@@ -567,6 +596,8 @@ def parse_task_request(request):
         return ("restart_container", target)
     if re.search(r"\bwhat are you (doing|up to|working on)\b", text):
         return ("doing", None)
+    if re.search(r"\broll ?over\b", text):
+        return ("rollover", None)
     if re.search(r"\b(queue|upload)\b", text):
         return ("queue", None)
     if re.search(r"\b(cert|certificate|ssl|expir)", text):
@@ -780,6 +811,7 @@ class Friday:
         self.queue_last = (None, 0.0)  # (pending count, time) last reported
         self._round_notes = []         # short notes from the current check
         self._handoff_sent = set()    # (key, date) handoffs already sent
+        self._last_rollover_date = None  # day string last rolled, or None
         self._current_task = "keeping an eye on the server"
 
     # -- helpers -----------------------------------------------------
@@ -1860,6 +1892,120 @@ class Friday:
 
     # -- full check --------------------------------------------------
 
+    # -- daily budget rollover ------------------------------------
+
+    @staticmethod
+    def _rollover_outcome(data):
+        """Summarise one rollover endpoint response, no I/O.
+
+        Returns (moved_total, warnings, retryable, lines): moved is
+        the £ moved across budgets; warnings are endpoint warnings
+        (e.g. a short pot — the transfer still went through);
+        retryable is True when a budget failed in a way the next run
+        should retry (no transfer and not simply 'nothing left');
+        lines are plain-English per-budget lines."""
+        moved = 0.0
+        warnings = []
+        retryable = False
+        lines = []
+        for r in data.get("results", []):
+            if r.get("transfer_id"):
+                moved += r.get("amount") or 0.0
+                line = (f"{r['budget']}: moved "
+                        f"£{r['amount']:.2f} to the rollover pot")
+                if r.get("warning"):
+                    warnings.append(r["warning"])
+                    line += f" — {r['warning']}"
+                lines.append(line)
+            elif (r.get("skipped_reason")
+                    == "nothing left to move for this day"):
+                lines.append(f"{r['budget']}: nothing left to move")
+            else:
+                retryable = True
+                lines.append(f"{r['budget']}: couldn't move it — "
+                             f"{r.get('skipped_reason') or 'unknown reason'}")
+        return moved, warnings, retryable, lines
+
+    def _apply_rollover_outcome(self, data, day):
+        """Log one rollover outcome and mark the day done when safe.
+
+        Marks the day rolled unless a budget failed in a way the next
+        run should retry — then the warning stays visible and the
+        next check cycle retries it (the endpoint is idempotent, so
+        the budgets that already moved compute £0 and skip). Returns
+        the plain-English summary lines."""
+        moved, warnings, retryable, lines = self._rollover_outcome(data)
+        day = data.get("day") or day
+        detail = "; ".join(lines) if lines else "No budgets have a rollover pot."
+        if retryable:
+            self._report_problem(
+                "warn", f"Budget rollover for {day} partly failed",
+                "Yesterday's unspent should have moved into the "
+                "rollover pot, and part of it didn't.",
+                f"I ran the rollover for {day}.",
+                detail + " — I'll try the failed part again on the "
+                "next check.",
+                handoff_key=f"rollover-fail-{day}",
+                handoff=("JARVIS", "handoff",
+                         f"FRIDAY's budget rollover for {day} partly "
+                         f"failed: {detail}"))
+        else:
+            self._last_rollover_date = day
+            summary = (f"moved £{moved:.2f} into the rollover pot"
+                       if moved > 0 else "nothing was left to move")
+            if warnings:
+                # Money moved — the warning (e.g. a short pot) is
+                # worth a warn-level event in the feed, but it is not
+                # a failed round: the rollover itself succeeded, so
+                # the check round stays healthy and the calm line
+                # still fires.
+                self.think(
+                    "warn", f"Budget rollover for {day}: {summary}",
+                    "Yesterday's unspent should have moved into the "
+                    "rollover pot, so I ran it.",
+                    f"I ran the rollover for {day}.",
+                    detail)
+            else:
+                self.think(
+                    "info", f"Budget rollover for {day}: {summary}",
+                    "Yesterday's unspent should have moved into the "
+                    "rollover pot, so I ran it.",
+                    f"I ran the rollover for {day}.",
+                    detail)
+            self.note(f"Rollover {day}: {summary}")
+        return lines
+
+    def check_rollover(self, now=None):
+        """Daily budget rollover, on the 5-min check cycle.
+
+        Rolls yesterday's unspent into the rollover pot, once per
+        day — the first check after midnight does it, and the
+        in-memory guard stops a second roll. A restart is safe: the
+        endpoint is idempotent, so a duplicate call moves nothing
+        twice, and a missed midnight (she was down) is caught up on
+        the next check. Quiet when nothing is due; a failure is a
+        warn event and retries on the next cycle.
+        """
+        day = should_rollover(now or datetime.now(),
+                              self._last_rollover_date)
+        if not day:
+            return
+        data = self.api.rollover(day)
+        if data is None:
+            self._report_problem(
+                "warn", "Budget rollover failed",
+                "It's a new day and yesterday's unspent should have "
+                "moved into the rollover pot, so I tried to run it.",
+                "I called the dashboard's rollover for yesterday.",
+                "The dashboard didn't answer — I'll try again on the "
+                "next check.",
+                handoff_key=f"rollover-fail-{day}",
+                handoff=("JARVIS", "handoff",
+                         "FRIDAY's budget rollover failed: the "
+                         "dashboard didn't answer."))
+            return
+        self._apply_rollover_outcome(data, day)
+
     def run_check(self):
         """One full check round. Never raises; every failure is an event.
 
@@ -1878,6 +2024,7 @@ class Friday:
             ("host resources", self.check_host_resources),
             ("certificates", self.check_certs),
             ("upload queue", self.check_queue),
+            ("budget rollover", self.check_rollover),
         ):
             try:
                 fn()
@@ -2110,6 +2257,26 @@ class Friday:
                             "waiting for someone to pick them up."))
             reason = "You asked about the upload queue, so I counted what's waiting."
             action = "I checked the queue."
+        elif intent == "rollover":
+            data = self.api.rollover()
+            if data is None:
+                reply = ("I couldn't reach the dashboard to run the "
+                         "rollover — try again in a minute.")
+                reason = ("You asked me to roll the budgets over, but "
+                          "the dashboard didn't answer.")
+                action = "I tried the dashboard's rollover."
+            else:
+                day = data.get("day") or "yesterday"
+                moved, _warnings, retryable, lines = \
+                    self._rollover_outcome(data)
+                if not retryable:
+                    self._last_rollover_date = day
+                detail = ("; ".join(lines) if lines
+                          else "no budgets have a rollover pot")
+                reply = f"Rollover for {day}: {detail}."
+                reason = ("You asked me to roll the budgets over, so I "
+                          "ran it.")
+                action = "I ran the dashboard's rollover."
         else:  # intent == "doing"
             reply = f"Right now I'm {doing_now}."
             reason = "You asked what I'm doing, so I checked my current task."

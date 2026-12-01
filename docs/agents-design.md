@@ -80,7 +80,14 @@ Rules:
 Service: `agents/friday/` — Python 3.12, Docker SDK + `requests` +
 `openssh-client`, runs as its own container (`friday`) on the VPS.
 Loop: heartbeat every 60 s, full check every 5 min. First heartbeat +
-check run immediately on start so the tab lights up fast.
+check run immediately on start so the tab lights up fast. The check
+round also runs the daily budget rollover: on the first check after
+midnight FRIDAY calls POST /api/budgets/rollover for the day that just
+ended (once per day, in-memory guard; the endpoint is idempotent, so a
+restart or a double call moves nothing twice). She never computes the
+rollover herself and never writes to the DB directly — the endpoint
+does all of it server-side. She also answers "roll over the budgets"
+from the Ask FRIDAY task inbox.
 
 ### Access model — real terminal access, through a whitelist
 
