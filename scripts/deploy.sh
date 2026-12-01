@@ -110,6 +110,12 @@ echo "backup done: ${BACKUP}"
 
 # --- 2. Pull --------------------------------------------------------
 step "git pull"
+# Always deploy from main: a rollback leaves HEAD detached at the
+# pre-deploy commit (its `git checkout $PREV_COMMIT`), and a
+# `git pull` on a detached HEAD fetches without moving the checkout —
+# the build would then silently deploy stale code. Checking out main
+# first keeps the pull honest; the HEAD guard below is the backstop.
+git checkout main
 git pull --ff-only
 # Guard against a detached HEAD: `git pull` on a detached checkout
 # fetches but leaves the working tree on the old commit, so the build

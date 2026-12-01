@@ -99,6 +99,9 @@ def main():
     check("deploy.sh fails loudly on a detached HEAD (HEAD != origin/main)",
           "git rev-parse origin/main" in src
           and "checkout main and re-run" in src)
+    check("deploy.sh checks out main before pulling (rollback detaches HEAD)",
+          "git checkout main" in src
+          and src.find("git checkout main") < src.find("git pull --ff-only"))
     check("deploy.sh waits for the app to answer before migrating",
           'step "wait for app to answer"' in src
           and src.find('step "wait for app to answer"') < src.find('step "migrate"')
