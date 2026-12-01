@@ -9,3 +9,7 @@ __pycache__/
 *.pyc
 # Payment sync state (Gmail ids already processed) — local only.
 scripts/.gmail_payment_sync_state.json
+# Tailwind standalone CLI binary (43 MB) — downloaded at image-build
+# time from GitHub releases; never committed (snapshot pushes are
+# UTF-8 only). Keep the local copy for ./tools/build-tailwind.sh.
+tools/tailwindcss

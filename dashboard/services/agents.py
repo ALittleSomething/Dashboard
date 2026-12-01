@@ -2,9 +2,74 @@
 """Agents hub + upload queue: row shaping and the hub bundle."""
 import json
 import sqlite3
+from datetime import datetime, timedelta
 
 from .. import config
+from ..db import get_setting
 from ..seeds import HUB_EDGES, HUB_NODE_POSITIONS
+from ..util import as_int
+
+# agent_events retention (settings keys agent_events_retention_days /
+# agent_events_retention_warn_days, set via PATCH /api/settings and
+# defaulting to the numbers below when unset): how
+# long event rows are kept before the prune drops them. Health-check
+# / info rows go first; warn/alert rows are kept longer because they
+# are the ones anyone would ever look back at.
+RETENTION_DAYS_DEFAULT = 30
+RETENTION_WARN_DAYS_DEFAULT = 90
+
+
+def _retention_days(db, key, default):
+    """A retention setting as a positive number of days, or the
+    default when the setting is missing, blank or not a positive
+    number — a typo in settings must never prune everything (0) or
+    nothing at all."""
+    value = as_int(get_setting(db, key))
+    return value if value and value >= 1 else default
+
+
+def prune_agent_events(db, retention_days=None, retention_warn_days=None,
+                       now=None):
+    """Delete agent_events rows older than the retention settings.
+
+    Info rows (everything that is not warn/alert — the per-check
+    health lines FRIDAY logs every few minutes) older than
+    `retention_days` go; warn/alert rows older than
+    `retention_warn_days` go. Both numbers come from settings when
+    not passed in. Safe to run repeatedly: a second run in the same
+    window deletes nothing. Returns a dict of what was pruned and
+    the cutoffs used, so the caller (API / a scheduled job) can log
+    it. The table is the only one with a foreseeable size problem
+    (~180-290 rows/day), so this is what keeps it bounded.
+    """
+    now = now or datetime.now()
+    if retention_days is None:
+        retention_days = _retention_days(
+            db, "agent_events_retention_days", RETENTION_DAYS_DEFAULT)
+    if retention_warn_days is None:
+        retention_warn_days = _retention_days(
+            db, "agent_events_retention_warn_days",
+            RETENTION_WARN_DAYS_DEFAULT)
+    cutoff = (now - timedelta(days=retention_days)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    warn_cutoff = (now - timedelta(days=retention_warn_days)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    cur = db.execute(
+        "DELETE FROM agent_events WHERE level NOT IN ('warn', 'alert') "
+        "AND created_at < ?", (cutoff,))
+    pruned_info = cur.rowcount
+    cur = db.execute(
+        "DELETE FROM agent_events WHERE level IN ('warn', 'alert') "
+        "AND created_at < ?", (warn_cutoff,))
+    pruned_warn = cur.rowcount
+    db.commit()
+    return {"pruned": pruned_info + pruned_warn,
+            "pruned_info": pruned_info,
+            "pruned_warn": pruned_warn,
+            "retention_days": retention_days,
+            "retention_warn_days": retention_warn_days,
+            "cutoff": cutoff,
+            "warn_cutoff": warn_cutoff}
 
 
 def queue_item_dict(row):
@@ -25,6 +90,9 @@ def queue_item_dict(row):
     d["file_urls"] = ["/" + f.lstrip("/") for f in d["files"]]
     d.setdefault("description", None)
     d.setdefault("result_summary", None)
+    # claimed_at (migration 010) is what the stuck-queue sweeper
+    # reads: always carry the key, None when the column is absent.
+    d.setdefault("claimed_at", None)
     return d
 
 

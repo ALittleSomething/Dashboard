@@ -11,6 +11,7 @@
     </div>
     <div class="modal-tab-panel active" data-modal-panel="payment">
       <form method="post" action="/transactions/add" class="entry-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-grid">
           <div class="field"><label for="ar-merchant">Merchant *</label>
             <input id="ar-merchant" name="merchant" type="text" placeholder="e.g. Tesco, Joe &amp; The Juice" required></div>
@@ -45,6 +46,7 @@
     </div>
     <div class="modal-tab-panel" data-modal-panel="transfer">
       <form method="post" action="/transfers/add" class="entry-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-grid">
           <div class="field"><label for="ar-from">From *</label>
             <select id="ar-from" name="from_account_id" required>

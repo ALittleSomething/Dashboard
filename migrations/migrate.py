@@ -11,7 +11,11 @@ Usage:
   migrations/005_work_tracking.sql (user_version 5) then
   migrations/006_budgets_balances.sql (user_version 6) then
   migrations/007_payment_method.sql (user_version 7) then
-  migrations/008_bills_payment_method.sql (user_version 8), in order.
+  migrations/008_bills_payment_method.sql (user_version 8) then
+  migration 009 (user_version 9: grocery pack_date + backfill,
+  transfers.rollover_day + unique guard, the two missing indexes)
+  then migration 010
+  (user_version 10: upload_queue.claimed_at), in order.
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, tables/indexes use
   IF NOT EXISTS, agent seed uses INSERT OR IGNORE, work-day seed uses
@@ -29,7 +33,7 @@ import sqlite3
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 8
+TARGET_VERSION = 10
 
 STATEMENTS_001 = [
     ("calorie_entries.purchase_id column",
@@ -279,6 +283,66 @@ MIGRATIONS = [
              "SELECT COUNT(*) FROM bills WHERE payment_method IS NULL "
              "AND notes LIKE '%charged on %'").fetchone()[0] == 0),
     ]),
+    (9, "009_pack_date_rollover_guard.sql", [
+        ("grocery_items.pack_date column",
+         "ALTER TABLE grocery_items ADD COLUMN pack_date TEXT",
+         lambda c: _column_exists(c, "grocery_items", "pack_date")),
+        # The Delight Dosa batter's pack date (25 Nov 2026) lived
+        # only in the item's notes; the item is identified by name +
+        # expiry (20 Dec 2026) — the only row that combination can
+        # match. Runs once, at the 8 -> 9 upgrade; a later re-run
+        # skips the whole migration, so a later dosa purchase with
+        # the same expiry is never backfilled by mistake.
+        ("grocery_items.pack_date backfill (dosa, 25 Nov 2026)",
+         "UPDATE grocery_items SET pack_date = '2026-11-25' "
+         "WHERE pack_date IS NULL AND name LIKE '%Dosa batter%' "
+         "AND expiry_date = '2026-12-20'",
+         lambda c: c.execute(
+             "SELECT COUNT(*) FROM grocery_items WHERE pack_date IS NULL "
+             "AND name LIKE '%Dosa batter%' "
+             "AND expiry_date = '2026-12-20'").fetchone()[0] == 0),
+        ("transfers.rollover_day column",
+         "ALTER TABLE transfers ADD COLUMN rollover_day TEXT",
+         lambda c: _column_exists(c, "transfers", "rollover_day")),
+        # One rollover per (rollover account, day): a duplicate
+        # rollover INSERT fails on this index instead of moving the
+        # money twice. Partial — plain transfers have rollover_day
+        # NULL and are unaffected. Existing rollover rows keep
+        # rollover_day NULL (their note still says "Rollover: ...",
+        # which _rollover_due matches), so the index builds empty.
+        ("idx_transfers_rollover_unique index",
+         "CREATE UNIQUE INDEX IF NOT EXISTS "
+         "idx_transfers_rollover_unique "
+         "ON transfers(to_account_id, rollover_day) "
+         "WHERE rollover_day IS NOT NULL",
+         lambda c: c.execute(
+             "SELECT 1 FROM sqlite_master WHERE type='index' "
+             "AND name='idx_transfers_rollover_unique'").fetchone()
+             is not None),
+        # Missing since v6/v1: schema.sql has them, migrate.py never
+        # created them — a migrated DB was only saved by init_db
+        # running the whole schema file on container start.
+        ("idx_tx_account index",
+         "CREATE INDEX IF NOT EXISTS idx_tx_account "
+         "ON transactions(account_id)",
+         lambda c: c.execute(
+             "SELECT 1 FROM sqlite_master WHERE type='index' "
+             "AND name='idx_tx_account'").fetchone() is not None),
+        ("idx_calories_date index",
+         "CREATE INDEX IF NOT EXISTS idx_calories_date "
+         "ON calorie_entries(entry_date)",
+         lambda c: c.execute(
+             "SELECT 1 FROM sqlite_master WHERE type='index' "
+             "AND name='idx_calories_date'").fetchone() is not None),
+    ]),
+    (10, "010_upload_queue_claimed_at.sql", [
+        # When a worker claimed the item. The stuck-queue sweeper
+        # re-queues `processing` items whose claimed_at is older
+        # than ~30 min; a NULL claimed_at is never treated as stuck.
+        ("upload_queue.claimed_at column",
+         "ALTER TABLE upload_queue ADD COLUMN claimed_at TEXT",
+         lambda c: _column_exists(c, "upload_queue", "claimed_at")),
+    ]),
 ]
 
 
@@ -457,7 +521,7 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 8")
+    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 10")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -514,7 +578,9 @@ def main():
         # contract_hours_per_week, and by one more row when migration
         # 006 seeds the budget anchor day; the old period start/end
         # settings are no longer seeded (and are deleted if present).
-        # Anything else is a real change.
+        # The agent_events retention keys are NOT seeded (the prune
+        # falls back to 30/90 days when they are missing), so the
+        # count must not grow past +2. Anything else is a real change.
         _sb = before["settings"] if isinstance(before["settings"], int) else 0
         assert after["settings"] in (_sb, _sb + 1, _sb + 2), \
             f"settings row count changed unexpectedly: {_sb} -> {after['settings']}"
@@ -536,7 +602,7 @@ def main():
         _bt = before["transfers"] if isinstance(before["transfers"], int) else 0
         assert after["transfers"] == _bt, \
             f"transfers row count changed: {_bt} -> {after['transfers']}"
-        print("Migrations applied — user_version 8. Row counts preserved, "
+        print("Migrations applied — user_version 10. Row counts preserved, "
               "5 agents seeded, 10 work days seeded, 10 accounts + "
               "2 budgets seeded.")
     finally:

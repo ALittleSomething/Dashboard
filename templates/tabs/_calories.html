@@ -68,6 +68,7 @@
             <div class="actions">
               <a class="btn" href="/calories/{{ e['id'] }}/edit">{{ icon('edit', 14) }} Edit</a>
               <form method="post" action="/calories/{{ e['id'] }}/delete" onsubmit="return confirm('Delete this entry?')">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button class="btn danger" type="submit">{{ icon('trash', 14) }} Delete</button>
               </form>
             </div>

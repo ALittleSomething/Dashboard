@@ -18,7 +18,12 @@ from ..auth import api_auth, api_error, login_required
 from ..db import account_exists, get_db, get_setting, purchase_exists
 from ..copy import CAL_FIELDS
 from ..flask_app import app
-from ..services.agents import hub_data, queue_item_dict, valid_upload_kind
+from ..services.agents import (
+    hub_data,
+    prune_agent_events,
+    queue_item_dict,
+    valid_upload_kind,
+)
 from ..services.bills import bill_dict, bill_from_input
 from ..services.calories import (
     day_summaries,
@@ -32,6 +37,7 @@ from ..services.finance import (
     create_transfer,
     delete_transaction,
     delete_transfer,
+    reconcile_accounts,
     rollover_day,
     transfer_dict,
     update_transaction,
@@ -311,6 +317,22 @@ def api_accounts_list():
     return jsonify([dict(r) for r in rows])
 
 
+@app.route("/api/accounts/reconcile", methods=["GET"])
+def api_accounts_reconcile():
+    """Balance reconciliation (read-only): per account, the stored
+    balance vs the balance its history implies (seed/opening balance
+    + transfers in - transfers out - transactions for that account).
+    A non-zero difference is drift — it is reported, never fixed
+    here. Pre-seed transactions have account_id NULL and are excluded
+    by design: the seed balances are already post-spend, so those
+    rows never move a pot (see services/finance.reconcile_accounts
+    for the full notes)."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    return jsonify(reconcile_accounts(get_db()))
+
+
 @app.route("/api/accounts", methods=["POST"])
 def api_accounts_add():
     err = api_auth()
@@ -350,7 +372,11 @@ def api_accounts_update(account_id):
     balance is genuinely wrong: post a transfer (or a transaction)
     for the difference, with a note saying what it corrects — the
     history then shows why the balance moved. Initial balances are
-    set only at creation (POST /api/accounts)."""
+    set only at creation (POST /api/accounts).
+    A rename cascades to the `account` text label on transactions:
+    rows labelled with the old name are relabelled, so the Finance
+    list never shows a stale name after a rename (the label is a
+    display copy of the account name, not a separate identity)."""
     err = api_auth()
     if err:
         return api_error(*err)
@@ -379,6 +405,7 @@ def api_accounts_update(account_id):
         updates["notes"] = str(data.get("notes") or "").strip() or None
     if not updates:
         return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
+    old_name = row["name"]
     try:
         db.execute(
             f"UPDATE accounts SET {', '.join(k + ' = ?' for k in updates)} "
@@ -386,6 +413,12 @@ def api_accounts_update(account_id):
             list(updates.values()) + [account_id])
     except sqlite3.IntegrityError:
         return api_error(400, {"error": copy.ERR_ACCOUNT_NAME_EXISTS})
+    if "name" in updates and updates["name"] != old_name:
+        # Rename cascade: the transaction `account` label is a display
+        # copy of the account name — relabel rows carrying the old
+        # name in the same commit, so no row keeps showing it.
+        db.execute("UPDATE transactions SET account = ? WHERE account = ?",
+                   (updates["name"], old_name))
     db.commit()
     row = db.execute("SELECT * FROM accounts WHERE id = ?",
                      (account_id,)).fetchone()
@@ -410,6 +443,16 @@ def api_accounts_delete(account_id):
         "OR to_account_id = ?", (account_id, account_id)).fetchone()["c"]
     if refs:
         return api_error(400, {"error": copy.ERR_ACCOUNT_REFERENCED})
+    budget_refs = db.execute(
+        "SELECT COUNT(*) c FROM budgets WHERE pot_account_id = ? "
+        "OR rollover_account_id = ?", (account_id, account_id)
+        ).fetchone()["c"]
+    if budget_refs:
+        # A budget's pot/rollover FK is ON DELETE SET NULL, so without
+        # this check deleting the account would silently detach the
+        # budget and the rollover would just stop — refuse instead.
+        return api_error(400, {"error": "account is referenced by a "
+                                        "budget (pot or rollover account)"})
     db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
     db.commit()
     return jsonify({"deleted": account_id})
@@ -764,13 +807,24 @@ def api_groceries_add():
     db = get_db()
     if not purchase_exists(db, item.get("purchase_id")):
         return api_error(400, {"error": copy.ERR_LINKED_PURCHASE_NOT_FOUND_API})
+    item["pack_date"] = valid_date(data.get("pack_date"))
     cols = ["name", "quantity", "unit", "purchase_id", "store", "price",
-            "expiry_date", "storage", "status", "notes"]
-    cur = db.execute(
-        f"INSERT INTO grocery_items ({', '.join(cols)}) "
-        f"VALUES ({', '.join('?' for _ in cols)})",
-        [item[c] for c in cols],
-    )
+            "expiry_date", "pack_date", "storage", "status", "notes"]
+    try:
+        cur = db.execute(
+            f"INSERT INTO grocery_items ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [item[c] for c in cols],
+        )
+    except sqlite3.Error:
+        # Pre-migration-009 DB has no pack_date column — insert
+        # without it (same fallback shape as bills payment_method).
+        cols = [c for c in cols if c != "pack_date"]
+        cur = db.execute(
+            f"INSERT INTO grocery_items ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [item[c] for c in cols],
+        )
     db.commit()
     row = db.execute("SELECT * FROM grocery_items WHERE id = ?",
                      (cur.lastrowid,)).fetchone()
@@ -846,13 +900,29 @@ def api_groceries_update(item_id):
         updates["purchase_id"] = pid
     if "expiry_date" in data:
         updates["expiry_date"] = valid_date(data.get("expiry_date"))
+    if "pack_date" in data:
+        updates["pack_date"] = valid_date(data.get("pack_date"))
     if not updates:
         return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
-    db.execute(
-        f"UPDATE grocery_items SET {', '.join(k + ' = ?' for k in updates)} "
-        f"WHERE id = ?",
-        list(updates.values()) + [item_id],
-    )
+    try:
+        db.execute(
+            f"UPDATE grocery_items SET {', '.join(k + ' = ?' for k in updates)} "
+            f"WHERE id = ?",
+            list(updates.values()) + [item_id],
+        )
+    except sqlite3.Error:
+        # Pre-migration-009 DB has no pack_date column — retry
+        # without it (and skip the update entirely if pack_date was
+        # the only change).
+        if "pack_date" not in updates:
+            raise
+        updates.pop("pack_date")
+        if updates:
+            db.execute(
+                f"UPDATE grocery_items SET "
+                f"{', '.join(k + ' = ?' for k in updates)} WHERE id = ?",
+                list(updates.values()) + [item_id],
+            )
     db.commit()
     row = db.execute("SELECT * FROM grocery_items WHERE id = ?",
                      (item_id,)).fetchone()
@@ -1107,20 +1177,39 @@ def api_settings_list():
     return jsonify({r["key"]: r["value"] for r in rows})
 
 
+# The only settings keys the app reads. PATCH /api/settings rejects
+# anything else with 400 — a typo used to be stored as-is and become
+# a dead row nobody reads. (copy.py is not edited here, so the
+# unknown-key message is a literal in this route.)
+SETTING_KEYS = (
+    "daily_calorie_target",
+    "monthly_budget",
+    "category_budgets",
+    "contract_hours_per_week",
+    "budget_anchor_day",
+    "agent_events_retention_days",
+    "agent_events_retention_warn_days",
+)
+
+
 @app.route("/api/settings", methods=["PATCH"])
 def api_settings_update():
     """Upsert settings. Only the keys present change. Numeric targets
     (daily_calorie_target, monthly_budget, contract_hours_per_week)
     must be numbers when non-blank; budget_anchor_day must be 1-28;
-    category_budgets must be a JSON object (or a JSON string of one).
-    Unknown keys are stored as-is — settings is a plain key/value
-    table, so a new key needs no code change."""
+    category_budgets must be a JSON object (or a JSON string of one);
+    the agent_events retention keys must be a positive number of
+    days. Unknown keys are rejected with 400 (see SETTING_KEYS)."""
     err = api_auth()
     if err:
         return api_error(*err)
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict) or not data:
         return api_error(400, {"error": copy.ERR_NOTHING_TO_UPDATE})
+    unknown = sorted(k for k in data if k not in SETTING_KEYS)
+    if unknown:
+        return api_error(400, {"error": "unknown setting(s): "
+                                        + ", ".join(unknown)})
     for key in ("daily_calorie_target", "monthly_budget",
                 "contract_hours_per_week"):
         if key in data:
@@ -1131,6 +1220,14 @@ def api_settings_update():
         v = as_int(data.get("budget_anchor_day"))
         if v is None or not 1 <= v <= 28:
             return api_error(400, {"error": "budget_anchor_day must be 1-28"})
+    for key in ("agent_events_retention_days",
+                "agent_events_retention_warn_days"):
+        if key in data:
+            v = as_int(data.get(key))
+            if v is None or v < 1:
+                return api_error(
+                    400, {"error": f"{key} must be a positive number "
+                                   "of days"})
     if "category_budgets" in data:
         v = data.get("category_budgets")
         if isinstance(v, dict):
@@ -1176,6 +1273,23 @@ def api_agents_events():
     return jsonify([dict(r) for r in db.execute(
         "SELECT * FROM agent_events ORDER BY created_at DESC, id DESC "
         "LIMIT 20").fetchall()])
+
+
+@app.route("/api/agents/prune", methods=["POST"])
+def api_agents_prune():
+    """Prune old agent_events rows (read the retention settings,
+    delete, report what went). Info rows older than
+    agent_events_retention_days (default 30) go; warn/alert rows
+    older than agent_events_retention_warn_days (default 90) go.
+    Safe to run repeatedly — a second run in the same window prunes
+    nothing. No scheduler is wired here; whoever schedules it (a
+    cron or FRIDAY) calls this endpoint. Returns {"pruned",
+    "pruned_info", "pruned_warn", "retention_days",
+    "retention_warn_days", "cutoff", "warn_cutoff"}."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    return jsonify(prune_agent_events(get_db()))
 
 
 @app.route("/api/agents/heartbeat", methods=["POST"])
@@ -1541,7 +1655,11 @@ def api_queue_claim(item_id):
 
     Body: {"agent": "FRIDAY"}. The agent must exist in the roster.
     A second claim on the same item gets 409 — two agents can never
-    process the same item.
+    process the same item. The claim also stamps claimed_at (UTC,
+    datetime('now')) in the same UPDATE: the stuck-queue sweeper
+    reads that timestamp back via GET /api/queue to tell a genuinely
+    stuck item from one that was only just claimed — FRIDAY cannot
+    stamp it herself, the handler ignores claimed_at in the body.
     """
     err = api_auth()
     if err:
@@ -1554,15 +1672,64 @@ def api_queue_claim(item_id):
                          (agent,)).fetchone()
         if row is None:
             return api_error(400, {"error": "unknown agent"})
-    cur = db.execute(
-        "UPDATE upload_queue SET status = 'processing', processed_by = ? "
-        "WHERE id = ? AND status = 'pending'", (agent, item_id))
+    try:
+        cur = db.execute(
+            "UPDATE upload_queue SET status = 'processing', "
+            "processed_by = ?, claimed_at = datetime('now') "
+            "WHERE id = ? AND status = 'pending'", (agent, item_id))
+    except sqlite3.Error:
+        # Pre-migration-010 DB: no claimed_at column yet — claim
+        # without stamping it (the sweeper treats a missing
+        # claimed_at as never-stuck, so nothing is misjudged).
+        cur = db.execute(
+            "UPDATE upload_queue SET status = 'processing', processed_by = ? "
+            "WHERE id = ? AND status = 'pending'", (agent, item_id))
     if cur.rowcount == 0:
         row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
                          (item_id,)).fetchone()
         if row is None:
             return api_error(404, {"error": copy.ERR_QUEUE_NOT_FOUND})
         return api_error(409, {"error": copy.ERR_QUEUE_WRONG_STATE.format(status=row["status"], expected="pending")})
+    db.commit()
+    row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
+                     (item_id,)).fetchone()
+    return jsonify(queue_item_dict(row))
+
+
+@app.route("/api/queue/<int:item_id>/requeue", methods=["POST"])
+def api_queue_requeue(item_id):
+    """Re-queue a stuck item: processing -> pending (atomic).
+
+    For the stuck-queue sweeper: an item FRIDAY claimed but never
+    resolved (killed mid-job, crash, timeout) sits in `processing`
+    forever unless something moves it back. The re-queue clears
+    processed_by and claimed_at too, so the next claim starts clean
+    and a stale timestamp cannot confuse the sweeper. Only an item
+    in 'processing' can be re-queued — anything else gets 409, so a
+    done / pending item is never touched by mistake.
+    """
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    db = get_db()
+    try:
+        cur = db.execute(
+            "UPDATE upload_queue SET status = 'pending', "
+            "processed_by = NULL, claimed_at = NULL "
+            "WHERE id = ? AND status = 'processing'", (item_id,))
+    except sqlite3.Error:
+        # Pre-migration-010 DB: no claimed_at column yet — re-queue
+        # without clearing it.
+        cur = db.execute(
+            "UPDATE upload_queue SET status = 'pending', "
+            "processed_by = NULL "
+            "WHERE id = ? AND status = 'processing'", (item_id,))
+    if cur.rowcount == 0:
+        row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
+                         (item_id,)).fetchone()
+        if row is None:
+            return api_error(404, {"error": copy.ERR_QUEUE_NOT_FOUND})
+        return api_error(409, {"error": copy.ERR_QUEUE_WRONG_STATE.format(status=row["status"], expected="processing")})
     db.commit()
     row = db.execute("SELECT * FROM upload_queue WHERE id = ?",
                      (item_id,)).fetchone()

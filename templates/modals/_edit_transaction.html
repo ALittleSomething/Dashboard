@@ -7,6 +7,7 @@
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
     </div>
     <form id="edit-tx-form" method="post" action="" class="entry-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-grid">
         <div class="field wide"><label for="et-merchant">Merchant / description *</label>
           <input id="et-merchant" name="merchant" type="text" required></div>

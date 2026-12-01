@@ -11,6 +11,7 @@
 <body>
   <div class="login-page">
     <form class="login-card" method="post" action="/login">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <span class="brand-mark">{{ icon('flame', 28) }}</span>
       <h1>Dashboard</h1>
       <p>{{ copy.login_sub }}</p>

@@ -1,6 +1,7 @@
 {# Shared calorie-entry form. Expects: action (url), entry (dict, may be empty),
    cal_fields (list of (key, label, kind)), submit_label. #}
 <form method="post" action="{{ action }}" class="entry-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <div class="form-grid">
     {% for key, label, kind in cal_fields %}
     <div class="field{% if kind == 'textarea' %} wide{% endif %}">

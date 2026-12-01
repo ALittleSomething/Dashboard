@@ -19,6 +19,7 @@ from datetime import date, datetime, timedelta
 
 from .. import config, copy
 from ..db import account_exists, get_setting
+from ..seeds import ACCOUNT_SEED
 from ..util import as_int, num, valid_date
 
 
@@ -105,6 +106,12 @@ def rollover_day(db, day):
     and flags the shortfall in the result, and a transfer that
     cannot be made at all is reported with its reason so the next
     run retries it.
+    The whole day's rollovers commit in ONE transaction, and each
+    rollover transfer carries rollover_day = the day it rolls, with
+    a UNIQUE(to_account_id, rollover_day) index behind it — so two
+    concurrent runs for the same day cannot double-move: the second
+    run's INSERT fails on the unique index and is reported as
+    "already rolled for this day" instead of moving money twice.
     Returns a list of per-budget dicts: {budget, day, amount,
     transfer_id or None, skipped_reason or None, warning or None}."""
     results = []
@@ -122,17 +129,28 @@ def rollover_day(db, day):
             new_row, warning = create_transfer(
                 db, row["pot_account_id"],
                 row["rollover_account_id"], round(amount, 2), day,
-                f"Rollover: {row['name']}")
+                f"Rollover: {row['name']}",
+                commit=False, rollover_day=day)
         except ValueError as exc:
             results.append({"budget": row["name"], "day": day,
                             "amount": round(amount, 2),
                             "transfer_id": None,
                             "skipped_reason": str(exc), "warning": None})
             continue
+        except sqlite3.IntegrityError:
+            # Another run already rolled this (rollover account, day)
+            # — the unique index refused the duplicate. Nothing to
+            # move and nothing lost; report it as already done.
+            results.append({"budget": row["name"], "day": day,
+                            "amount": 0.0, "transfer_id": None,
+                            "skipped_reason": "already rolled for this day",
+                            "warning": None})
+            continue
         results.append({"budget": row["name"], "day": day,
                         "amount": round(amount, 2),
                         "transfer_id": new_row["id"],
                         "skipped_reason": None, "warning": warning})
+    db.commit()
     return results
 
 
@@ -282,6 +300,17 @@ def add_transaction(db, merchant, amount, tx_date, category, account,
             raise ValueError(copy.ERR_ACCOUNT_NOT_FOUND)
         if not account:
             account = account_row["name"]
+        # Same pre-seed rule as update_transaction: a transaction dated
+        # before the account was created would double-count — the
+        # starting balance already includes that spend.
+        created = account_row["created_at"] or ""
+        tx_day = valid_date(tx_date)
+        if (tx_day and str(created)[:10]
+                and tx_day < str(created)[:10]):
+            raise ValueError(
+                "cannot link an account to a transaction dated before "
+                "the account was created — the starting balance already "
+                "includes that spend")
     if not account:
         account = default_account
     cur = db.execute(
@@ -296,7 +325,8 @@ def add_transaction(db, merchant, amount, tx_date, category, account,
                       (cur.lastrowid,)).fetchone()
 
 
-def create_transfer(db, from_id, to_id, amount, transfer_date, note):
+def create_transfer(db, from_id, to_id, amount, transfer_date, note,
+                    commit=True, rollover_day=None):
     """Validate + apply a transfer atomically: the INSERT and both
     balance updates commit together. Raises ValueError with a plain
     message on any bad input. Returns (row, warning): warning is None
@@ -304,7 +334,15 @@ def create_transfer(db, from_id, to_id, amount, transfer_date, note):
     is never blocked for insufficient balance (this is a spending
     tracker, not a money manager), but the shortfall is flagged so a
     wrong balance cannot hide. A negative balance is the honest
-    record that the pot is short, e.g. after past account-less rows."""
+    record that the pot is short, e.g. after past account-less rows.
+    `commit=False` leaves the commit to the caller (the daily
+    rollover commits a whole day's transfers as one transaction).
+    `rollover_day` is the YYYY-MM-DD day a rollover transfer rolls
+    (only the rollover job sets it): together with to_account_id it
+    is UNIQUE, so the same (rollover account, day) can never be
+    rolled twice — a duplicate INSERT raises sqlite3.IntegrityError
+    instead of moving the money again. Plain transfers leave it NULL
+    and are unaffected."""
     if from_id is None or to_id is None:
         raise ValueError(copy.ERR_ACCOUNTS_REQUIRED)
     if from_id == to_id:
@@ -319,15 +357,27 @@ def create_transfer(db, from_id, to_id, amount, transfer_date, note):
                         (to_id,)).fetchone()
     if from_row is None or to_row is None:
         raise ValueError(copy.ERR_ACCOUNT_NOT_FOUND)
-    cur = db.execute(
-        "INSERT INTO transfers (from_account_id, to_account_id, amount, "
-        "transfer_date, note) VALUES (?,?,?,?,?)",
-        (from_id, to_id, amount, transfer_date, note))
+    if "rollover_day" in {r[1] for r in db.execute(
+            "PRAGMA table_info(transfers)")}:
+        # Migration 009 column: record which day this transfer rolls.
+        cur = db.execute(
+            "INSERT INTO transfers (from_account_id, to_account_id, "
+            "amount, transfer_date, note, rollover_day) "
+            "VALUES (?,?,?,?,?,?)",
+            (from_id, to_id, amount, transfer_date, note, rollover_day))
+    else:
+        # Pre-migration-009 DB: no rollover_day column yet — the
+        # transfer still lands, just without the guard.
+        cur = db.execute(
+            "INSERT INTO transfers (from_account_id, to_account_id, amount, "
+            "transfer_date, note) VALUES (?,?,?,?,?)",
+            (from_id, to_id, amount, transfer_date, note))
     db.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?",
                (amount, from_id))
     db.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?",
                (amount, to_id))
-    db.commit()
+    if commit:
+        db.commit()
     row = db.execute("SELECT * FROM transfers WHERE id = ?",
                      (cur.lastrowid,)).fetchone()
     new_balance = (from_row["balance"] or 0) - amount
@@ -390,6 +440,7 @@ def update_transaction(db, tx_id, fields):
         if (new["reward_rate"] is not None
                 and new["reward_rate"] < 0):
             raise ValueError(copy.ERR_REWARD_RATE_NEGATIVE)
+    account_row = None
     if "account_id" in fields and new["account_id"] is not None:
         account_row = db.execute("SELECT * FROM accounts WHERE id = ?",
                                  (new["account_id"],)).fetchone()
@@ -398,6 +449,26 @@ def update_transaction(db, tx_id, fields):
         if "account" not in fields:
             # label follows the account unless one was given explicitly
             new["account"] = account_row["name"]
+    if ("account_id" in fields and new["account_id"] is not None
+            and old.get("account_id") is None):
+        # Linking an account to a row that never had one. When the
+        # transaction is dated before the account existed, the seed /
+        # opening balance already includes that spend — deducting it
+        # again would double-count it (this is how the PayPal dosa
+        # row was double-counted on 1 Dec). Forbid it: the correction
+        # path is to leave the row account-less, which is exactly
+        # what the seed already reflects. Switching between accounts
+        # on an already-linked row is fine — the old deduction is
+        # refunded below, so nothing double-counts. Rows dated on or
+        # after the account's creation date are fine too.
+        tx_date = valid_date(new.get("tx_date"))
+        created = (account_row["created_at"]
+                   if account_row is not None else None) or ""
+        if tx_date and str(created)[:10] and tx_date < str(created)[:10]:
+            raise ValueError(
+                "cannot link an account to a transaction dated before "
+                "the account was created — the starting balance already "
+                "includes that spend")
     for key in ("tx_date", "category", "account", "payment_method",
                 "payment_path", "note"):
         if key in fields and new[key] is not None:
@@ -432,12 +503,13 @@ def delete_transaction(db, tx_id):
                      (tx_id,)).fetchone()
     if row is None:
         raise LookupError(copy.ERR_TRANSACTION_NOT_FOUND_API)
-    try:
-        if row["account_id"] is not None:
-            db.execute("UPDATE accounts SET balance = balance + ? "
-                       "WHERE id = ?", (row["amount"], row["account_id"]))
-    except sqlite3.Error:
-        pass  # pre-v6 DB: no account_id column — plain delete below
+    # No try/except here on purpose: if the refund fails, the delete
+    # must fail too — silently deleting the row while the money stays
+    # deducted would lose the amount with no trace (a pre-v6 fallback
+    # used to swallow the error, back when account_id might not exist).
+    if row["account_id"] is not None:
+        db.execute("UPDATE accounts SET balance = balance + ? "
+                   "WHERE id = ?", (row["amount"], row["account_id"]))
     db.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
     db.commit()
 
@@ -458,6 +530,84 @@ def delete_transfer(db, transfer_id):
                (row["amount"], row["to_account_id"]))
     db.execute("DELETE FROM transfers WHERE id = ?", (transfer_id,))
     db.commit()
+
+
+def reconcile_accounts(db):
+    """Recompute every account's balance from its history and compare
+    it with the stored balance — drift detection, nothing more.
+
+    expected = opening balance + transfers in - transfers out
+    - transactions for that account_id. The opening balance is the
+    seed balance for the ten seeded accounts (ACCOUNT_SEED — the
+    seed is already post-spend, so pre-seed transactions, which have
+    account_id NULL, are excluded by design and never move a pot).
+    Accounts created later via the API have no recorded opening
+    balance, so no expected balance can be computed for them: their
+    expected/difference come back NULL and only the implied opening
+    balance (stored - movements) is reported.
+    Read-only: this never changes a balance. A non-zero difference
+    means the stored balance drifted from its history (a missed or
+    double deduction) and needs a correcting transfer/transaction
+    with a note — never a direct balance edit.
+    Returns {"accounts": [...], "checked", "with_known_opening",
+    "drifted", "total_difference", "notes": [...]}."""
+    seed_opening = {name: balance for name, _t, balance, _n
+                    in ACCOUNT_SEED}
+    out = []
+    for acct in db.execute("SELECT * FROM accounts ORDER BY id").fetchall():
+        a = dict(acct)
+        tx_total = db.execute(
+            "SELECT COALESCE(SUM(amount),0) AS s FROM transactions "
+            "WHERE account_id = ?", (a["id"],)).fetchone()["s"]
+        transfers_in = db.execute(
+            "SELECT COALESCE(SUM(amount),0) AS s FROM transfers "
+            "WHERE to_account_id = ?", (a["id"],)).fetchone()["s"]
+        transfers_out = db.execute(
+            "SELECT COALESCE(SUM(amount),0) AS s FROM transfers "
+            "WHERE from_account_id = ?", (a["id"],)).fetchone()["s"]
+        stored = round(a["balance"] or 0, 2)
+        movements = round(transfers_in - transfers_out - tx_total, 2)
+        opening = seed_opening.get(a["name"])
+        if opening is None:
+            expected = None
+            difference = None
+        else:
+            expected = round(opening + movements, 2)
+            difference = round(stored - expected, 2)
+        out.append({
+            "id": a["id"], "name": a["name"],
+            "stored_balance": stored,
+            "opening_balance": opening,
+            "implied_opening_balance": round(stored - movements, 2),
+            "transfers_in": round(transfers_in, 2),
+            "transfers_out": round(transfers_out, 2),
+            "transactions_total": round(tx_total, 2),
+            "expected_balance": expected,
+            "difference": difference,
+        })
+    drifted = [a for a in out if a["difference"]]
+    return {
+        "accounts": out,
+        "checked": len(out),
+        "with_known_opening": sum(
+            1 for a in out if a["opening_balance"] is not None),
+        "drifted": len(drifted),
+        "total_difference": round(
+            sum(a["difference"] or 0 for a in out), 2),
+        "notes": [
+            "Pre-seed transactions have account_id NULL and are "
+            "excluded by design — the seed balances are already "
+            "post-spend, so those rows never move a pot.",
+            "Accounts created via the API have no recorded opening "
+            "balance, so no expected balance can be computed for "
+            "them; their implied opening balance (stored balance "
+            "minus movements) is reported instead.",
+            "Read-only: this never changes a balance. A non-zero "
+            "difference means the stored balance drifted from its "
+            "history — correct it with a transfer or transaction "
+            "carrying a note, never by setting the balance directly.",
+        ],
+    }
 
 
 def transfer_dict(row, accounts):

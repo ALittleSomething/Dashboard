@@ -77,6 +77,7 @@
               {% else %}<span class="badge b-amber">in {{ g['days_left'] }} days</span>{% endif %}
             </div>
             <form method="post" action="/groceries/{{ g['id'] }}/status">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <input type="hidden" name="status" value="used">
               <button class="btn sm" type="submit" title="Mark as used">{{ icon('check', 14) }} Used</button>
             </form>

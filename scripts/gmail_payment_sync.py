@@ -47,6 +47,34 @@ Usage:
 
 Scheduling: see docs/payment-automation.md for the cron definition
 (the parent creates it — this script never installs its own cron).
+
+Reliability (roadmap item 5, 1 Dec 2026):
+- Gmail CLI calls retry transient failures (rate limit / 429 /
+  connector errors / timeouts) with exponential backoff: 3 attempts,
+  sleeping 30s then 60s between attempts (90s of sleep per call).
+  The CLI timeout is 60s, so one call costs at most 3*60s + 90s =
+  270s wall; a full run makes at most 4 CLI calls (3 searches + 1
+  read), so the worst case is ~18 min — inside the 30-min cron
+  interval, so a bad run can never overlap the next one. Transient
+  failures normally return in seconds (no timeout), so a real
+  rate-limit retry costs ~90s, not minutes. After the retries are
+  exhausted the run FAILS LOUDLY (exit non-zero + ALERT line) — it
+  never returns an empty success.
+- The search window starts at the persisted `last_successful_run`
+  (state file), widening adaptively past the --since-days backstop
+  when the last success is older than that, so a Gmail outage longer
+  than the window cannot silently lose receipts. Lookback is capped
+  at 30 days (MAX_LOOKBACK_DAYS); hitting the cap is reported.
+  `last_successful_run` advances ONLY on a successful --post run
+  (Gmail search + read both succeeded and the posting phase
+  completed). A dry run never touches the state file, and a failed
+  run never advances it — so the next run re-searches from the last
+  time Gmail actually answered.
+- A failed Gmail run prints an ALERT line (stderr) naming the reason
+  and the uncovered window, and exits non-zero so cron failure
+  reporting fires. A successful run that finds nothing new stays
+  silent (exit 0, no ALERT). If any query fails, the whole run
+  fails — partial results are never posted as if complete.
 """
 import argparse
 import base64
@@ -54,6 +82,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import date, datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,53 +111,126 @@ QUERIES = [
                 "after:{after}"),
 ]
 
+# --- Gmail reliability (roadmap item 5) -------------------------------
+# Retry: 3 attempts, 30s then 60s backoff (90s sleep per call max).
+# CLI timeout 60s -> worst case per call 3*60 + 90 = 270s; a full run
+# makes <= 4 CLI calls, so worst ~18 min < the 30-min cron interval.
+MAX_GMAIL_ATTEMPTS = 3
+GMAIL_RETRY_DELAYS_SECONDS = (30, 60)
+GMAIL_CLI_TIMEOUT_SECONDS = 60
+# Never search further back than this, however old last_successful_run
+# is; hitting the cap is reported, never silent.
+MAX_LOOKBACK_DAYS = 30
 
-# ---------------------------------------------------------------- Gmail
+# Substrings (lower-cased) marking a Gmail failure as transient and
+# therefore worth retrying. A failure matching none of these is
+# treated as permanent (bad auth, bad query, ...) and fails at once.
+_TRANSIENT_MARKERS = (
+    "429", "rate limit", "rate_limit", "rate-limit", "rate-limited",
+    "connector_rate_limited", "too many requests", "temporarily",
+    "timeout", "timed out", "connection reset", "connection refused",
+    "connection error", "service unavailable", "try again",
+    "deadline exceeded", "unavailable", "502", "503", "504",
+)
 
-def run_gmail(args):
-    """Run hatch_gws_cli gmail <args>; return parsed JSON (or None)."""
+
+class GmailSyncError(Exception):
+    """A Gmail CLI call failed. `transient` says whether a retry
+    could help; callers treat ANY GmailSyncError as a failed run."""
+
+    def __init__(self, message, transient=False):
+        super().__init__(message)
+        self.message = message
+        self.transient = transient
+
+
+def _is_transient(text):
+    """True when failure text looks like a rate limit / outage /
+    timeout — the kind a retry can outlast."""
+    low = (text or "").lower()
+    return any(m in low for m in _TRANSIENT_MARKERS)
+
+
+def _run_gmail_once(args):
+    """One Gmail CLI invocation; returns parsed JSON or raises
+    GmailSyncError (transient=True when a retry could help)."""
     cmd = [GMAIL_CLI, "gmail"] + args
     try:
         out = subprocess.run(cmd, capture_output=True, text=True,
-                             timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        print("Gmail CLI failed: %s" % e, file=sys.stderr)
-        return None
+                             timeout=GMAIL_CLI_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as e:
+        raise GmailSyncError("Gmail CLI timed out after %ss: %s"
+                             % (GMAIL_CLI_TIMEOUT_SECONDS, e),
+                             transient=True)
+    except OSError as e:
+        raise GmailSyncError("Gmail CLI could not run: %s" % e,
+                             transient=True)
     if out.returncode != 0:
-        print("Gmail CLI error: %s" % out.stderr.strip()[:300],
-              file=sys.stderr)
-        return None
+        err = out.stderr.strip()[:300]
+        raise GmailSyncError("Gmail CLI error: %s" % err,
+                             transient=_is_transient(err))
     try:
         return json.loads(out.stdout)
     except json.JSONDecodeError:
-        print("Gmail CLI returned non-JSON output", file=sys.stderr)
-        return None
+        raise GmailSyncError(
+            "Gmail CLI returned non-JSON output: %s"
+            % out.stdout[:200], transient=True)
+
+
+def run_gmail(args, sleep=time.sleep):
+    """Run hatch_gws_cli gmail <args> with retry on transient
+    failures; return parsed JSON. Raises GmailSyncError when the
+    call fails permanently, or after MAX_GMAIL_ATTEMPTS transient
+    failures. NEVER returns None / an empty success for a failure —
+    callers treat a raise as a failed run (see main). `sleep` is
+    injectable so tests can assert the backoff without waiting."""
+    last_error = None
+    for attempt in range(1, MAX_GMAIL_ATTEMPTS + 1):
+        try:
+            return _run_gmail_once(args)
+        except GmailSyncError as e:
+            last_error = e
+            if not e.transient or attempt == MAX_GMAIL_ATTEMPTS:
+                raise
+            delay = GMAIL_RETRY_DELAYS_SECONDS[attempt - 1]
+            print("Gmail CLI transient failure (attempt %d/%d): %s — "
+                  "retrying in %ss"
+                  % (attempt, MAX_GMAIL_ATTEMPTS, e.message, delay),
+                  file=sys.stderr)
+            sleep(delay)
+    raise last_error  # pragma: no cover - loop always raises/returns
 
 
 def search_gmail(after, max_results):
-    """Run each query; return {gmail_id: triage-row} (deduped by id)."""
+    """Run each query; return {gmail_id: triage-row} (deduped by id).
+
+    Raises GmailSyncError if ANY query fails (after retries). A
+    partial result is never returned: a run that searched only some
+    queries must fail as a whole, not post as if it saw everything.
+    """
     found = {}
     for _name, template in QUERIES:
         data = run_gmail(["+triage", "--query",
                           template.format(after=after),
                           "--max", str(max_results), "--format", "json"])
-        if not data:
-            continue
         for msg in data.get("messages", []):
             found.setdefault(msg["id"], msg)
     return found
 
 
 def read_gmail(ids):
-    """Read full bodies for up to 20 ids in one call; return {id: msg}."""
+    """Read full bodies for up to 20 ids in one call; return {id: msg}.
+
+    Raises GmailSyncError on failure (after retries) — a run that
+    could not read the bodies it triaged must fail, not parse
+    triage rows as if they were complete.
+    """
     if not ids:
         return {}
     args = ["+read", "--headers", "--format", "json"]
     for mid in ids[:20]:
         args += ["--id", mid]
     data = run_gmail(args)
-    if not data:
-        return {}
     return {m["id"]: m for m in data.get("messages", [])}
 
 
@@ -252,8 +354,59 @@ class DashboardAPI:
 def load_state(path):
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    return {"processed_ids": [], "posted_keys": [], "last_run": None}
+            state = json.load(f)
+    else:
+        state = {"processed_ids": [], "posted_keys": [], "last_run": None}
+    # last_successful_run is the window anchor (item 5b). Older state
+    # files only have last_run — that was written after a successful
+    # --post run, so it means the same thing; adopt it, don't lose it.
+    state.setdefault("last_successful_run", state.get("last_run"))
+    state.setdefault("processed_ids", [])
+    return state
+
+
+def get_last_successful_run(state):
+    """datetime of the last successful run, or None. Prefers
+    last_successful_run; falls back to the legacy last_run key so
+    state files written before item 5 still anchor the window.
+    An unparseable value is ignored (falls back to --since-days)."""
+    raw = state.get("last_successful_run") or state.get("last_run")
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def search_window(state, since_days, today=None):
+    """Work out the Gmail `after:` date for this run.
+
+    Returns (after_str, window_start_date, capped): after_str is
+    "YYYY/MM/DD" for the Gmail query; window_start_date is the
+    calendar date it covers from; capped is True when the 30-day
+    lookback cap cut the window short.
+
+    The window NEVER shrinks past unsearched time: it starts at the
+    earlier of (last_successful_run's date, today - since_days) —
+    so an old last success widens the window adaptively, and a
+    recent one never narrows it below the --since-days backstop
+    (re-scanning a few already-processed days is cheap; dedupe by
+    state file + live DB makes it safe). The `after:` date is the
+    last-successful-run's own date, not the day after, so receipts
+    that arrived later on that same day are still caught.
+    """
+    today = today or date.today()
+    backstop = today - timedelta(days=since_days)
+    start = backstop
+    last_ok = get_last_successful_run(state)
+    if last_ok is not None and last_ok.date() < backstop:
+        start = last_ok.date()
+    capped = False
+    earliest = today - timedelta(days=MAX_LOOKBACK_DAYS)
+    if start < earliest:
+        start, capped = earliest, True
+    return start.strftime("%Y/%m/%d"), start, capped
 
 
 def save_state(path, state):
@@ -362,22 +515,57 @@ def main(argv=None):
                     help="state file (default scripts/.gmail_payment_sync_state.json)")
     args = ap.parse_args(argv)
 
-    after = (date.today() - timedelta(days=args.since_days)
-             ).strftime("%Y/%m/%d")
-    print("Gmail payment sync — since %s (%s)"
-          % (after, "POST" if args.post else "DRY RUN"))
-    triage = search_gmail(after, args.max)
-    print("triaged %d messages" % len(triage))
-    bodies = read_gmail(list(triage))
+    # Window anchor: last successful run, widening past the
+    # --since-days backstop when needed (item 5b). Loaded BEFORE
+    # searching, and only advanced after a successful --post run.
+    state = load_state(args.state)
+    last_ok = get_last_successful_run(state)
+    after, window_start, capped = search_window(state, args.since_days)
+    today = date.today()
+    print("Gmail payment sync — since %s (%s)%s"
+          % (after, "POST" if args.post else "DRY RUN",
+             " [last successful run: %s]"
+             % last_ok.isoformat(timespec="seconds") if last_ok
+             else " [no successful run recorded yet]"))
+    if capped:
+        print("WARNING: lookback capped at %d days — receipts before "
+              "%s were NOT searched and will not be revisited "
+              "automatically; widen the window manually if any are "
+              "missing." % (MAX_LOOKBACK_DAYS,
+                            window_start.strftime("%Y/%m/%d")),
+              file=sys.stderr)
+    try:
+        triage = search_gmail(after, args.max)
+        print("triaged %d messages" % len(triage))
+        bodies = read_gmail(list(triage))
+    except GmailSyncError as e:
+        # Fail loudly, never as a quiet empty run (item 5c). The
+        # number of missed receipts is unknowable — Gmail never
+        # answered — so report the uncovered window instead; the
+        # next run re-searches from last_successful_run, so nothing
+        # in that window is lost unless the 30-day cap was hit.
+        uncovered_days = (today - window_start).days
+        print("ALERT: Gmail sync FAILED — %s. Uncovered window: "
+              "%s to %s (%d day(s)); an unknown number of receipts "
+              "in that window were NOT searched. last_successful_run "
+              "is still %s, so the next run will re-search from "
+              "there."
+              % (e.message, after, today.strftime("%Y/%m/%d"),
+                 uncovered_days,
+                 last_ok.isoformat(timespec="seconds")
+                 if last_ok else "unset"),
+              file=sys.stderr)
+        return 1
     candidates, unparsed = parse_candidates(triage, bodies)
     print("parsed %d payment candidates, %d unparsed"
           % (len(candidates), len(unparsed)))
 
-    # Existing transactions for the months the window touches, for
+    # Existing transactions for the months the ACTUAL window touches
+    # (not just --since-days — the window may have widened), for
     # the live dedupe check.
-    months = sorted({(date.today() - timedelta(days=d)
+    months = sorted({(window_start + timedelta(days=d)
                       ).strftime("%Y-%m")
-                     for d in range(0, args.since_days + 1)})
+                     for d in range(0, (today - window_start).days + 1)})
     api = DashboardAPI(via_ssh=not args.direct)
     existing = []
     try:
@@ -393,7 +581,6 @@ def main(argv=None):
                       "amount": t.get("amount"),
                       "tx_date": t.get("tx_date")} for t in existing]
 
-    state = load_state(args.state)
     actions = decide_actions(candidates, existing_norm, state)
 
     # No spending without an account: hold unresolvable money-out
@@ -449,7 +636,13 @@ def main(argv=None):
     for p in (candidates):
         if p["source_id"] not in state.setdefault("processed_ids", []):
             state["processed_ids"].append(p["source_id"])
-    state["last_run"] = datetime.now().isoformat(timespec="seconds")
+    # Gmail search + read both succeeded and the posting phase
+    # completed: this run counts as successful, so advance the
+    # window anchor. last_run is kept alongside for back-compat
+    # with state files / readers that only know that key.
+    now = datetime.now().isoformat(timespec="seconds")
+    state["last_successful_run"] = now
+    state["last_run"] = now
     save_state(args.state, state)
     print("Posted %d transaction(s); state saved to %s"
           % (posted, args.state))

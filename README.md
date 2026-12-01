@@ -432,7 +432,7 @@ The app is a package, not a monolith, so a change touches one small file:
 |---|---|---|
 | `DASHBOARD_API_KEY` | yes | Key for all `/api/*` calls (`X-Api-Key` header) |
 | `DASHBOARD_PASSWORD` | yes | Password for the web UI login page |
-| `DASHBOARD_SECRET_KEY` | recommended | Flask session secret (random per start if unset — logins reset on restart) |
+| `DASHBOARD_SECRET_KEY` | **required** | Flask session secret — the app refuses to start without it (it used to fall back to a random per-start secret, silently resetting every login on restart) |
 | `DASHBOARD_DB` | no | SQLite path (default `/data/dashboard.db` in Docker, `./data/dashboard.db` locally) |
 | `PORT` | no | Listen port (default `8080`) |
 
@@ -440,9 +440,24 @@ Generate values with: `openssl rand -hex 32`
 
 ## Deploy on the VPS
 
+Use the deploy script — it backs up the live DB first (SQLite
+`.backup` API, so the copy is consistent), then pulls, rebuilds
+**before** migrating (the migration code is baked into the image),
+migrates, and smoke-tests (`/login` 200, `/api/summary` 200,
+`PRAGMA user_version`). On any failure it rolls back to the backup
+plus the previous git commit and re-runs the smoke test.
+
 ```bash
 # on the VPS, in ~/stacks/dashboard/
-git pull                # or copy this repo's files there
+./scripts/deploy.sh [label]   # label defaults to "deploy"; the backup
+                              # is /data/dashboard.db.bak-<date>-<label>
+```
+
+The manual steps below are what the script does; prefer the script.
+First-time setup only:
+
+```bash
+# on the VPS, in ~/stacks/dashboard/
 cp .env.example .env    # first time only, then edit .env with real values
 docker compose up -d --build
 ```
@@ -450,6 +465,26 @@ docker compose up -d --build
 The app is reachable **only over Tailscale**: http://100.86.98.93:8080
 (plain HTTP over the private tailnet; the port is bound to the Tailscale
 IP, never to the public interface). Sign in with `DASHBOARD_PASSWORD`.
+
+### Auth hardening (first tier)
+
+- Session cookies are `HttpOnly`, `SameSite=Lax`; `Secure` stays off
+  because the dashboard is plain HTTP over the Tailscale tailnet only
+  — `Secure` would stop the cookie being sent at all. TLS on the
+  tailnet is the future fix for sniffing.
+- `DASHBOARD_SECRET_KEY` is required at startup (see the env table).
+- Login is rate-limited: 5 failed attempts per IP per 15 minutes,
+  then 429; the window always expires, so nobody is locked out for good.
+- Every web form carries a per-session CSRF token, checked on
+  browser POSTs to web routes. The JSON API (`X-Api-Key`) is not in
+  scope for CSRF. Non-browser clients (no `Origin`/`Referer` header,
+  e.g. curl and the older test suites) are allowed through token-less;
+  strict token-always enforcement is the follow-up once those suites
+  fetch the token from a rendered form.
+- SQLite connections set `busy_timeout=30000` (30 s) and Waitress
+  runs with an explicit `threads=8` — enough for one user plus FRIDAY
+  and the sync scripts; SQLite serialises writers, so more threads
+  would only queue on the DB lock.
 
 ### Seed the calorie log (one-off)
 
@@ -504,7 +539,7 @@ Re-running it after a successful migration prints "Already at v2".
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt
 export DASHBOARD_DB=$PWD/data/dashboard.db
-export DASHBOARD_API_KEY=dev-api-key-change-me DASHBOARD_PASSWORD=dev-password-change-me
+export DASHBOARD_API_KEY=dev-api-key-change-me DASHBOARD_PASSWORD=dev-password-change-me DASHBOARD_SECRET_KEY=dev-secret-change-me
 python seed.py /path/to/calories-log.xlsx   # optional, seeds the 3 entries
 python app.py                               # http://127.0.0.1:8080
 ```

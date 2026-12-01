@@ -7,6 +7,7 @@
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
     </div>
     <form method="post" action="/budgets/{{ b['id'] }}" class="entry-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-grid">
         <div class="field"><label for="bd-target-{{ b['id'] }}">Daily target (£)</label>
           <input id="bd-target-{{ b['id'] }}" name="daily_target" type="number" step="any" min="0"

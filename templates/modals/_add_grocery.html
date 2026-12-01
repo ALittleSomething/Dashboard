@@ -6,6 +6,7 @@
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
     </div>
     <form method="post" action="/groceries/add" class="entry-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-grid">
         <div class="field"><label for="g-name">Item *</label>
           <input id="g-name" name="name" type="text" placeholder="e.g. Chicken breasts" required></div>
@@ -19,6 +20,8 @@
           <input id="g-price" name="price" type="number" step="any" min="0" placeholder="—"></div>
         <div class="field"><label for="g-expiry">Expiry date</label>
           <input id="g-expiry" name="expiry_date" type="date"></div>
+        <div class="field"><label for="g-pack">Pack date</label>
+          <input id="g-pack" name="pack_date" type="date"></div>
         <div class="field"><label for="g-storage">Storage</label>
           <select id="g-storage" name="storage">
             <option value="">—</option>

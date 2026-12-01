@@ -27,6 +27,10 @@ def connect_db(path):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    # 30 s lock wait: several writers share this one file (Waitress
+    # threads, FRIDAY's heartbeat/queue/tasks, the Gmail sync), and
+    # sqlite3's 5 s default surfaces as a 500 under contention.
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 

@@ -1,0 +1,137 @@
+{% from '_icons.html' import icon %}
+{# Agents hub — live region (roadmap item 6, HTMX proof surface).
+   Rendered two ways from this ONE partial, never duplicated:
+   - included by tabs/_agents.html for the first page load, and
+   - returned by GET /hub-fragment for the HTMX poll below.
+   The wrapper polls itself every 10s (hx-swap="outerHTML" replaces the
+   wrapper with the fresh fragment, which carries the same hx-*
+   attributes, so polling continues). The Ask FRIDAY card is NOT in
+   here — it lives in _agents.html and must never be re-rendered by a
+   poll, or text typed into it would be wiped every 10 seconds. #}
+<div id="hub-live" class="min-w-0 antialiased" hx-get="/hub-fragment" hx-trigger="every 10s" hx-swap="outerHTML">
+  <span class="htmx-indicator hint" aria-hidden="true">Updating…</span>
+
+    {% if agents %}
+    <div class="agent-grid" id="hub-agents">
+      {% for a in agents %}
+      {% set st = a['status'] %}
+      {% if st == 'online' %}{% set pill = 'b-green' %}{% set label = 'Online' %}
+      {% elif st == 'working' %}{% set pill = 'b-green' %}{% set label = 'Working' %}
+      {% elif st == 'standby' %}{% set pill = 'b-accent' %}{% set label = 'Standby' %}
+      {% elif st == 'warning' %}{% set pill = 'b-amber' %}{% set label = 'Warning' %}
+      {% else %}{% set pill = 'b-neutral' %}{% set label = 'Off' %}{% endif %}
+      <div class="card hoverable agent-card {{ 'off' if st == 'off' else '' }}" data-agent="{{ a['name'] }}">
+        <div class="agent-top">
+          <div class="ic-chip {{ 'green' if st in ('online', 'working') else 'amber' if st == 'warning' else '' }}">{{ icon(agent_icons.get(a['name'], 'bot'), 19) }}</div>
+          <span class="badge {{ pill }}" data-pill><span class="status-dot {{ 'on' if st in ('online', 'working') else 'warn' if st == 'warning' else 'off' }}"></span>{{ label }}</span>
+        </div>
+        <div class="agent-name">{{ a['name'] }}</div>
+        <div class="agent-role">{{ a['role'] }}</div>
+        <div class="agent-task" data-task>{{ a['current_task'] or '—' }}{% if st == 'working' %}<span class="thinking-dots"><span></span><span></span><span></span></span>{% endif %}</div>
+        <div class="agent-connectors">
+          {% for c in agent_connectors.get(a['name'], []) %}
+          <span class="conn-chip">{{ c }}</span>
+          {% else %}
+          <span class="conn-chip muted">—</span>
+          {% endfor %}
+        </div>
+        <div class="agent-meta">
+          <span>{{ icon('server', 13) }} {{ a['host'] or '—' }}</span>
+          <span data-lastseen>{{ icon('clock', 13) }} Last seen {{ a['last_seen'] or 'never' }}</span>
+        </div>
+        {% if a['last_action'] %}<div class="agent-meta"><span>Last action: {{ a['last_action'] }}</span></div>{% endif %}
+        {% if st == 'off' %}<div class="agent-off-note">Still off — not built yet.</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty">{{ icon('bot', 26) }}{{ copy.agents_empty }}</p>
+    {% endif %}
+
+    <div class="sec-head"><h2>{{ icon('activity', 17) }} FRIDAY health</h2><span class="hint">{{ copy.health_hint }}</span></div>
+    <div class="gauge-grid" id="hub-gauges">
+      <div class="card gauge-card" data-gauge="checks">
+        <div class="gauge-num num">{{ agent_stats['checks'] }}</div>
+        <div class="gauge-label">Checks run</div>
+        <div class="gauge-bar"><span style="width: {{ [agent_stats['checks'] * 5, 100] | min }}%"></span></div>
+      </div>
+      <div class="card gauge-card" data-gauge="restarts">
+        <div class="gauge-num num">{{ agent_stats['restarts'] }}</div>
+        <div class="gauge-label">Restarts performed</div>
+        <div class="gauge-bar"><span style="width: {{ [agent_stats['restarts'] * 20, 100] | min }}%"></span></div>
+      </div>
+      <div class="card gauge-card" data-gauge="queue_done">
+        <div class="gauge-num num">{{ agent_stats['queue_done'] }}</div>
+        <div class="gauge-label">Queue items processed</div>
+        <div class="gauge-bar"><span style="width: {{ [agent_stats['queue_done'] * 5, 100] | min }}%"></span></div>
+      </div>
+      <div class="card gauge-card" data-gauge="warnings">
+        <div class="gauge-num num">{{ agent_stats['warnings'] }}</div>
+        <div class="gauge-label">Warnings</div>
+        <div class="gauge-bar warn"><span style="width: {{ [agent_stats['warnings'] * 20, 100] | min }}%"></span></div>
+      </div>
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('nodes', 17) }} Who's talking to who</h2><span class="hint">{{ copy.graph_hint }}</span></div>
+    <div class="card hub-graph-card">
+      <svg id="hub-graph" viewBox="0 0 760 260" role="img" aria-label="Agent network graph">
+        {% for e in agent_edges %}
+        {% set p1 = agent_positions[e[0]] %}{% set p2 = agent_positions[e[1]] %}
+        {% set mx = (p1[0] + p2[0]) / 2 - (p2[1] - p1[1]) * 0.18 %}
+        {% set my = (p1[1] + p2[1]) / 2 + (p2[0] - p1[0]) * 0.18 %}
+        {% set pair = [e[0], e[1]] | sort %}
+        <path class="hub-edge" data-edge="{{ pair[0] }}|{{ pair[1] }}" d="M {{ p1[0] }} {{ p1[1] }} Q {{ mx | round(1) }} {{ my | round(1) }} {{ p2[0] }} {{ p2[1] }}"/>
+        {% endfor %}
+        {% for a in agents %}
+        {% if a['name'] in agent_positions %}
+        {% set pos = agent_positions[a['name']] %}
+        {% set st = a['status'] %}
+        <g class="hub-node" data-agent="{{ a['name'] }}" transform="translate({{ pos[0] }}, {{ pos[1] }})">
+          <circle r="24" class="hub-node-dot {{ 'on' if st in ('online', 'working') else 'warn' if st == 'warning' else 'off' }}"/>
+          <text y="6" class="hub-node-initial">{{ a['name'][0] }}</text>
+          <text y="42" class="hub-node-label">{{ a['name'] }}</text>
+        </g>
+        {% endif %}
+        {% endfor %}
+      </svg>
+    </div>
+
+    <div class="hub-cols">
+      <div>
+        <div class="sec-head"><h2>{{ icon('message', 17) }} Conversation</h2><span class="hint">{{ copy.conversation_hint }}</span></div>
+        <div class="card">
+          <div id="hub-messages" class="msg-list scroll-list scroll-med">
+          {% if agent_messages %}
+            {% for m in agent_messages %}
+            <div class="msg-row" data-id="{{ m['id'] }}">
+              <span class="msg-from">{{ m['from_agent'] }}</span><span class="msg-arrow">→</span><span class="msg-to">{{ m['to_agent'] }}</span>
+              <span class="msg-text">{{ m['message'] }}</span>
+              <span class="msg-time">{{ m['created_at'] }}</span>
+            </div>
+            {% endfor %}
+          {% else %}
+            <p class="empty" style="border:0; padding: 6px 0;">{{ copy.messages_empty }}</p>
+          {% endif %}
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="sec-head"><h2>{{ icon('bulb', 17) }} FRIDAY's thoughts</h2><span class="hint">Why she did it, what she did, what happened</span></div>
+        <div class="card">
+          <div id="hub-thoughts" class="thought-list scroll-list scroll-med">
+          {% if agent_events %}
+            {% for ev in agent_events %}
+            <div class="thought-card">
+              <div class="thought-head"><span class="badge {{ 'b-red' if ev['level'] == 'alert' else 'b-amber' if ev['level'] == 'warn' else 'b-accent' }}">{{ ev['level'] }}</span><span class="thought-title">{{ ev['event'] }}</span><span class="thought-time">{{ ev['created_at'] }}</span></div>
+              {% if ev.get('reason') %}<div class="thought-line"><span class="thought-k">Why</span>{{ ev['reason'] }}</div>{% endif %}
+              {% if ev.get('detail') %}<div class="thought-line"><span class="thought-k">What happened</span>{{ ev['detail'] }}</div>{% endif %}
+            </div>
+            {% endfor %}
+          {% else %}
+            <p class="empty" style="border:0; padding: 6px 0;">{{ icon('check', 24) }}{{ copy.thoughts_empty }}</p>
+          {% endif %}
+          </div>
+        </div>
+      </div>
+    </div>
+</div>

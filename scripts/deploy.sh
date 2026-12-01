@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Deploy the dashboard on the VPS — backup -> pull -> build -> migrate
+# -> smoke-test, with automatic rollback on ANY failure.
+#
+# RUNS ON THE VPS ONLY, from ~/stacks/dashboard/ (the git checkout
+# there). Do NOT run this from a laptop / this VM: it talks to the
+# live container and the live database.
+#
+#   cd ~/stacks/dashboard && ./scripts/deploy.sh [label]
+#
+# The optional label (default: deploy) is part of the backup name.
+# Nothing destructive happens before the backup step succeeds: the
+# script exits immediately if the backup cannot be made, and every
+# later step rolls back to the backup + the previous git commit.
+#
+# Requirements on the host: git, docker compose, curl, and a .env
+# with DASHBOARD_API_KEY (used only for the /api/summary smoke check).
+# The container needs no sqlite3 CLI: the backup uses Python's
+# sqlite3 .backup API inside the container, so the copy is a
+# consistent snapshot even while the app is running (a plain file
+# copy of dashboard.db could miss writes still in the -wal file).
+set -euo pipefail
+
+LABEL="${1:-deploy}"
+# The repo root is the parent of this script's directory.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+COMPOSE="docker compose"
+CONTAINER="dashboard"
+DB_CONTAINER_PATH="/data/dashboard.db"
+BACKUP="/data/dashboard.db.bak-$(date +%Y%m%d-%H%M%S)-${LABEL}"
+HOST="100.86.98.93"
+PORT="${PORT:-8080}"
+BASE_URL="http://${HOST}:${PORT}"
+
+PREV_COMMIT=""
+BACKUP_OK=0
+
+step() { echo "== $* =="; }
+
+smoke_test() {
+    # Login page must answer 200, the API summary must answer 200
+    # with the key, and the DB must report the migrated version.
+    local login_code api_code version
+    login_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+        "${BASE_URL}/login")"
+    [ "$login_code" = "200" ] \
+        || { echo "smoke: /login returned ${login_code}, want 200"; return 1; }
+    api_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+        -H "X-Api-Key: ${DASHBOARD_API_KEY}" "${BASE_URL}/api/summary")"
+    [ "$api_code" = "200" ] \
+        || { echo "smoke: /api/summary returned ${api_code}, want 200"; return 1; }
+    version="$(${COMPOSE} exec -T "${CONTAINER}" python -c \
+        "import sqlite3; print(sqlite3.connect('${DB_CONTAINER_PATH}').execute('PRAGMA user_version').fetchone()[0])")"
+    echo "smoke: user_version=${version}"
+    [ -n "$version" ] && [ "$version" -gt 0 ] \
+        || { echo "smoke: bad user_version '${version}'"; return 1; }
+}
+
+rollback() {
+    trap - EXIT
+    echo "!! deploy failed — rolling back to ${PREV_COMMIT} + ${BACKUP}"
+    if [ -n "$PREV_COMMIT" ]; then
+        git checkout "$PREV_COMMIT" --quiet \
+            || echo "!! rollback: git checkout ${PREV_COMMIT} failed"
+    fi
+    ${COMPOSE} up -d --build || echo "!! rollback: rebuild failed"
+    if [ "$BACKUP_OK" = "1" ]; then
+        # Restore with the .backup API (backup -> live DB), not a raw
+        # file copy: it takes the write lock, so no app write can
+        # land half-restored, and it works while the app is running.
+        ${COMPOSE} exec -T "${CONTAINER}" python -c \
+            "import sqlite3; sqlite3.connect('${BACKUP}').backup(sqlite3.connect('${DB_CONTAINER_PATH}'))" \
+            || echo "!! rollback: DB restore failed — restore ${BACKUP} by hand"
+    fi
+    if smoke_test; then
+        echo "rollback: smoke test passed on the previous version"
+    else
+        echo "!! rollback: smoke test STILL failing — manual recovery needed"
+        echo "   backup is at ${BACKUP} (inside the dashboard data volume)"
+    fi
+}
+
+# Roll back on any failure after this point. The trap is armed only
+# once the backup exists (BACKUP_OK=1) or a commit is recorded, so a
+# failure during the backup itself just exits — nothing has changed.
+trap 'rc=$?; trap - EXIT; if [ $rc -ne 0 ] && { [ "$BACKUP_OK" = "1" ] || [ -n "$PREV_COMMIT" ]; }; then rollback; fi; exit $rc' EXIT
+
+# --- 0. Preconditions (read-only, before anything changes) ---------
+step "preconditions"
+command -v git >/dev/null || { echo "git not found"; exit 1; }
+command -v curl >/dev/null || { echo "curl not found"; exit 1; }
+[ -f .env ] || { echo ".env not found in ${REPO_ROOT}"; exit 1; }
+# shellcheck disable=SC1091
+set -a; . ./.env; set +a
+[ -n "${DASHBOARD_API_KEY:-}" ] \
+    || { echo "DASHBOARD_API_KEY is not set in .env"; exit 1; }
+git rev-parse --is-inside-work-tree >/dev/null \
+    || { echo "not a git checkout: ${REPO_ROOT}"; exit 1; }
+PREV_COMMIT="$(git rev-parse HEAD)"
+echo "current commit: ${PREV_COMMIT}"
+
+# --- 1. Backup (must succeed before anything destructive) ----------
+step "backup live DB -> ${BACKUP}"
+${COMPOSE} exec -T "${CONTAINER}" python -c \
+    "import sqlite3; sqlite3.connect('${DB_CONTAINER_PATH}').backup(sqlite3.connect('${BACKUP}'))"
+BACKUP_OK=1
+echo "backup done: ${BACKUP}"
+
+# --- 2. Pull --------------------------------------------------------
+step "git pull"
+git pull --ff-only
+
+# --- 3. Rebuild BEFORE migrating ------------------------------------
+# The migration code is baked into the image, so the new image must
+# exist before migrations run against the live DB.
+step "rebuild + restart (docker compose up -d --build)"
+${COMPOSE} up -d --build
+
+# --- 4. Migrate -----------------------------------------------------
+step "migrate"
+${COMPOSE} exec -T "${CONTAINER}" python migrations/migrate.py
+
+# --- 5. Smoke-test --------------------------------------------------
+step "smoke test"
+smoke_test
+
+trap - EXIT
+step "deploy OK: $(git rev-parse --short HEAD), backup ${BACKUP}"

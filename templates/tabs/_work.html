@@ -112,6 +112,7 @@
         <td style="white-space:nowrap">
           <a class="btn sm" href="/work-days/{{ d['id'] }}/edit">{{ icon('edit', 13) }} Edit</a>
           <form method="post" action="/work-days/{{ d['id'] }}/delete" style="display:inline" onsubmit="return confirm('Delete this work day?')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
           </form>
         </td>
@@ -140,6 +141,7 @@
         <td style="white-space:nowrap">
           <a class="btn sm" href="/payslips/{{ p['id'] }}/edit">{{ icon('edit', 13) }} Edit</a>
           <form method="post" action="/payslips/{{ p['id'] }}/delete" style="display:inline" onsubmit="return confirm('Delete this payslip?')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
           </form>
         </td>

@@ -94,7 +94,10 @@ Env:
   FRIDAY_DATA_DIR      default /data (dashboard data volume, read-only)
                        — FRIDAY reads upload photos from here
   OLLAMA_URL           default http://ollama:11434 (ai-core network)
-  FRIDAY_VISION_MODEL  default llava
+  FRIDAY_VISION_MODEL  default llava:latest (pinned in
+                       agents/friday/docker-compose.yml — the bare
+                       "llava" fallback in the code below is only for
+                       local runs without the compose env)
   FRIDAY_SSH           1 = use SSH (default), 0 = disable host access
   FRIDAY_SSH_KEY       default /keys/friday_key (read-only mount)
   FRIDAY_SSH_HOST      default friday@100.86.98.93
@@ -123,7 +126,7 @@ import sys
 import threading
 import time
 import urllib3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -137,6 +140,16 @@ TASK_SECONDS = int(os.environ.get("FRIDAY_TASK_SECONDS", "60"))
 QUEUE_ENABLED = os.environ.get("FRIDAY_QUEUE_ENABLED", "1") not in ("", "0", "false", "False")
 DATA_DIR = os.environ.get("FRIDAY_DATA_DIR", "/data")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434").rstrip("/")
+# The vision model tag is pinned to llava:latest in
+# agents/friday/docker-compose.yml (FRIDAY_VISION_MODEL). The bare
+# "llava" below is only the fallback for local runs without the
+# compose env (e.g. the test suites). No versioned tag beyond
+# :latest is recorded anywhere in the repo (docs, README and the
+# test stub all say just "llava" / "llava:latest", and the model was
+# pulled as `ollama pull llava`, 4.7 GB) — so :latest is the only
+# evidenced tag; do NOT "pin" this to llava:13b or llava:7b on a
+# guess. To pin a digest, run `ollama show llava:latest` on the VPS
+# at deploy time and record the digest here.
 VISION_MODEL = os.environ.get("FRIDAY_VISION_MODEL", "llava")
 DRY_RUN = os.environ.get("FRIDAY_DRY_RUN", "") not in ("", "0", "false", "False")
 SSH_ENABLED = os.environ.get("FRIDAY_SSH", "1") not in ("", "0", "false", "False")
@@ -206,22 +219,27 @@ Rules:
 - If you cannot identify anything, return confidence 0 and an empty items list."""
 
 # Account labels a receipt can name -> the dashboard account the money
-# actually leaves. LOCAL COPY of the map in scripts/payment_parsers.py
-# (ACCOUNT_ALIASES): FRIDAY's Docker build context is agents/friday/
-# only, so it cannot import scripts/ — keep the two in sync by hand
-# (same keys, same values). Only unambiguous mappings live here:
-# Revolut / Zilch money ultimately leaves Revolut Main (Zilch charges
-# PayPal+, which he tops up from Main). Anything ambiguous — Uber
-# Money, Curve, Aqua — stays unresolved and is held for review
-# rather than guessed.
-ACCOUNT_ALIASES = {
-    "revolut": "Revolut Main",
-    "revolut metal": "Revolut Main",
-    "zilch": "Revolut Main",
-    "hsbc": "HSBC Advance",
-    "monzo": "Monzo",
-    "paypal": "PayPal",
-}
+# actually leaves. THE shared home is scripts/payment_parsers.py
+# (ACCOUNT_ALIASES): the Dockerfile copies that module into the FRIDAY
+# image at build time, so this import is the single source — the Gmail
+# sync and FRIDAY can never drift apart. The fallback below is ONLY
+# for running friday.py outside its image (local dev / the test
+# suites, where scripts/ is not on sys.path); it must stay identical
+# to the shared map. Only unambiguous mappings live here: Revolut /
+# Zilch money ultimately leaves Revolut Main (Zilch charges PayPal+,
+# which he tops up from Main). Anything ambiguous — Uber Money, Curve,
+# Aqua — stays unresolved and is held for review rather than guessed.
+try:
+    from payment_parsers import ACCOUNT_ALIASES
+except ImportError:  # noqa: BLE001 — outside the image, see above
+    ACCOUNT_ALIASES = {
+        "revolut": "Revolut Main",
+        "revolut metal": "Revolut Main",
+        "zilch": "Revolut Main",
+        "hsbc": "HSBC Advance",
+        "monzo": "Monzo",
+        "paypal": "PayPal",
+    }
 
 
 def _resolve_account_id(result, accounts):
@@ -376,6 +394,22 @@ class DashboardAPI:
         return self.call("POST", f"/api/queue/{item_id}/resolve",
                          {"status": status, "result_summary": summary})
 
+    def queue_requeue(self, item_id):
+        """Re-queue a stuck item: processing -> pending (dashboard
+        endpoint POST /api/queue/<id>/requeue — NOT YET IMPLEMENTED
+        dashboard-side, see sweep_stuck_queue). Returns the parsed
+        row, or None when the endpoint is missing / the call fails
+        (the API client returns None for any non-200, never raises).
+        """
+        return self.call("POST", f"/api/queue/{item_id}/requeue", {})
+
+    def transfers(self):
+        """All transfers (GET /api/transfers), or [] on failure —
+        used only to seed the last-rolled date after a restart (see
+        _seed_last_rollover_date)."""
+        rows = self.call("GET", "/api/transfers")
+        return rows if isinstance(rows, list) else []
+
     # Queue results are written ONLY through these API calls — FRIDAY
     # never writes the dashboard DB directly.
     def add_calories(self, entry):
@@ -485,7 +519,8 @@ def cert_days_left_python(domain):
         with ctx.wrap_socket(sock, server_hostname=domain) as ssock:
             cert = ssock.getpeercert()
     expiry = datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z")
-    return (expiry - datetime.utcnow()).days
+    expiry = expiry.replace(tzinfo=timezone.utc)
+    return (expiry - datetime.now(timezone.utc)).days
 
 
 def cert_days_left_openssl_output(stdout):
@@ -494,7 +529,8 @@ def cert_days_left_openssl_output(stdout):
     if not m:
         raise ValueError("no notAfter line in openssl output")
     expiry = datetime.strptime(m.group(1).strip(), "%b %d %H:%M:%S %Y %Z")
-    return (expiry - datetime.utcnow()).days
+    expiry = expiry.replace(tzinfo=timezone.utc)
+    return (expiry - datetime.now(timezone.utc)).days
 
 
 def parse_df(stdout):
@@ -559,21 +595,139 @@ CAPABILITY_LIST = (
 )
 
 
-def should_rollover(now, last_rollover_date):
-    """Pure decision: should FRIDAY roll yesterday's budgets now?
+def missed_rollover_days(now, last_rollover_date):
+    """Pure computation: every day that still needs rolling, oldest first.
 
-    `now` is a datetime, `last_rollover_date` is the day string she
-    last rolled for (or None when she has never rolled). Rolls once
-    per day, for the day that just ended — i.e. whenever the day she
-    last rolled for is not yesterday. Returns the day string to roll,
-    or None when yesterday is already done. A restart is safe: the
-    endpoint is idempotent, so a duplicate call for the same day
-    moves nothing twice.
+    `now` is a datetime (or date); `last_rollover_date` is the day
+    string FRIDAY last rolled for, or None when she has never rolled
+    (e.g. just restarted with no history to seed from). A day needs
+    rolling once it has ended, i.e. up to yesterday — never today.
+
+    - last rolled == yesterday (or today / in the future) -> [].
+    - last rolled 3 days ago -> the 3 days since, ending yesterday.
+    - last rolled is None -> [yesterday] only. With no history she
+      cannot know how far back the gap goes, and backfilling unbounded
+      history would be a guess; the transfers API seed (see
+      _seed_last_rollover_date) supplies the history when it can.
+    Returns a list of "YYYY-MM-DD" strings, oldest first. Never
+    raises on a malformed last_rollover_date — that is treated as
+    "never rolled".
     """
-    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-    if last_rollover_date == yesterday:
+    today = now.date() if isinstance(now, datetime) else now
+    yesterday = today - timedelta(days=1)
+    if not last_rollover_date:
+        return [yesterday.strftime("%Y-%m-%d")]
+    try:
+        last = datetime.strptime(str(last_rollover_date)[:10],
+                                 "%Y-%m-%d").date()
+    except ValueError:
+        return [yesterday.strftime("%Y-%m-%d")]
+    if last >= yesterday:
+        return []
+    days = []
+    day = last + timedelta(days=1)
+    while day <= yesterday:
+        days.append(day.strftime("%Y-%m-%d"))
+        day += timedelta(days=1)
+    return days
+
+
+def last_rolled_date_from_transfers(transfers):
+    """Pure helper: the latest day a rollover transfer was made for.
+
+    Rollover transfers are dated the day they roll, with note
+    "Rollover: <budget name>" (dashboard/services/finance.py:
+    rollover_day). Returns that latest "YYYY-MM-DD", or None when no
+    rollover transfer exists / nothing parses. Used to seed
+    _last_rollover_date after a restart, so a multi-day outage is
+    caught up even though the in-memory guard was reset.
+    """
+    latest = None
+    for row in transfers or []:
+        if not isinstance(row, dict):
+            continue
+        note = str(row.get("note") or "")
+        if not note.startswith("Rollover:"):
+            continue
+        day = str(row.get("transfer_date") or "")[:10]
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            continue
+        if latest is None or day > latest:
+            latest = day
+    return latest
+
+
+def should_rollover(now, last_rollover_date):
+    """Pure decision: the next day to roll, or None when nothing is due.
+
+    Kept for compatibility — it is missed_rollover_days() truncated
+    to the first (oldest) unrolled day. check_rollover() rolls the
+    whole list, not just this one, so a multi-day outage is caught up
+    day by day instead of losing every day but the last.
+    """
+    days = missed_rollover_days(now, last_rollover_date)
+    return days[0] if days else None
+
+
+# Upload-queue items stuck in `processing` are re-queued after this
+# long without being resolved (a normal vision run takes minutes at
+# most, so 30 min means FRIDAY died between claim and resolve).
+STUCK_QUEUE_MINUTES = 30
+
+
+def _parse_claimed_at(value):
+    """A claimed_at timestamp as a naive datetime, or None.
+
+    claimed_at is written by SQLite as "YYYY-MM-DD HH:MM:SS"
+    (datetime('now')); ISO "T" separators and fractional seconds
+    are tolerated too. Anything else -> None (the item is then
+    never treated as stuck — safer than re-queueing on a guess).
+    """
+    if not value:
         return None
-    return yesterday
+    text = str(value).strip()
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
+                "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def find_stuck_queue_items(items, now, stale_minutes=STUCK_QUEUE_MINUTES):
+    """Pure computation: which queue rows are stuck in `processing`.
+
+    `items` are queue dicts as returned by GET /api/queue (which
+    carries claimed_at once migration 010 adds the column). A row is
+    stuck only when ALL of these hold: status is exactly
+    "processing", claimed_at parses, and it was claimed more than
+    `stale_minutes` ago. Everything else — pending / done /
+    needs_review / failed, a recent claim, a missing or unparseable
+    claimed_at — is left alone. Returns the stuck rows, oldest
+    claim first. Never raises.
+    """
+    now = now if isinstance(now, datetime) else datetime.combine(now, datetime.min.time())
+    cutoff = now - timedelta(minutes=stale_minutes)
+    stuck = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("status") or "") != "processing":
+            continue
+        claimed = _parse_claimed_at(item.get("claimed_at"))
+        if claimed is None or claimed >= cutoff:
+            continue
+        stuck.append(item)
+    stuck.sort(key=lambda it: _parse_claimed_at(it.get("claimed_at"))
+               or datetime.min)
+    return stuck
 
 
 def parse_task_request(request):
@@ -1831,6 +1985,14 @@ class Friday:
         item = items[0]
         item_id = item["id"]
         try:
+            # NOTE on claimed_at: the claim endpoint (dashboard
+            # routes/api.py: api_queue_claim) reads only `agent` from
+            # the body and does not accept or store a claimed_at, so
+            # there is nothing FRIDAY can pass here to stamp it — the
+            # dashboard side must set claimed_at = now in the claim
+            # UPDATE itself once migration 010 adds the column. The
+            # sweeper (sweep_stuck_queue) reads claimed_at back via
+            # GET /api/queue, so it works as soon as that lands.
             claimed = self.api.queue_claim(item_id, NAME)
         except Exception as e:  # noqa: BLE001
             print(f"[{NAME}] queue claim failed: {e}", file=sys.stderr)
@@ -1892,6 +2054,89 @@ class Friday:
 
     # -- full check --------------------------------------------------
 
+    # -- stuck upload-queue sweeper ------------------------------
+
+    def sweep_stuck_queue(self, now=None):
+        """Re-queue upload items stuck in `processing` for too long.
+
+        Runs on the 5-min check cycle (no new threads). If FRIDAY is
+        killed between claim and resolve (container restart, OOM, a
+        crash after the 300 s vision timeout), the item would sit in
+        `processing` forever — nothing else ever looks at it. This
+        finds such rows (claimed_at older than STUCK_QUEUE_MINUTES,
+        via find_stuck_queue_items) and re-queues each one
+        (processing -> pending, clearing processed_by) so it gets
+        processed again. Only `processing` rows with a stale
+        claimed_at are ever touched; done / needs_review / failed /
+        pending rows and freshly claimed rows are left alone, and a
+        row with no usable claimed_at is never re-queued on a guess.
+
+        DASHBOARD-SIDE GAP (not yet implemented — see the report):
+        the re-queue needs POST /api/queue/<id>/requeue and the claim
+        endpoint needs to stamp claimed_at when it claims (migration
+        010 adds the column; the claim handler currently reads only
+        `agent` and ignores any claimed_at FRIDAY passes, so FRIDAY
+        cannot stamp it from here). Until those land, queue_requeue()
+        returns None (404) and this logs one warn event + a
+        once-per-day handoff to JARVIS saying exactly what is
+        missing, instead of silently dropping the stuck item. The
+        sweeper itself is complete and tested against a stub API
+        implementing the endpoint, so it starts working as soon as
+        the dashboard side lands — no FRIDAY change needed then.
+        Returns the list of item ids actually re-queued. Never raises.
+        """
+        now = now or datetime.now()
+        try:
+            items = self.api.queue_list(status="processing")
+        except Exception as e:  # noqa: BLE001 — API client never
+            # raises, but a stub in tests might; never kill the loop
+            print(f"[{NAME}] stuck-queue sweep failed: {e}", file=sys.stderr)
+            return []
+        if not items:
+            return []
+        stuck = find_stuck_queue_items(items, now)
+        if not stuck:
+            return []
+        requeued, failed = [], []
+        for item in stuck:
+            try:
+                ok = self.api.queue_requeue(item["id"])
+            except Exception:  # noqa: BLE001 — see above
+                ok = None
+            (requeued if ok else failed).append(item["id"])
+        if requeued:
+            ids = ", ".join(f"#{i}" for i in requeued)
+            self.think(
+                "info", f"Re-queued {len(requeued)} stuck upload(s): {ids}",
+                "Those uploads were claimed a while ago but never "
+                "resolved, so nobody was ever going to pick them up "
+                "again — re-queueing them gives them another chance.",
+                "I checked the upload queue for items stuck in "
+                f"processing for over {STUCK_QUEUE_MINUTES} minutes.",
+                f"Re-queued {ids} back to pending.")
+            self.note(f"Re-queued stuck upload(s): {ids}")
+        if failed:
+            ids = ", ".join(f"#{i}" for i in failed)
+            self._report_problem(
+                "warn", f"Stuck upload(s) {ids} could not be re-queued",
+                "Those uploads are stuck in processing and I tried to "
+                "put them back in the queue — but the dashboard has no "
+                "re-queue endpoint yet, so they are still stuck.",
+                "I found the stuck items and tried to re-queue them.",
+                "The dashboard has no POST /api/queue/<id>/requeue "
+                "endpoint (and the claim endpoint does not stamp "
+                "claimed_at yet) — flagged for JARVIS.",
+                handoff_key="queue-requeue-missing",
+                handoff=("JARVIS", "handoff",
+                         f"Upload(s) {ids} are stuck in processing and "
+                         f"FRIDAY cannot re-queue them: the dashboard "
+                         f"needs POST /api/queue/<id>/requeue "
+                         f"(processing -> pending, clearing "
+                         f"processed_by) and the claim endpoint needs "
+                         f"to stamp claimed_at on claim (migration "
+                         f"010 adds the column)."))
+        return requeued
+
     # -- daily budget rollover ------------------------------------
 
     @staticmethod
@@ -1950,7 +2195,13 @@ class Friday:
                          f"FRIDAY's budget rollover for {day} partly "
                          f"failed: {detail}"))
         else:
-            self._last_rollover_date = day
+            # Only ever advance the guard forward: a day is marked
+            # rolled only when its own roll succeeded, and days are
+            # rolled oldest-first, so a later success must never
+            # paper over an earlier day that still needs retrying.
+            if (self._last_rollover_date is None
+                    or day > self._last_rollover_date):
+                self._last_rollover_date = day
             summary = (f"moved £{moved:.2f} into the rollover pot"
                        if moved > 0 else "nothing was left to move")
             if warnings:
@@ -1975,36 +2226,77 @@ class Friday:
             self.note(f"Rollover {day}: {summary}")
         return lines
 
+    def _seed_last_rollover_date(self):
+        """Seed the in-memory rollover guard from rollover history.
+
+        On a fresh start _last_rollover_date is None, which on its own
+        would only ever catch up yesterday — a multi-day outage that
+        spans a restart would still lose the older days. The dashboard
+        keeps the history: every rollover writes a transfer dated the
+        day it rolled, note "Rollover: <budget>". So read the transfer
+        list once and take the latest such day. Safe to be wrong: the
+        rollover endpoint is idempotent, so re-rolling an already
+        rolled day moves £0. Any failure (API down, no transfers yet)
+        leaves the guard unset and check_rollover() falls back to
+        rolling yesterday only.
+        """
+        try:
+            rows = self.api.transfers()
+        except Exception:  # noqa: BLE001 — API client never raises,
+            # but a stub in tests might; never let it kill the loop
+            rows = None
+        if not rows:
+            return
+        day = last_rolled_date_from_transfers(rows)
+        if day:
+            self._last_rollover_date = day
+
     def check_rollover(self, now=None):
         """Daily budget rollover, on the 5-min check cycle.
 
-        Rolls yesterday's unspent into the rollover pot, once per
-        day — the first check after midnight does it, and the
-        in-memory guard stops a second roll. A restart is safe: the
-        endpoint is idempotent, so a duplicate call moves nothing
-        twice, and a missed midnight (she was down) is caught up on
-        the next check. Quiet when nothing is due; a failure is a
-        warn event and retries on the next cycle.
+        Rolls EVERY unrolled day since the last rolled date, oldest
+        first — not just yesterday. A multi-day FRIDAY outage is
+        caught up day by day on the next check (the endpoint accepts
+        an explicit day and is idempotent, so re-rolling a day moves
+        £0). The in-memory guard stops a day being rolled twice in
+        one process; after a restart it is re-seeded from the
+        rollover transfers (see _seed_last_rollover_date).
+
+        Stops at the first day that fails: on an API failure the day
+        is NOT marked rolled, a warn event + a once-per-day handoff
+        to JARVIS stay open, and the next cycle retries that day
+        first. A day whose budgets partly failed (retryable) is
+        likewise left unmarked and retried — and no later day is
+        rolled past it, so the guard always means "every day up to
+        here is done". Quiet when nothing is due.
         """
-        day = should_rollover(now or datetime.now(),
-                              self._last_rollover_date)
-        if not day:
-            return
-        data = self.api.rollover(day)
-        if data is None:
-            self._report_problem(
-                "warn", "Budget rollover failed",
-                "It's a new day and yesterday's unspent should have "
-                "moved into the rollover pot, so I tried to run it.",
-                "I called the dashboard's rollover for yesterday.",
-                "The dashboard didn't answer — I'll try again on the "
-                "next check.",
-                handoff_key=f"rollover-fail-{day}",
-                handoff=("JARVIS", "handoff",
-                         "FRIDAY's budget rollover failed: the "
-                         "dashboard didn't answer."))
-            return
-        self._apply_rollover_outcome(data, day)
+        now = now or datetime.now()
+        if self._last_rollover_date is None:
+            self._seed_last_rollover_date()
+        days = missed_rollover_days(now, self._last_rollover_date)
+        for day in days:
+            data = self.api.rollover(day)
+            if data is None:
+                self._report_problem(
+                    "warn", f"Budget rollover for {day} failed",
+                    f"It's a new day and {day}'s unspent should have "
+                    f"moved into the rollover pot, so I tried to run it.",
+                    f"I called the dashboard's rollover for {day}.",
+                    "The dashboard didn't answer — I'll try again on "
+                    "the next check.",
+                    handoff_key=f"rollover-fail-{day}",
+                    handoff=("JARVIS", "handoff",
+                             f"FRIDAY's budget rollover for {day} failed: "
+                             f"the dashboard didn't answer."))
+                return
+            self._apply_rollover_outcome(data, day)
+            if self._last_rollover_date != day:
+                # _apply_rollover_outcome left the day unmarked: a
+                # budget failed in a retryable way. It already logged
+                # the warn event + handoff; stop here so no later day
+                # is rolled past the failed one — the next cycle
+                # retries this day first.
+                return
 
     def run_check(self):
         """One full check round. Never raises; every failure is an event.
@@ -2024,6 +2316,7 @@ class Friday:
             ("host resources", self.check_host_resources),
             ("certificates", self.check_certs),
             ("upload queue", self.check_queue),
+            ("stuck queue sweep", self.sweep_stuck_queue),
             ("budget rollover", self.check_rollover),
         ):
             try:

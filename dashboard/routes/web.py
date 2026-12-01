@@ -20,7 +20,13 @@ from flask import (
 )
 
 from .. import config, copy
-from ..auth import login_required
+from ..auth import (
+    clear_login_failures,
+    csrf_request_is_valid,
+    login_rate_limited,
+    login_required,
+    record_login_failure,
+)
 from ..db import get_db, get_setting, purchase_exists
 from ..copy import ACCOUNT_TYPE_LABELS, CAL_FIELDS
 from ..flask_app import app
@@ -60,6 +66,15 @@ from ..util import as_int, fmt_money, fmt_num, num
 TX_LIST_LIMIT = 500
 
 
+@app.before_request
+def _csrf_check():
+    """CSRF gate for browser POSTs to web routes (see auth.py for the
+    rule). The JSON API (/api/*, X-Api-Key) is not in scope."""
+    if request.method == "POST" and not request.path.startswith("/api/"):
+        if not csrf_request_is_valid():
+            return "Invalid or missing CSRF token.", 403
+
+
 @app.route("/")
 def index():
     if session.get("logged_in"):
@@ -71,11 +86,17 @@ def index():
 def login():
     error = None
     if request.method == "POST":
+        ip = request.remote_addr or "unknown"
+        if login_rate_limited(ip):
+            return ("Too many failed sign-in attempts. "
+                    "Try again in a few minutes."), 429
         supplied = request.form.get("password", "")
         if config.PASSWORD and hmac.compare_digest(supplied, config.PASSWORD):
+            clear_login_failures(ip)
             session.permanent = True
             session["logged_in"] = True
             return redirect(request.args.get("next") or url_for("dashboard"))
+        record_login_failure(ip)
         error = copy.ERR_WRONG_PASSWORD
     return render_template("login.html", error=error)
 
@@ -288,6 +309,32 @@ def dashboard():
     )
 
 
+@app.route("/hub-fragment")
+@login_required
+def hub_fragment():
+    """Agents hub as a server-rendered HTML fragment (roadmap item 6).
+
+    HTMX proof surface: the Agents tab polls this every 10s
+    (hx-trigger="every 10s" on #hub-live) instead of the hand-rolled
+    JS poller that fetched /api/hub. It renders the SAME partial the
+    dashboard page includes (tabs/_hub_live.html) from the SAME
+    hub_data() bundle, so the fragment can never drift from the page.
+    The JSON /api/hub endpoint is untouched — other clients keep
+    using it. Session auth only (login_required), GET only.
+    """
+    db = get_db()
+    hub = hub_data(db)
+    return render_template(
+        "tabs/_hub_live.html",
+        agents=hub["agents"], agent_events=hub["agent_events"],
+        agent_messages=hub["agent_messages"],
+        agent_stats=hub["agent_stats"],
+        agent_positions=hub["agent_positions"],
+        agent_edges=hub["agent_edges"],
+        agent_icons=AGENT_ICONS, agent_connectors=AGENT_CONNECTORS,
+    )
+
+
 @app.route("/calories/add", methods=["POST"])
 @login_required
 def calories_add():
@@ -452,12 +499,22 @@ def groceries_add():
     if not purchase_exists(db, item.get("purchase_id")):
         return copy.ERR_LINKED_PURCHASE_NOT_FOUND, 400
     cols = ["name", "quantity", "unit", "purchase_id", "store", "price",
-            "expiry_date", "storage", "status", "notes"]
-    db.execute(
-        f"INSERT INTO grocery_items ({', '.join(cols)}) "
-        f"VALUES ({', '.join('?' for _ in cols)})",
-        [item[c] for c in cols],
-    )
+            "expiry_date", "pack_date", "storage", "status", "notes"]
+    try:
+        db.execute(
+            f"INSERT INTO grocery_items ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [item[c] for c in cols],
+        )
+    except sqlite3.Error:
+        # Pre-migration-009 DB has no pack_date column — insert
+        # without it (same fallback shape as the API route).
+        cols = [c for c in cols if c != "pack_date"]
+        db.execute(
+            f"INSERT INTO grocery_items ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [item[c] for c in cols],
+        )
     db.commit()
     return redirect(url_for("dashboard", tab="groceries"))
 

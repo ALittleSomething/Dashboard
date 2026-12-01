@@ -3,7 +3,11 @@
 #   docker compose -f agents/friday/docker-compose.yml up -d --build
 #
 # Notes:
-# - Build context is this directory (project dir = the compose file's dir).
+# - Build context is the REPO ROOT (build.context below), not this
+#   directory: the Dockerfile copies scripts/payment_parsers.py into
+#   the image so FRIDAY imports the shared ACCOUNT_ALIASES map
+#   instead of a hand-synced local copy. `docker compose` resolves
+#   the context path relative to this compose file.
 # - env_file ../../.env is the dashboard's own .env (two levels up) —
 #   it supplies DASHBOARD_API_KEY. DASHBOARD_URL defaults to the
 #   dashboard's Tailscale address inside friday.py.
@@ -30,7 +34,9 @@
 #   (see docs/agents-design.md for the safety rules).
 services:
   friday:
-    build: .
+    build:
+      context: ../..
+      dockerfile: agents/friday/Dockerfile
     container_name: friday
     restart: unless-stopped
     environment:
@@ -46,7 +52,13 @@ services:
       FRIDAY_TASK_SECONDS: "${FRIDAY_TASK_SECONDS:-60}"
       FRIDAY_DATA_DIR: /data
       OLLAMA_URL: "${OLLAMA_URL:-http://ollama:11434}"
-      FRIDAY_VISION_MODEL: "${FRIDAY_VISION_MODEL:-llava}"
+      # Vision model tag, pinned: llava:latest is the only tag
+      # evidenced anywhere in the repo (docs/README/test stub all say
+      # just "llava" / "llava:latest"; the model was pulled as
+      # `ollama pull llava`, 4.7 GB). Do NOT change this to llava:13b
+      # or llava:7b on a guess — record the real tag/digest from
+      # `ollama show` on the VPS first.
+      FRIDAY_VISION_MODEL: "${FRIDAY_VISION_MODEL:-llava:latest}"
     env_file:
       - ../../.env
     volumes:

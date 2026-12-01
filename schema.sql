@@ -1,9 +1,34 @@
--- Dashboard schema (SQLite) — v7
+-- Dashboard schema (SQLite) — v10
 -- Tables: calorie_entries, transactions, settings, bills, grocery_items,
 -- agents, agent_events, upload_queue, agent_messages, agent_tasks,
 -- work_days, payslips, accounts, budgets, transfers
 --
--- v7 changes vs v6:
+-- v10 changes vs v9:
+--   * upload_queue.claimed_at — when a worker claimed the item
+--     (UTC "YYYY-MM-DD HH:MM:SS", stamped by the claim endpoint).
+--     The stuck-queue sweeper re-queues `processing` items whose
+--     claimed_at is older than ~30 min; NULL is never treated as
+--     stuck. Stamped + cleared by POST /api/queue/<id>/claim and
+--     POST /api/queue/<id>/requeue.
+--
+-- v9 changes vs v8:
+--   * grocery_items.pack_date — YYYY-MM-DD, the date the item was
+--     packed (the Delight Dosa batter's pack date, 25 Nov 2026, used
+--     to live only in its notes; migration 009 backfills it).
+--   * transfers.rollover_day — YYYY-MM-DD, the day a rollover
+--     transfer rolls (only the rollover job sets it), with a UNIQUE
+--     (to_account_id, rollover_day) partial index so the same
+--     (rollover account, day) can never be rolled twice.
+--   * idx_tx_account + idx_calories_date — schema.sql already had
+--     them; migration 009 adds them for migrated DBs too.
+--   * The prune reads settings agent_events_retention_days (default
+--     30) and agent_events_retention_warn_days (default 90); the
+--     keys are set via PATCH /api/settings, not seeded, so a fresh
+--     DB keeps its 5 settings rows.
+--
+-- v8 changes vs v7:
+--   * bills.payment_method — how a bill is paid, e.g. "Zilch card".
+--
 --   * transactions.payment_method — the card that was tapped
 --     (e.g. "Zilch", "Aqua", "Curve", "Revolut Metal"). Cards are NOT
 --     accounts: the accounts stay as the money pots. This is just the
@@ -121,6 +146,7 @@ CREATE TABLE IF NOT EXISTS grocery_items (
     store       TEXT,                       -- shop / place it was bought
     price       REAL,                       -- price of this item (£), or NULL
     expiry_date TEXT,                       -- YYYY-MM-DD, or NULL if unknown
+    pack_date   TEXT,                       -- YYYY-MM-DD, date packed (v9)
     storage     TEXT,                       -- fridge / freezer / cupboard / ...
     status      TEXT    NOT NULL DEFAULT 'fresh',  -- fresh / used / expired
     notes       TEXT,
@@ -222,6 +248,7 @@ CREATE TABLE IF NOT EXISTS upload_queue (
     result_summary TEXT,                      -- one line written by the resolving agent
     status         TEXT    NOT NULL DEFAULT 'pending',
     processed_by   TEXT,
+    claimed_at     TEXT,                       -- when a worker claimed it (v10); the sweeper re-queues `processing` items with a stale claimed_at
     created_at     TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -309,8 +336,15 @@ CREATE TABLE IF NOT EXISTS transfers (
     amount          REAL    NOT NULL,
     transfer_date   TEXT    NOT NULL,  -- YYYY-MM-DD
     note            TEXT,
+    rollover_day    TEXT,              -- YYYY-MM-DD day this transfer rolls; only the rollover job sets it (v9)
     created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_transfers_date ON transfers(transfer_date);
+-- One rollover per (rollover account, day): a duplicate rollover
+-- INSERT fails on this index instead of moving the money twice.
+-- Partial — plain transfers have rollover_day NULL and are unaffected.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_rollover_unique
+    ON transfers(to_account_id, rollover_day)
+    WHERE rollover_day IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id);

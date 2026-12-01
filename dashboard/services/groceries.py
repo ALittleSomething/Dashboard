@@ -22,6 +22,7 @@ def grocery_from_input(data, get):
         "store": str(get(data, "store") or "").strip() or None,
         "price": num(get(data, "price")),
         "expiry_date": valid_date(get(data, "expiry_date")),
+        "pack_date": valid_date(get(data, "pack_date")),
         "storage": storage,
         "status": status,
         "notes": str(get(data, "notes") or "").strip() or None,

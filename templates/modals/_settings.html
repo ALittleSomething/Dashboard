@@ -7,6 +7,7 @@
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
     </div>
     <form method="post" action="/settings">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <input type="hidden" name="tab" id="settings-tab" value="finance">
       <div class="settings-layout">
         <nav class="settings-nav" aria-label="Settings pages">

@@ -72,6 +72,7 @@
                   data-reward-rate="{{ t['reward_rate'] if t['reward_rate'] is not none else '' }}"
                   data-note="{{ t['note'] or '' }}">{{ icon('edit', 13) }}</button>
             <form style="display:inline" method="post" action="/transactions/{{ t['id'] }}/delete" onsubmit="return confirm('{{ copy.delete_tx_confirm }}')">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button class="btn danger sm" type="submit">{{ icon('trash', 13) }}</button></form></td></tr>
       {% endfor %}
     </table></div>

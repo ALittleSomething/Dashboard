@@ -18,7 +18,18 @@
 
 set -u
 
-SERVICES="jellyfin nginx mysql tailscaled docker"
+SERVICES="jellyfin nginx mysql tailscaled"
+# NOTE: `docker` was deliberately removed from SERVICES on 2026-12-01:
+# restarting docker would stop FRIDAY's own container (and tailscaled
+# would cut her connection), and FRIDAY already declines both restarts
+# herself (BLOCKED_RESTARTS in agents/friday/friday.py). The wrapper
+# used to allow `systemctl restart docker` even though FRIDAY's own
+# HOST_SERVICES list never included it — that inconsistency is now
+# closed at the wrapper. (`docker ps` / `docker restart <container>`
+# below are unaffected: those restart watched *containers*, not the
+# docker service itself.) The sudoers entry in docs/agents-design.md
+# still lists docker — tighten it there at the next host touch; the
+# forced-command wrapper is the enforcement point and now denies it.
 CONTAINERS="dashboard portainer ollama open-webui"
 DOMAINS="jellyfin.mynetw0rk.com cockpit.mynetw0rk.com wenz.mynetw0rk.com"
 LOG_TAG="friday-shell"

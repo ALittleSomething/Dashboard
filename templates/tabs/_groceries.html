@@ -30,6 +30,7 @@
             {% if g['store'] %}<span>{{ icon('store', 13) }} {{ g['store'] }}</span>{% endif %}
             {% if g['storage'] %}<span class="pill">{{ g['storage'] }}</span>{% endif %}
             {% if g['price'] is not none %}<span>{{ fmt_money(g['price']) }}</span>{% endif %}
+            {% if g.get('pack_date') %}<span>Packed {{ g['pack_date'] }}</span>{% endif %}
             {% if g['purchase_id'] and g['purchase_id'] in tx_by_id %}<span><button type="button" class="link-btn" data-linked="transactions" data-linked-id="{{ g['purchase_id'] }}">{{ icon('link', 13) }} {{ tx_by_id[g['purchase_id']]['merchant'] }}</button></span>{% endif %}
             {% if g['notes'] %}<span>· {{ g['notes'] }}</span>{% endif %}
           </div>
@@ -47,14 +48,17 @@
         </div>
         <div class="groc-actions">
           <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="status" value="used">
             <button class="btn sm" type="submit">{{ icon('check', 13) }} Used</button>
           </form>
           <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="status" value="expired">
             <button class="btn sm danger" type="submit">Expired</button>
           </form>
           <form method="post" action="/groceries/{{ g['id'] }}/delete" onsubmit="return confirm('Delete this item?')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
           </form>
         </div>
@@ -72,16 +76,19 @@
           <div class="groc-sub">
             {% if g['store'] %}<span>{{ g['store'] }}</span>{% endif %}
             {% if g['expiry_date'] %}<span>Expired {{ g['expiry_date'] }}</span>{% endif %}
+            {% if g.get('pack_date') %}<span>Packed {{ g['pack_date'] }}</span>{% endif %}
             {% if g['price'] is not none %}<span>{{ fmt_money(g['price']) }}</span>{% endif %}
           </div>
         </div>
         <div class="groc-side"><span class="badge {{ 'b-green' if g['status'] == 'used' else 'b-red' }}">{{ g['status'] }}</span></div>
         <div class="groc-actions">
           <form method="post" action="/groceries/{{ g['id'] }}/status">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="status" value="fresh">
             <button class="btn sm" type="submit">Back to fresh</button>
           </form>
           <form method="post" action="/groceries/{{ g['id'] }}/delete" onsubmit="return confirm('Delete this item?')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="btn sm danger" type="submit" title="Delete">{{ icon('trash', 13) }}</button>
           </form>
         </div>

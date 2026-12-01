@@ -7,6 +7,10 @@
 <title>Dashboard</title>
 <script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
 <style>{% include '_styles.html' %}</style>
+{# Tailwind utilities (roadmap item 6) — additive only, compiled from
+   tools/tailwind-input.css by the vendored standalone CLI; loaded
+   after _styles.html so utilities win where both apply. #}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tailwind.css') }}">
 </head>
 <body>
 <header class="topbar">
@@ -69,6 +73,9 @@
 {% include 'modals/_linked_record.html' %}
 {# Chart.js, vendored in dashboard/static/vendor/ — the dashboard is
    Tailscale-only and must work with no internet, so no CDN. #}
+{# HTMX, vendored in dashboard/static/vendor/ (roadmap item 6) — same
+   rule as Chart.js: Tailscale-only, no internet, so no CDN. #}
+<script src="{{ url_for('static', filename='vendor/htmx.min.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
 {% include '_scripts.html' %}
 </body>

@@ -2,6 +2,7 @@
    submit_label. All money fields are optional — the structure exists
    now, the figures arrive with the payslip on the 28th. #}
 <form method="post" action="{{ action }}" class="entry-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <div class="form-grid">
     <div class="field"><label for="p-month">Pay month *</label>
       <input id="p-month" name="pay_month" type="month"

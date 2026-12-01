@@ -30,6 +30,7 @@
               data-notes="{{ b['notes'] or '' }}">{{ icon('edit', 13) }} Edit</button>
       <form style="display:inline" method="post" action="/bills/{{ b['id'] }}/delete?tab=finance"
             onsubmit="return confirm('Delete {{ b['name'] }}?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button class="btn danger sm" type="submit">{{ icon('trash', 13) }} Delete</button>
       </form>
     </div>
@@ -46,6 +47,7 @@
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
     </div>
     <form method="post" action="/bills/add?tab=finance" class="entry-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-grid">
         <div class="field wide"><label for="ab-name">Name *</label>
           <input id="ab-name" name="name" type="text" required placeholder="e.g. Lebara"></div>
@@ -74,6 +76,7 @@
       <button class="icon-btn modal-close" type="button" data-close-modal aria-label="Close">{{ icon('x', 17) }}</button>
     </div>
     <form id="edit-bill-form" method="post" action="" class="entry-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-grid">
         <div class="field wide"><label for="eb-name">Name *</label>
           <input id="eb-name" name="name" type="text" required></div>

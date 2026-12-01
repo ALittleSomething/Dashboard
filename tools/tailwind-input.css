@@ -1,0 +1,33 @@
+/* Tailwind CSS input - HTMX/Tailwind frontend foundation (roadmap item 6).
+ *
+ * INPUT to the Tailwind standalone CLI (v3.4.17, vendored at
+ * tools/tailwindcss - no Node, no npm). It compiles to
+ * dashboard/static/css/tailwind.css, which the dashboard shell loads
+ * alongside the existing hand-written _styles.html.
+ *
+ * Additive only: only the utilities layer is included, NOT the base
+ * (Preflight) layer. Preflight would reset the existing design system
+ * in _styles.html; utilities alone let new or changed components use
+ * Tailwind classes without touching what works. The design tokens
+ * (colours, radii, spacing) stay in _styles.html as CSS custom
+ * properties; this file adds only the small HTMX helper classes below.
+ *
+ * Regenerate locally with ./tools/build-tailwind.sh . The Docker build
+ * (Dockerfile) runs the same command at image-build time, so the
+ * committed tailwind.css is always rebuilt from this file plus the
+ * templates. Never hand-edit the generated file.
+ */
+@tailwind utilities;
+
+@layer utilities {
+  /* HTMX request indicator: hidden until an HTMX request is in flight
+     (htmx adds .htmx-request to the requesting element). */
+  .htmx-indicator {
+    opacity: 0;
+    transition: opacity 0.2s ease;
+  }
+  .htmx-request .htmx-indicator,
+  .htmx-request.htmx-indicator {
+    opacity: 1;
+  }
+}

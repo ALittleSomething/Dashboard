@@ -6,7 +6,7 @@ Run:  /tmp/phase3-venv/bin/python tests/test_phase3.py
 (exits non-zero if any check fails; prints a summary at the end)
 
 Covers:
-- migration 003 -> 004 + 005 on a v3-shaped DB (user_version 3 -> 8, rows kept,
+- migration 003 -> 004 + 005 on a v3-shaped DB (user_version 3 -> 10, rows kept,
   re-run is a no-op)
 - message API state machine (bad agent 400, bad kind 400, 401, 201)
 - task API state machine (session auth, bad request 400, unknown agent
@@ -131,7 +131,7 @@ def main():
     check("migrate.py exits 0", r.returncode == 0, r.stderr[-300:])
     conn = sqlite3.connect(DB)
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("migration stamps user_version 8", v == 8, f"got {v}")
+    check("migration stamps user_version 10", v == 10, f"got {v}")
     check("3 calorie entries preserved", conn.execute(
         "SELECT COUNT(*) FROM calorie_entries").fetchone()[0] == 3)
     check("1,599 kcal preserved", conn.execute(
@@ -168,7 +168,7 @@ def main():
         [sys.executable, os.path.join(REPO, "migrations", "migrate.py"),
          "--db", DB], capture_output=True, text=True)
     check("migration re-run is a clean no-op",
-          r.returncode == 0 and "Already at user_version 8" in r.stdout,
+          r.returncode == 0 and "Already at user_version 10" in r.stdout,
           r.stdout[-200:])
 
     # -- 2. start the app + login ------------------------------------

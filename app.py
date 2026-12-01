@@ -34,7 +34,14 @@ if __name__ == "__main__":
     print(f"Dashboard starting — DB: {config.DB_PATH}  port: {config.PORT}")
     try:
         from waitress import serve
-        serve(app, host="0.0.0.0", port=config.PORT)
+        # 8 threads: one user in the browser + FRIDAY (60 s heartbeat,
+        # 5-min checks, queue work) + the 30-min Gmail sync. SQLite
+        # serialises writers on one lock, so more threads would only
+        # queue on the DB — 8 covers concurrent reads and slow clients
+        # without pointless contention. Host/port unchanged: the
+        # container binds 0.0.0.0 inside Docker, and compose publishes
+        # it only on the Tailscale IP (100.86.98.93:8080).
+        serve(app, host="0.0.0.0", port=config.PORT, threads=8)
     except ImportError:
         print("waitress not installed, falling back to Flask dev server",
               file=sys.stderr)

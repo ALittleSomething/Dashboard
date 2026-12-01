@@ -3,6 +3,7 @@
    identity: on the edit page it is shown disabled (date_editable false)
    and never changes; on the add form it is required. #}
 <form method="post" action="{{ action }}" class="entry-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <div class="form-grid">
     <div class="field"><label for="w-date">Date *</label>
       <input id="w-date" name="work_date" type="date"
