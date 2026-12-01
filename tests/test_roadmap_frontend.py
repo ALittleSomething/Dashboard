@@ -144,9 +144,11 @@ def main():
     check("Dockerfile copies the Tailwind input + build script",
           "COPY tools/tailwind-input.css" in dockerfile
           and "tools/build-tailwind.sh" in dockerfile)
-    check("Dockerfile downloads the Tailwind CLI at build time (v3.4.17)",
-          "tailwindcss/releases/download/v3.4.17/tailwindcss-linux-x64"
-          in dockerfile)
+    check("Dockerfile downloads the Tailwind CLI at build time (v3.4.17, arch-aware)",
+          "tailwindcss/releases/download/v3.4.17/tailwindcss-linux-${TAILWIND_ARCH}"
+          in dockerfile
+          and "aarch64) TAILWIND_ARCH=arm64" in dockerfile
+          and "x86_64) TAILWIND_ARCH=x64" in dockerfile)
     check("Dockerfile builds Tailwind CSS with the CLI",
           "/tmp/tailwindcss" in dockerfile
           and "-i tools/tailwind-input.css" in dockerfile
