@@ -6,21 +6,67 @@
       <button class="btn primary" type="button" data-open-modal="modal-add-entry">{{ icon('plus', 15) }} Add entry</button></span></div>
 
     {% if days %}
-    <div class="kpi-grid cal-strip">
-      <div class="card display-card grad">
-        <div class="label">Today</div>
-        <div class="big">{{ fmt_num(cal_today['kcal']) if cal_today else 0 }} <span class="muted" style="font-size: 16px;">kcal</span></div>
-        <div class="sub">{{ cal_today['entries'] if cal_today else 0 }} {{ 'entry' if cal_today and cal_today['entries'] == 1 else 'entries' }}</div>
+    {% set _ov = cal_overview %}
+    {% set _today = _ov['today'] %}
+    <!-- Hero: today (gradient, with macro bars + target state) · week · month -->
+    <div class="hero-grid cal-hero">
+      <div class="card hero-card grad">
+        <div class="hero-label">Today · {{ _today['date'] }}</div>
+        <div class="hero-amount num">{{ fmt_num(_today['kcal']) }} <small>kcal</small></div>
+        <div class="hero-sub">{{ _today['entries'] }} {{ 'entry' if _today['entries'] == 1 else 'entries' }}</div>
+        <div class="macro-bars">
+          {% for m in _today['macros'] %}
+          <div class="macro-row">
+            <span class="macro-label"><span class="m-dot" style="background: {{ m['color'] }}"></span>{{ m['label'] }}</span>
+            <span class="macro-track"><span class="macro-fill" style="width: {{ m['pct'] }}%; background: {{ m['color'] }}"></span></span>
+            <span class="macro-val num">{{ fmt_num(m['grams']) }}g · {{ m['pct'] }}%</span>
+          </div>
+          {% endfor %}
+        </div>
+        {% if target %}
+          {% set _left = target - _today['kcal'] %}
+          <div class="hero-period">Target {{ fmt_num(target) }} kcal — {% if _left >= 0 %}{{ fmt_num(_left) }} {{ copy.cal_target_left }}{% else %}{{ fmt_num(-_left) }} {{ copy.cal_target_over }}{% endif %}</div>
+        {% else %}
+          <div class="hero-period">{{ copy.cal_target_not_set }} <button class="btn sm" type="button" data-open-settings="calories">{{ copy.cal_set_target }}</button></div>
+        {% endif %}
       </div>
-      <div class="card display-card">
-        <div class="label">This month</div>
-        <div class="big">{{ fmt_num(cal_month['kcal']) }} <span class="muted" style="font-size: 16px;">kcal</span></div>
-        <div class="sub">{{ cal_month['entries'] }} {{ 'entry' if cal_month['entries'] == 1 else 'entries' }} · {{ today[:7] }}</div>
+      <div class="card hero-card">
+        <div class="hero-label">{{ copy.cal_week }}</div>
+        <div class="hero-amount num">{{ fmt_num(_ov['week']['avg_kcal']) }} <small>kcal / day</small></div>
+        <div class="hero-sub">{{ copy.cal_avg_day }} · {{ _ov['week']['days_logged'] }} {{ copy.cal_days_logged }}</div>
+        {% if _ov['streak'] > 0 %}
+        <div class="hero-period">{{ icon('flame', 14) }} {{ _ov['streak'] }}-{{ copy.cal_streak }}</div>
+        {% endif %}
       </div>
-      <div class="card display-card">
-        <div class="label">Latest day</div>
-        <div class="big">{{ fmt_num(latest['kcal']) }} <span class="muted" style="font-size: 16px;">kcal</span></div>
-        <div class="sub">{{ latest['entry_date'] }} · {{ latest['entries'] }} {{ 'entry' if latest['entries'] == 1 else 'entries' }}</div>
+      <div class="card hero-card">
+        <div class="hero-label">This month</div>
+        <div class="hero-amount num">{{ fmt_num(cal_month['kcal']) }} <small>kcal</small></div>
+        <div class="hero-sub">{{ cal_month['entries'] }} {{ 'entry' if cal_month['entries'] == 1 else 'entries' }} · {{ today[:7] }}</div>
+      </div>
+    </div>
+
+    <!-- Charts: 14-day area chart + today's macro donut -->
+    <div class="ov-money-grid cal-charts">
+      <div class="card chart-card">
+        <h3>{{ copy.cal_last_14_days }}</h3>
+        <div class="chart-sub">{{ copy.cal_last_14_days_sub }}</div>
+        <div class="chart-box"><canvas id="cal-chart"></canvas></div>
+        <script type="application/json" id="cal-days-data">{{ _ov['days'] | tojson }}</script>
+      </div>
+      <div class="card chart-card">
+        <h3>{{ copy.cal_today_macros }}</h3>
+        <div class="chart-sub">{{ copy.cal_macros_sub }}</div>
+        {% if _today['macro_kcal'] > 0 %}
+        <div class="donut-wrap">
+          <div class="donut-canvas"><canvas id="macro-donut" data-total="{{ _today['kcal'] }}"></canvas></div>
+          <div class="donut-legend">
+            {% for m in _today['macros'] %}
+            <div class="donut-item"><span class="legend-dot" style="background: {{ m['color'] }};"></span><span class="donut-cat">{{ m['label'] }}</span><b class="num">{{ fmt_num(m['grams']) }}g</b><span class="muted num">{{ m['pct'] }}%</span></div>
+            {% endfor %}
+          </div>
+        </div>
+        <script type="application/json" id="macro-today-data">{{ {'labels': _today['macros'] | map(attribute='label') | list, 'values': _today['macros'] | map(attribute='kcal') | list, 'colors': _today['macros'] | map(attribute='color') | list} | tojson }}</script>
+        {% else %}<p class="empty">{{ copy.cal_no_today }}</p>{% endif %}
       </div>
     </div>
     {% endif %}
@@ -35,7 +81,7 @@
         <div class="day-card-head">
           <div>
             <h3>{{ date }}{% if group[0]['weekday'] %} · {{ group[0]['weekday'] }}{% endif %}</h3>
-            {% if totals %}<div class="muted">P {{ fmt_num(totals['protein']) }}g · C {{ fmt_num(totals['carbs']) }}g · F {{ fmt_num(totals['fat']) }}g · Listed {{ fmt_money(totals['listed']) }} · Paid {{ fmt_money(totals['paid']) }}</div>{% endif %}
+            {% if totals %}<div class="muted">P {{ fmt_num(totals['protein']) }}g · C {{ fmt_num(totals['carbs']) }}g · F {{ fmt_num(totals['fat']) }}g{% if totals['sugars'] %} · Sugar {{ fmt_num(totals['sugars']) }}g{% endif %}{% if totals['sodium'] %} · Sodium {{ fmt_num(totals['sodium']) }}mg{% endif %} · Listed {{ fmt_money(totals['listed']) }} · Paid {{ fmt_money(totals['paid']) }}</div>{% endif %}
           </div>
           <div class="day-card-total">
             {% if totals %}<span class="day-kcal">{{ fmt_num(totals['kcal']) }}</span> kcal · {{ totals['entries'] }} {{ 'entry' if totals['entries'] == 1 else 'entries' }}{% endif %}
@@ -48,6 +94,13 @@
             <span class="kcal num">{{ fmt_num(e['kcal']) }} kcal</span>
           </div>
           <div class="meta">{{ e['meal'] or '' }}{% if e['outlet'] %} · {{ e['outlet'] }}{% endif %}{% if e['size_portion'] %} · {{ e['size_portion'] }}{% endif %}{% if e['amount_paid'] is not none %} · Paid {{ fmt_money(e['amount_paid']) }}{% endif %}</div>
+          {% if e['protein_g'] is not none or e['carbs_g'] is not none or e['fat_g'] is not none %}
+          <div class="entry-macros">
+            {% if e['protein_g'] is not none %}<span><span class="m-dot p"></span>P {{ fmt_num(e['protein_g']) }}g</span>{% endif %}
+            {% if e['carbs_g'] is not none %}<span><span class="m-dot c"></span>C {{ fmt_num(e['carbs_g']) }}g</span>{% endif %}
+            {% if e['fat_g'] is not none %}<span><span class="m-dot f"></span>F {{ fmt_num(e['fat_g']) }}g</span>{% endif %}
+          </div>
+          {% endif %}
           <details>
             <summary>Details <span class="chev">{{ icon('chevron', 14) }}</span></summary>
             <div class="detail-body">

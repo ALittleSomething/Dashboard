@@ -322,7 +322,7 @@ NOTIFICATION_ALLOWLIST = {
     "com.revolut.revolut": ("Revolut", False),
     "com.zilch": ("Zilch", False),
     "com.paypal.android.p2pmobile": ("PayPal", False),
-    "com.monzo": ("Monzo", False),
+    "co.uk.getmondo": ("Monzo", False),  # real package confirmed live 1 Dec 2026 (was com.monzo, wrong)
     "com.hsbc.hsbcuk": ("HSBC UK", False),
     "com.aqua": ("Aqua", False),
     "com.curve": ("Curve", False),

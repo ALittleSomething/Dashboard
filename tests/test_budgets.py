@@ -40,7 +40,7 @@ Covers:
   budget + bill edit panels, scrollable lists, daily + period-left
   hero, single budgets section, Note last in the transactions table,
   linked-record pop-ups (GET single endpoints, session auth),
-  calories summary strip + day cards
+  calories nutrition hero + charts + day cards
 
 NOT tested here: `docker build` / `docker compose up` — Docker is not
 installed on this VM; the image build must be done on the VPS at deploy time.
@@ -833,9 +833,11 @@ def main():
     check("Calories tab has the Add-entry modal, not an inline form",
           'id="modal-add-entry"' in r.text
           and 'action="/calories/add"' in r.text)
-    check("Calories tab has the summary strip (today / this month / latest)",
-          "cal-strip" in r.text and "Today" in r.text
-          and "This month" in r.text and "Latest day" in r.text)
+    check("Calories tab has the nutrition hero (today / this week / this month)",
+          "cal-hero" in r.text and "Today" in r.text
+          and "This week" in r.text and "This month" in r.text
+          and "macro-bars" in r.text and "cal-chart" in r.text
+          and "macro-donut" in r.text)
     check("Calories tab groups entries into day cards",
           "day-card" in r.text and "Coffee Shake" in r.text
           and "Cream Éclair" in r.text)

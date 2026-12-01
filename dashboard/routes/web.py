@@ -33,7 +33,12 @@ from ..flask_app import app
 from ..seeds import AGENT_CONNECTORS, AGENT_ICONS
 from ..services.agents import hub_data, queue_item_dict
 from ..services.bills import bill_dict, bill_from_input
-from ..services.calories import day_summaries, entry_from_input, month_spend
+from ..services.calories import (
+    day_summaries,
+    entry_from_input,
+    month_spend,
+    nutrition_overview,
+)
 from ..services.finance import (
     add_transaction,
     allocation_total,
@@ -115,6 +120,9 @@ def dashboard():
     latest = days[0] if days else None
     _today = datetime.now().strftime("%Y-%m-%d")
     cal_today = next((d for d in days if d["entry_date"] == _today), None)
+    # Nutrition overview (charts + today macros + week stats + streak)
+    # — computed live from calorie_entries by the service, never inline.
+    cal_overview = nutrition_overview(db)
     cal_month_days = [d for d in days if d["entry_date"][:7] == _today[:7]]
     cal_month = {"kcal": round(sum(d["kcal"] for d in cal_month_days), 2),
                  "entries": sum(d["entries"] for d in cal_month_days)}
@@ -277,6 +285,7 @@ def dashboard():
         tab=request.args.get("tab", "overview"),
         days=days, latest=latest, grouped=grouped,
         cal_today=cal_today, cal_month=cal_month,
+        cal_overview=cal_overview,
         entries=[dict(e) for e in entries],
         transactions=tx_list, tx_by_id=tx_by_id, linked=linked,
         payment_methods=payment_methods,

@@ -439,7 +439,7 @@
   // Spending area chart (Overview) + category donut (Finance), both
   // from data already on the page — never invented. Tick/grid colours
   // follow the light/dark tokens, so they re-tint on theme toggle.
-  var spendChart = null, catChart = null;
+  var spendChart = null, catChart = null, calChart = null, macroChart = null;
   function cssVar(name) {
     return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   }
@@ -531,12 +531,86 @@
         }]
       });
     }
+    // Calories over time — area chart, last 14 days (zero on empty days).
+    var calEl = document.getElementById('cal-chart');
+    var calDataEl = document.getElementById('cal-days-data');
+    if (calEl && calDataEl) {
+      var cd = JSON.parse(calDataEl.textContent);
+      var cctx = calEl.getContext('2d');
+      var cfill = cctx.createLinearGradient(0, 0, 0, 230);
+      cfill.addColorStop(0, 'rgba(45, 212, 191, .35)');
+      cfill.addColorStop(1, 'rgba(139, 92, 246, .02)');
+      calChart = new Chart(cctx, {
+        type: 'line',
+        data: {
+          labels: cd.map(function (d) { return d.label; }),
+          datasets: [{
+            label: 'Calories', data: cd.map(function (d) { return d.kcal; }),
+            borderColor: '#2dd4bf', backgroundColor: cfill, fill: true,
+            tension: 0.4, borderWidth: 2, pointRadius: 0,
+            pointHoverRadius: 4, pointBackgroundColor: '#2dd4bf'
+          }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          interaction: { intersect: false, mode: 'index' },
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: function (t) { return Number(t.parsed.y).toLocaleString() + ' kcal'; } } }
+          },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: c.tick, maxTicksLimit: 7 } },
+            y: { beginAtZero: true, grid: { color: c.grid }, ticks: { color: c.tick } }
+          }
+        }
+      });
+    }
+    // Today's macros — donut, share of today's calories.
+    var macroEl = document.getElementById('macro-donut');
+    var macroDataEl = document.getElementById('macro-today-data');
+    if (macroEl && macroDataEl) {
+      var md = JSON.parse(macroDataEl.textContent);
+      macroChart = new Chart(macroEl.getContext('2d'), {
+        type: 'doughnut',
+        data: {
+          labels: md.labels,
+          datasets: [{ data: md.values, backgroundColor: md.colors, borderWidth: 2, borderColor: c.card, hoverOffset: 6 }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false, cutout: '68%',
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: function (t) { return ' ' + t.label + ': ' + Number(t.parsed).toLocaleString() + ' kcal'; } } }
+          }
+        },
+        plugins: [{
+          id: 'macroCenter',
+          afterDraw: function (chart) {
+            var total = macroEl.dataset.total;
+            if (!total) return;
+            var cc = chartColours();
+            var ctx2 = chart.ctx;
+            var x = (chart.chartArea.left + chart.chartArea.right) / 2;
+            var y = (chart.chartArea.top + chart.chartArea.bottom) / 2;
+            ctx2.save();
+            ctx2.textAlign = 'center'; ctx2.textBaseline = 'middle';
+            ctx2.fillStyle = cc.tick;
+            ctx2.font = '12px ' + cc.font;
+            ctx2.fillText('Today', x, y - 13);
+            ctx2.fillStyle = cc.ink;
+            ctx2.font = 'bold 16px ' + cc.font;
+            ctx2.fillText(Math.round(Number(total)).toLocaleString() + ' kcal', x, y + 8);
+            ctx2.restore();
+          }
+        }]
+      });
+    }
   }
   function refreshChartTheme() {
     if (typeof Chart === 'undefined') return;
     var c = chartColours();
     Chart.defaults.color = c.tick;
-    [spendChart, catChart].forEach(function (ch) {
+    [spendChart, catChart, calChart, macroChart].forEach(function (ch) {
       if (!ch) return;
       if (ch.config.type === 'line') {
         ch.options.scales.x.ticks.color = c.tick;

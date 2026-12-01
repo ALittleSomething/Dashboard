@@ -29,6 +29,7 @@ from ..services.calories import (
     day_summaries,
     entry_from_input,
     month_spend,
+    nutrition_overview,
 )
 from ..services.finance import (
     add_transaction,
@@ -69,6 +70,16 @@ def api_calories_list():
         params.append(request.args["date"])
     q += " ORDER BY entry_date DESC, time_eaten DESC, id DESC"
     return jsonify([dict(r) for r in db.execute(q, params).fetchall()])
+
+
+@app.route("/api/calories/overview", methods=["GET"])
+def api_calories_overview():
+    """Live nutrition overview: 14-day series, today's macros, week
+    stats and logging streak — all computed from calorie_entries."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    return jsonify(nutrition_overview(get_db()))
 
 
 @app.route("/api/calories", methods=["POST"])
