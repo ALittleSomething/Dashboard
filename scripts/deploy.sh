@@ -124,8 +124,13 @@ set -a; . ./.env; set +a
     || { echo "DASHBOARD_API_KEY is not set in .env"; exit 1; }
 git rev-parse --is-inside-work-tree >/dev/null \
     || { echo "not a git checkout: ${REPO_ROOT}"; exit 1; }
-PREV_COMMIT="$(git rev-parse HEAD)"
-echo "current commit: ${PREV_COMMIT}"
+# The pre-deploy commit: the working version a rollback returns to.
+# Normally the HEAD this run started at; a re-exec (see step 2) passes
+# the ORIGINAL pre-deploy commit through DEPLOY_PREV_COMMIT, because
+# after the pull HEAD is already the new commit and re-reading it
+# would make a rollback "restore" the new (broken) code.
+PREV_COMMIT="${DEPLOY_PREV_COMMIT:-$(git rev-parse HEAD)}"
+echo "current commit: $(git rev-parse HEAD) (rollback target: ${PREV_COMMIT})"
 
 # --- 1. Backup (must succeed before anything destructive) ----------
 step "backup live DB -> ${BACKUP}"
@@ -151,6 +156,23 @@ git pull --ff-only
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] \
     || { echo "!! HEAD ($(git rev-parse --short HEAD)) != origin/main ($(git rev-parse --short origin/main)) — checkout main and re-run"; exit 1; }
 
+# --- 2b. Re-exec if the pull replaced this script -------------------
+# bash reads this file as it executes, from the inode it opened at
+# startup. `git pull` replaces the file (new inode), so the running
+# process keeps executing the OLD script for the rest of the run —
+# and the old script restarts new code before migrating, which
+# crash-loops the app on the unmigrated DB (this bit the 2 Dec
+# redesign deploy: the new build -> migrate -> start script never
+# ran, and the liveness watch found the app down). If the pull
+# changed this file, hand over to the new version. The re-exec'd
+# instance re-runs preconditions (taking a second backup — harmless)
+# and the pull (a no-op), then continues with the new steps;
+# DEPLOY_REEXEC stops it re-execing again.
+if [ -z "${DEPLOY_REEXEC:-}" ] && ! git diff --quiet "$PREV_COMMIT" HEAD -- scripts/deploy.sh; then
+    echo "deploy.sh changed in the pull — re-execing the new version"
+    DEPLOY_REEXEC=1 DEPLOY_PREV_COMMIT="$PREV_COMMIT" exec bash scripts/deploy.sh "$@"
+fi
+
 # --- 3. Rebuild the image BEFORE migrating (no restart yet) --------
 # The migration code is baked into the image, so the new image must
 # exist before migrations run against the live DB. `build` only —
@@ -169,6 +191,20 @@ step "stop old app container"
 ${COMPOSE} stop "${CONTAINER}"
 step "migrate"
 ${COMPOSE} run --rm "${CONTAINER}" python migrations/migrate.py
+
+# Verify the migration actually landed before starting the app on
+# it: new code against an unmigrated DB crash-loops in init_db
+# (2 Dec incident — the liveness watch found it down). The migrate
+# step exiting 0 is not proof enough; check the version the one-off
+# container just wrote, and fail loudly (→ rollback) if it is not
+# the target.
+step "verify migration landed"
+NEW_VERSION="$(${COMPOSE} run --rm "${CONTAINER}" python -c \
+    "import sqlite3; print(sqlite3.connect('${DB_CONTAINER_PATH}').execute('PRAGMA user_version').fetchone()[0])")"
+TARGET_VERSION="$(grep -E '^TARGET_VERSION *= *[0-9]+' migrations/migrate.py | sed 's/[^0-9]//g')"
+[ -n "$TARGET_VERSION" ] && [ "$NEW_VERSION" = "$TARGET_VERSION" ] \
+    || { echo "!! migration did not land: user_version ${NEW_VERSION}, want ${TARGET_VERSION}"; exit 1; }
+echo "user_version=${NEW_VERSION} (want ${TARGET_VERSION})"
 
 # --- 5. Restart the app on the migrated DB --------------------------
 step "restart app (docker compose up -d)"
