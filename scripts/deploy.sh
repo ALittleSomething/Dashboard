@@ -86,6 +86,20 @@ rollback() {
             "import sqlite3; sqlite3.connect('${BACKUP}').backup(sqlite3.connect('${DB_CONTAINER_PATH}'))" \
             || echo "!! rollback: DB restore failed — restore ${BACKUP} by hand"
     fi
+    # Wait for the app to answer before judging the rollback: the
+    # container needs ~30s to start, and a bare smoke test here
+    # reports a false failure (this bit the 1 Dec redesign deploy —
+    # the rollback had actually restored service, but the immediate
+    # probe hit a still-starting app and claimed otherwise).
+    step "rollback: wait for app to answer"
+    code=""
+    for _ in $(seq 1 30); do
+        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${BASE_URL}/login" || true)"
+        [ "$code" = "200" ] && break
+        sleep 3
+    done
+    [ "$code" = "200" ] \
+        || echo "!! rollback: app did not answer /login within 90s"
     if smoke_test; then
         echo "rollback: smoke test passed on the previous version"
     else

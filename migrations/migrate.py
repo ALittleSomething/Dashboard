@@ -1613,25 +1613,39 @@ def main():
             f"settings row count changed unexpectedly: {_sb} -> {after['settings']}"
         assert after["agents"] == 5, \
             f"expected 5 agents after seeding, got {after['agents']}"
-        assert after["work_days"] == 10, \
-            f"expected 10 work days after seeding, got {after['work_days']}"
-        assert after["payslips"] == 0, \
-            f"expected 0 payslips after migration, got {after['payslips']}"
+        # Work days are seeded (10) by migration 005 on a fresh DB and
+        # never created by a later migration, so on an existing DB the
+        # count must be preserved exactly — the live DB grows (an 11th
+        # day was added 1 Dec 2026), and a hardcoded == 10 fails the
+        # whole deploy on live data that is perfectly fine (B20 lesson:
+        # never assert an absolute row count for a table users add to).
+        _bw = before["work_days"] if isinstance(before["work_days"], int) else 0
+        assert after["work_days"] == (_bw if _bw > 0 else 10), \
+            f"work_days row count changed: {_bw} -> {after['work_days']}"
+        # Payslips are never created by a migration either (first one
+        # lands 28 Dec 2026) — preserve, don't hardcode 0.
+        _bp = before["payslips"] if isinstance(before["payslips"], int) else 0
+        assert after["payslips"] == _bp, \
+            f"payslips row count changed: {_bp} -> {after['payslips']}"
         assert after["accounts"] >= 10, \
             f"expected at least the 10 seeded accounts, got {after['accounts']}"
         # (>= 10, not == 10: accounts can be added later via the API —
         # HSBC Advance and Monzo were added on 30 Nov 2026, so the
         # live DB has 12.)
-        assert after["budgets"] == 2, \
-            f"expected 2 budgets after seeding, got {after['budgets']}"
+        # Budgets are seeded (2) by migration 006 on a fresh DB and
+        # never created by a later migration — preserve on an existing
+        # DB (same hardcoded-count trap as work_days above).
+        _bb = before["budgets"] if isinstance(before["budgets"], int) else 0
+        assert after["budgets"] == (_bb if _bb > 0 else 2), \
+            f"budgets row count changed: {_bb} -> {after['budgets']}"
         # Transfers are never created by a migration; the count must be
         # preserved (a missing table in a pre-v6 DB counts as 0).
         _bt = before["transfers"] if isinstance(before["transfers"], int) else 0
         assert after["transfers"] == _bt, \
             f"transfers row count changed: {_bt} -> {after['transfers']}"
         print("Migrations applied — user_version 11. Row counts preserved, "
-              "5 agents seeded, 10 work days seeded, 10 accounts + "
-              "2 budgets seeded.")
+              f"5 agents seeded, {after['work_days']} work days, "
+              f"{after['accounts']} accounts + {after['budgets']} budgets.")
     finally:
         conn.close()
 
