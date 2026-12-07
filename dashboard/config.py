@@ -113,6 +113,17 @@ ACCOUNT_TYPES = ("main", "savings", "credit", "linked", "wallet")
 UPLOAD_KINDS = ("food", "groceries", "receipt", "other", "auto")
 
 
+# Tickets tab: railcard kinds per passenger, discount modes for the
+# finder, and the most passengers one search covers.
+TICKET_RAILCARDS = ("none", "26-30")
+
+
+TICKET_DISCOUNT_MODES = ("none", "first-only", "per-purchase")
+
+
+TICKET_MAX_PASSENGERS = 6
+
+
 UPLOAD_STATUSES = ("pending", "processing", "done", "needs_review", "failed")
 
 

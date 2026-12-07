@@ -10,7 +10,7 @@ import os
 import sqlite3
 from datetime import datetime, timedelta
 
-from flask import jsonify, request
+from flask import jsonify, request, session
 from werkzeug.utils import secure_filename
 
 from .. import config, copy
@@ -106,6 +106,16 @@ from ..services.groceries import (
     add_shop_alias,
 )
 from ..services.reporting import monthly_report
+from ..services.tickets import (
+    create_route,
+    delete_fare,
+    delete_route,
+    find_from_input,
+    get_route,
+    list_fares,
+    list_routes,
+    upsert_fare,
+)
 from ..services.work import (
     payslip_from_input,
     work_day_dict,
@@ -3370,3 +3380,113 @@ def api_monthly():
     if month and not valid_date(month + "-01"):
         return api_error(400, {"error": "month must be YYYY-MM"})
     return jsonify(monthly_report(get_db(), month))
+
+
+# ----------------------------------------------------------------------
+# Tickets (v12) — saved routes, station-pair fares, split-ticket finder.
+# ----------------------------------------------------------------------
+
+def _tickets_auth():
+    """Tickets serve the browser tab (web session) and scripts / FRIDAY
+    (API key) — either door is enough, exactly like the linked-record
+    and hub endpoints. The key itself never appears in a page."""
+    if session.get("logged_in"):
+        return None
+    return api_auth()
+
+
+@app.route("/api/tickets/routes", methods=["GET"])
+def api_tickets_routes_list():
+    err = _tickets_auth()
+    if err:
+        return api_error(*err)
+    return jsonify(list_routes(get_db()))
+
+
+@app.route("/api/tickets/routes", methods=["POST"])
+def api_tickets_routes_add():
+    err = _tickets_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    try:
+        route = create_route(db, data.get("name"), data.get("stations"))
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(route), 201
+
+
+@app.route("/api/tickets/routes/<int:route_id>", methods=["GET"])
+def api_tickets_routes_get(route_id):
+    err = _tickets_auth()
+    if err:
+        return api_error(*err)
+    route = get_route(get_db(), route_id)
+    if route is None:
+        return api_error(404, {"error": copy.ERR_TICKET_ROUTE_NOT_FOUND})
+    return jsonify(route)
+
+
+@app.route("/api/tickets/routes/<int:route_id>", methods=["DELETE"])
+def api_tickets_routes_delete(route_id):
+    err = _tickets_auth()
+    if err:
+        return api_error(*err)
+    try:
+        delete_route(get_db(), route_id)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_TICKET_ROUTE_NOT_FOUND})
+    return jsonify({"deleted": route_id})
+
+
+@app.route("/api/tickets/fares", methods=["GET"])
+def api_tickets_fares_list():
+    err = _tickets_auth()
+    if err:
+        return api_error(*err)
+    return jsonify(list_fares(get_db()))
+
+
+@app.route("/api/tickets/fares", methods=["POST"])
+def api_tickets_fares_upsert():
+    """Add a fare, or update the pair when it already exists."""
+    err = _tickets_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    try:
+        fare = upsert_fare(get_db(), data)
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(fare), 201
+
+
+@app.route("/api/tickets/fares/<int:fare_id>", methods=["DELETE"])
+def api_tickets_fares_delete(fare_id):
+    err = _tickets_auth()
+    if err:
+        return api_error(*err)
+    try:
+        delete_fare(get_db(), fare_id)
+    except LookupError:
+        return api_error(404, {"error": copy.ERR_TICKET_FARE_NOT_FOUND})
+    return jsonify({"deleted": fare_id})
+
+
+@app.route("/api/tickets/find", methods=["POST"])
+def api_tickets_find():
+    """Rank split-ticket options for a route. Body: {route_id | stations,
+    passengers: [{railcard}], max_per_purchase, discount_mode,
+    travel_date?, outbound_time?, return_time?}."""
+    err = _tickets_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    try:
+        result = find_from_input(get_db(), data)
+    except LookupError as e:
+        return api_error(404, {"error": str(e)})
+    except ValueError as e:
+        return api_error(400, {"error": str(e)})
+    return jsonify(result)

@@ -218,7 +218,7 @@ def main():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 11 after migration", v == 11, f"got {v}")
+    check("DB is user_version 12 after migration", v == 12, f"got {v}")
     after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
              for t in before}
     check("existing rows preserved by migration", before == after,
@@ -247,9 +247,9 @@ def main():
          "--db", DB], capture_output=True, text=True)
     check("second migrate.py run exits 0 (no-op)", r.returncode == 0,
           (r.stderr + r.stdout)[-300:])
-    check("second run keeps user_version 11",
+    check("second run keeps user_version 12",
           sqlite3.connect(DB).execute(
-              "PRAGMA user_version").fetchone()[0] == 11)
+              "PRAGMA user_version").fetchone()[0] == 12)
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     bills2 = {r["name"]: r["payment_method"] for r in

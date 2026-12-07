@@ -201,7 +201,7 @@ def main():
           (r.stderr + r.stdout)[-500:])
     conn = sql()
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 11 after migration", v == 11, f"got {v}")
+    check("DB is user_version 12 after migration", v == 12, f"got {v}")
     # Migration 009 backfilled the dosa pack date and 011 carried the
     # row into a batch, then dropped grocery_items — so the pack date
     # is asserted on the batch now, not on the old table.
@@ -252,8 +252,8 @@ def main():
          "--db", DB], capture_output=True, text=True)
     check("second migrate.py run exits 0 (no-op)",
           r.returncode == 0, (r.stderr + r.stdout)[-300:])
-    check("second run reports already at user_version 11",
-          "Already at user_version 11" in r.stdout, r.stdout[-200:])
+    check("second run reports already at user_version 12",
+          "Already at user_version 12" in r.stdout, r.stdout[-200:])
     conn = sql()
     check("second run changes nothing (still 10 accounts, 2 budgets, "
           "dosa pack date intact on the batch)",

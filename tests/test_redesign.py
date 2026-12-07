@@ -46,7 +46,7 @@ Covers (each item checked against the existing suites first):
    without network; unknown barcode -> NULL macros + needs_review,
    never 0 (B2/B12); OFF unreachable -> graceful fallback (the HTTP
    layer is mocked — the live API is never hit in tests).
-10. Migration 011 idempotency + the deploy-order guard: a second
+10. Migration 012 idempotency + the deploy-order guard: a second
     migrate.py run is a clean no-op; /tmp/verify/build_and_check.py
     stays 67/67 green; deploy.sh runs migrate in a one-off container
     BEFORE the app restarts (asserted textually — Docker is not
@@ -376,11 +376,11 @@ def main():
           str(before["Personal Budget"]))
     conn.close()
     r = run_migrate(DB10)
-    check("migrate.py 10 -> 11 exits 0", r.returncode == 0,
+    check("migrate.py 10 -> 12 exits 0", r.returncode == 0,
           (r.stderr + r.stdout)[-400:])
     conn = sql(DB10)
-    check("DB is user_version 11 after migration",
-          conn.execute("PRAGMA user_version").fetchone()[0] == 11,
+    check("DB is user_version 12 after migration",
+          conn.execute("PRAGMA user_version").fetchone()[0] == 12,
           str(conn.execute("PRAGMA user_version").fetchone()[0]))
     check("migration 011 drops the text category column",
           "category" not in {r[1] for r in conn.execute(
@@ -450,20 +450,20 @@ def main():
 
     # -- 10a. migration 011 idempotency ------------------------------
     r = run_migrate(DB10)
-    check("migration 011 re-run exits 0 (idempotent)",
+    check("migration 012 re-run exits 0 (idempotent)",
           r.returncode == 0, (r.stderr + r.stdout)[-300:])
     conn = sql(DB10)
-    check("migration 011 re-run leaves user_version at 11",
-          conn.execute("PRAGMA user_version").fetchone()[0] == 11)
+    check("migration 012 re-run leaves user_version at 12",
+          conn.execute("PRAGMA user_version").fetchone()[0] == 12)
     counts_after = {t: conn.execute(
         f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in
         ("transactions", "budgets", "transfers", "grocery_batches")}
-    check("migration 011 re-run changes no row counts",
+    check("migration 012 re-run changes no row counts",
           counts_after == counts_before,
           f"{counts_before} -> {counts_after}")
     dosa = conn.execute("SELECT id FROM grocery_batches").fetchone()
     stock = batch_stock(conn, dosa["id"], today=TODAY)
-    check("migration 011 re-run keeps the dosa batch at "
+    check("migration 012 re-run keeps the dosa batch at "
           "(1.0, 'partially_used')",
           stock is not None and stock["qty_remaining"] == 1.0
           and stock["status"] == "partially_used")

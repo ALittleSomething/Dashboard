@@ -229,6 +229,20 @@ ERR_CONFIG_NOT_FOUND = "saved config not found"
 ERR_RECIPE_NOT_FOUND = "recipe not found"
 ERR_BARCODE_REQUIRED = "barcode is required"
 ERR_NO_MATCH = "no match found"
+
+# Tickets tab
+ERR_TICKET_ROUTE_NOT_FOUND = "ticket route not found"
+ERR_TICKET_ROUTE_NAME_REQUIRED = "route name is required"
+ERR_TICKET_ROUTE_NAME_EXISTS = "a route with that name already exists"
+ERR_TICKET_ROUTE_STATIONS = "a route needs at least two different stations"
+ERR_TICKET_FARE_NOT_FOUND = "fare not found"
+ERR_TICKET_FARE_PRICES = "single and return prices are required and must be greater than zero"
+ERR_TICKET_FARE_SAME_STATION = "from and to stations must be different"
+ERR_TICKET_FIND_STATIONS = "at least two different stations are required"
+ERR_TICKET_FIND_RAILCARD = "railcard must be none or 26-30"
+ERR_TICKET_FIND_CAP = "max per purchase must be greater than zero"
+ERR_TICKET_FIND_DISCOUNT = "discount mode must be none, first-only or per-purchase"
+ERR_TICKET_FIND_PASSENGERS = "at least one passenger is required"
 ERR_AMBIGUOUS_MATCH = "more than one match — pick one"
 ERR_REFUND_ORIGINAL_NOT_FOUND = "original transaction not found"
 ERR_KCAL_MISMATCH = ("kcal differs from the linked per-serving total "
@@ -276,6 +290,11 @@ TEMPLATE = {
     "health_hint": "Live from FRIDAY's events",
     "conversation_hint": "Newest first",
     "uploads_hint": "Food, groceries or receipts",
+    "tickets_hint": "Split tickets on the same train — cheapest first",
+    "tickets_empty": "No routes yet — add one below.",
+    "tickets_fares_empty": "No fares yet — add one below.",
+    "tickets_no_results": "No combination fits the cap with the fares saved — add the missing fares or raise the cap.",
+    "tickets_recheck": "Prices change — re-check in the retailer before buying.",
     "queue_hint": "Newest first",
     "graph_hint": "Lines glow when messages pass",
     "payslip_hint": "Payslips arrive on the 28th of every month",

@@ -17,7 +17,7 @@
   <div class="topbar-in">
     <div class="brand">
       <span class="brand-mark">{{ icon('flame', 22) }}</span>
-      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries · Work · Agents</p></div>
+      <div><h1>Dashboard</h1><p>Calories · Finance · Groceries · Work · Tickets · Agents</p></div>
     </div>
     <div class="top-actions">
       <button id="settings-open" class="icon-btn" type="button" title="Settings" aria-label="Settings" data-open-settings="overview">{{ icon('gear', 18) }}</button>
@@ -43,6 +43,7 @@
       {% set needs_n = work_summary['needs_ticket'] | length %}
       {% if needs_n %}<span class="count">{{ needs_n }}</span>{% endif %}
     </button>
+    <button type="button" data-tab="tickets" class="{{ 'active' if tab == 'tickets' else '' }}">{{ icon('receipt', 16) }} Tickets</button>
     <button type="button" data-tab="agents" class="{{ 'active' if tab == 'agents' else '' }}">{{ icon('bot', 16) }} Agents
       {% set online_n = agents | selectattr('status', 'in', ['online', 'working']) | list | length %}
       {% if online_n %}<span class="count">{{ online_n }}</span>{% endif %}
@@ -60,6 +61,7 @@
 {% include 'tabs/_groceries.html' %}
 {% include 'tabs/_monthly.html' %}
 {% include 'tabs/_work.html' %}
+{% include 'tabs/_tickets.html' %}
 {% include 'tabs/_agents.html' %}
 {% include 'tabs/_uploads.html' %}
 </div>

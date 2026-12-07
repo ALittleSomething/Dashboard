@@ -1,0 +1,283 @@
+  <!-- ================= TICKETS ================= -->
+  <section id="tab-tickets" class="tab-panel {{ 'active' if tab == 'tickets' else '' }}">
+    <div class="sec-head"><h2>{{ icon('receipt', 17) }} Tickets</h2>
+      <span class="sec-actions"><span class="hint">{{ copy.tickets_hint }}</span></span></div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="inline-form" style="flex-wrap:wrap">
+        <label for="tix-route" style="font-size:13px;color:var(--muted)">Route</label>
+        <select id="tix-route" style="min-width:220px"></select>
+        <label for="tix-date" style="font-size:13px;color:var(--muted)">Date</label>
+        <input id="tix-date" type="date">
+        <label for="tix-out" style="font-size:13px;color:var(--muted)">Out after</label>
+        <input id="tix-out" type="time" value="15:00" style="width:90px">
+        <label for="tix-back" style="font-size:13px;color:var(--muted)">Back after</label>
+        <input id="tix-back" type="time" value="21:00" style="width:90px">
+      </div>
+      <div id="tix-stations" style="margin:8px 0 4px;font-size:13px;color:var(--muted)"></div>
+      <div class="inline-form" style="flex-wrap:wrap;margin-top:8px">
+        <label for="tix-cap" style="font-size:13px;color:var(--muted)">Max per purchase £</label>
+        <input id="tix-cap" type="number" min="0.05" step="0.05" value="5.00" style="width:90px">
+        <label for="tix-discount" style="font-size:13px;color:var(--muted)">£5-off</label>
+        <select id="tix-discount">
+          <option value="per-purchase">Every purchase</option>
+          <option value="first-only">First purchase only</option>
+          <option value="none">No discount</option>
+        </select>
+      </div>
+      <div id="tix-passengers" style="margin-top:10px"></div>
+      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+        <button class="btn sm" type="button" id="tix-add-passenger">+ Passenger</button>
+        <button class="btn" type="button" id="tix-find">Find combinations</button>
+      </div>
+      <p class="hint" id="tix-find-note" style="margin-top:8px"></p>
+    </div>
+
+    <div id="tix-results"></div>
+
+    <div class="sec-head"><h2>{{ icon('link', 17) }} Routes</h2></div>
+    <div class="card" style="margin-bottom:14px">
+      <div id="tix-routes"><p class="empty">{{ copy.tickets_empty }}</p></div>
+      <form id="tix-route-form" style="margin-top:10px">
+        <div class="inline-form" style="flex-wrap:wrap">
+          <input id="tix-route-name" type="text" placeholder="Route name" style="min-width:200px">
+          <button class="btn sm" type="submit">Add route</button>
+        </div>
+        <textarea id="tix-route-stations" rows="3" placeholder="Stations, one per line, in order" style="width:100%;margin-top:8px"></textarea>
+      </form>
+    </div>
+
+    <div class="sec-head"><h2>{{ icon('receipt', 17) }} Fares</h2></div>
+    <div class="card">
+      <div id="tix-fares"><p class="empty">{{ copy.tickets_fares_empty }}</p></div>
+      <form id="tix-fare-form" style="margin-top:10px">
+        <div class="inline-form" style="flex-wrap:wrap">
+          <input id="tix-f-from" type="text" placeholder="From station" style="min-width:160px">
+          <input id="tix-f-to" type="text" placeholder="To station" style="min-width:160px">
+          <input id="tix-f-single" type="number" min="0.05" step="0.05" placeholder="Single £" style="width:100px">
+          <input id="tix-f-return" type="number" min="0.05" step="0.05" placeholder="Return £" style="width:100px">
+        </div>
+        <div class="inline-form" style="flex-wrap:wrap;margin-top:8px">
+          <input id="tix-f-rc-single" type="number" min="0.05" step="0.05" placeholder="Railcard single £ (optional)" style="width:170px">
+          <input id="tix-f-rc-return" type="number" min="0.05" step="0.05" placeholder="Railcard return £ (optional)" style="width:170px">
+          <label style="font-size:13px;color:var(--muted)"><input id="tix-f-verified" type="checkbox"> Railcard prices verified</label>
+          <input id="tix-f-source" type="text" placeholder="Source" style="min-width:140px">
+          <input id="tix-f-checked" type="date">
+          <button class="btn sm" type="submit">Save fare</button>
+        </div>
+      </form>
+      <p class="hint" style="margin-top:8px">{{ copy.tickets_recheck }} Railcard prices left blank are worked out as a third off, rounded down to 5p, and marked estimated.</p>
+    </div>
+  </section>
+<script>
+(function () {
+  var routes = [], fares = [];
+  var passengers = [{ railcard: 'none' }];
+  function money(n) { return '£' + Number(n).toFixed(2); }
+  function el(id) { return document.getElementById(id); }
+  function api(url, opts) {
+    opts = opts || {};
+    opts.credentials = 'same-origin';
+    opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+    return fetch(url, opts).then(function (r) {
+      return r.json().then(function (d) {
+        if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+        return d;
+      });
+    });
+  }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function ticketRow(t) {
+    return '<tr><td>' + esc(t.from) + ' → ' + esc(t.to) + '</td><td>' +
+      (t.kind === 'return' ? 'Day return' : 'Single') + '</td><td class="num">' + money(t.price) +
+      (t.estimated ? ' <span class="badge b-amber">est.</span>' : '') + '</td></tr>';
+  }
+  function optionCard(o, rank) {
+    var title = o.kind === 'direct' ? 'Direct' :
+      o.kind === 'single-split' ? 'Split at ' + esc(o.splits[0]) :
+      'Split at ' + esc(o.splits[0]) + ' + ' + esc(o.splits[1]);
+    var rows = o.tickets.map(ticketRow).join('');
+    return '<div class="card" style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+      '<div><strong>#' + rank + ' — ' + title + '</strong>' +
+      (o.estimated ? ' <span class="badge b-amber">has estimated prices</span>' : ' <span class="badge b-green">verified prices</span>') + '</div>' +
+      '<div class="num"><strong>' + money(o.total_raw) + '</strong> raw · ' + o.purchases + ' purchase' + (o.purchases === 1 ? '' : 's') + '</div></div>' +
+      '<table style="width:100%;margin-top:8px;font-size:13px"><tbody>' + rows + '</tbody></table>' +
+      '<div style="font-size:13px;color:var(--muted);margin-top:6px">Out of pocket — no discount ' + money(o.out_of_pocket_none) +
+      ' · first purchase only ' + money(o.out_of_pocket_first_only) +
+      ' · every purchase ' + money(o.out_of_pocket_per_purchase) + '</div></div>';
+  }
+  function renderResults(data) {
+    var box = el('tix-results');
+    var html = '';
+    if (data.combined && data.passengers.length > 1) {
+      var c = data.combined;
+      html += '<div class="card" style="margin-bottom:14px"><div class="big num">' + money(c.total_raw) + ' raw for everyone</div>' +
+        '<div class="sub">Out of pocket — no discount ' + money(c.out_of_pocket_none) +
+        ' · first purchase only, one per person ' + money(c.out_of_pocket_first_only_each) +
+        ' · first purchase only, shared ' + money(c.out_of_pocket_first_only_shared) +
+        ' · every purchase ' + money(c.out_of_pocket_per_purchase) +
+        ' · ' + c.purchases + ' purchases</div></div>';
+    }
+    data.passengers.forEach(function (p, i) {
+      html += '<div class="sec-head"><h2>Passenger ' + (i + 1) + ' — ' +
+        (p.railcard === '26-30' ? '26–30 Railcard' : 'No railcard') + '</h2>' +
+        '<span class="hint">' + p.option_count + ' combination' + (p.option_count === 1 ? '' : 's') + ' fit the cap</span></div>';
+      if (!p.options.length) {
+        html += '<p class="empty">' + esc('{{ copy.tickets_no_results }}') + '</p>';
+      } else {
+        html += p.options.slice(0, 5).map(function (o, j) { return optionCard(o, j + 1); }).join('');
+      }
+    });
+    if (data.skipped_missing_fares) {
+      html += '<p class="hint">' + data.skipped_missing_fares +
+        ' combination(s) skipped — a fare is missing for a leg. Add the fare above to see them.</p>';
+    }
+    box.innerHTML = html;
+  }
+  function renderStations() {
+    var sel = el('tix-route');
+    var route = routes.find(function (r) { return String(r.id) === sel.value; });
+    el('tix-stations').textContent = route ? route.stations.join(' → ') : '';
+  }
+  function renderPassengers() {
+    el('tix-passengers').innerHTML = passengers.map(function (p, i) {
+      return '<div class="inline-form" style="margin-bottom:6px"><span style="font-size:13px">Passenger ' + (i + 1) + '</span>' +
+        '<select data-pax="' + i + '">' +
+        '<option value="none"' + (p.railcard === 'none' ? ' selected' : '') + '>No railcard</option>' +
+        '<option value="26-30"' + (p.railcard === '26-30' ? ' selected' : '') + '>26–30 Railcard</option></select>' +
+        (passengers.length > 1 ? '<button class="icon-btn" type="button" data-rm-pax="' + i + '" title="Remove passenger" aria-label="Remove passenger">×</button>' : '') + '</div>';
+    }).join('');
+  }
+  function renderRoutes() {
+    var box = el('tix-routes');
+    var sel = el('tix-route');
+    if (!routes.length) {
+      box.innerHTML = '<p class="empty">' + esc('{{ copy.tickets_empty }}') + '</p>';
+      sel.innerHTML = '';
+      el('tix-stations').textContent = '';
+      return;
+    }
+    var keep = sel.value;
+    sel.innerHTML = routes.map(function (r) {
+      return '<option value="' + r.id + '">' + esc(r.name) + ' (' + r.stations.length + ' stations)</option>';
+    }).join('');
+    if (keep && routes.some(function (r) { return String(r.id) === keep; })) sel.value = keep;
+    box.innerHTML = '<div class="scroll-list scroll-med"><div class="exp-list">' + routes.map(function (r) {
+      return '<div class="exp-row"><div class="exp-main"><div class="exp-name">' + esc(r.name) + '</div>' +
+        '<div class="exp-sub">' + r.stations.map(esc).join(' → ') + '</div></div>' +
+        '<button class="icon-btn" type="button" data-del-route="' + r.id + '" title="Delete route" aria-label="Delete route">×</button></div>';
+    }).join('') + '</div></div>';
+    renderStations();
+  }
+  function renderFares() {
+    var box = el('tix-fares');
+    if (!fares.length) {
+      box.innerHTML = '<p class="empty">' + esc('{{ copy.tickets_fares_empty }}') + '</p>';
+      return;
+    }
+    var rows = fares.map(function (f) {
+      function cell(price, est) { return money(price) + (est ? ' <span class="badge b-amber">est.</span>' : ''); }
+      return '<tr><td>' + esc(f.from_station) + ' → ' + esc(f.to_station) + '</td>' +
+        '<td class="num">' + money(f.single_price) + '</td><td class="num">' + money(f.return_price) + '</td>' +
+        '<td class="num">' + cell(f.single_railcard_price, f.single_railcard_estimated) + '</td>' +
+        '<td class="num">' + cell(f.return_railcard_price, f.return_railcard_estimated) + '</td>' +
+        '<td>' + esc(f.source || '') + '</td>' +
+        '<td><button class="icon-btn" type="button" data-del-fare="' + f.id + '" title="Delete fare" aria-label="Delete fare">×</button></td></tr>';
+    }).join('');
+    box.innerHTML = '<div class="scroll-list scroll-med"><table style="width:100%;font-size:13px"><thead><tr>' +
+      '<th style="text-align:left">Pair</th><th>Single</th><th>Return</th><th>Railcard single</th><th>Railcard return</th><th style="text-align:left">Source</th><th></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+  function loadAll() {
+    return Promise.all([
+      api('/api/tickets/routes').then(function (d) { routes = d; renderRoutes(); }),
+      api('/api/tickets/fares').then(function (d) { fares = d; renderFares(); })
+    ]).catch(function (e) { el('tix-find-note').textContent = 'Could not load routes and fares: ' + e.message; });
+  }
+  el('tix-route').addEventListener('change', renderStations);
+  el('tix-add-passenger').addEventListener('click', function () {
+    if (passengers.length >= 6) return;
+    passengers.push({ railcard: 'none' });
+    renderPassengers();
+  });
+  el('tix-passengers').addEventListener('click', function (ev) {
+    var b = ev.target.closest('[data-rm-pax]');
+    if (!b) return;
+    passengers.splice(Number(b.dataset.rmPax), 1);
+    renderPassengers();
+  });
+  el('tix-passengers').addEventListener('change', function (ev) {
+    var s = ev.target.closest('[data-pax]');
+    if (!s) return;
+    passengers[Number(s.dataset.pax)].railcard = s.value;
+  });
+  el('tix-find').addEventListener('click', function () {
+    var note = el('tix-find-note');
+    note.textContent = 'Finding combinations…';
+    api('/api/tickets/find', {
+      method: 'POST',
+      body: JSON.stringify({
+        route_id: Number(el('tix-route').value) || null,
+        passengers: passengers,
+        max_per_purchase: Number(el('tix-cap').value) || 5,
+        discount_mode: el('tix-discount').value,
+        travel_date: el('tix-date').value || null,
+        outbound_time: el('tix-out').value || null,
+        return_time: el('tix-back').value || null
+      })
+    }).then(function (data) {
+      note.textContent = '';
+      renderResults(data);
+    }).catch(function (e) { note.textContent = e.message; });
+  });
+  el('tix-route-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var stations = el('tix-route-stations').value.split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+    api('/api/tickets/routes', {
+      method: 'POST',
+      body: JSON.stringify({ name: el('tix-route-name').value, stations: stations })
+    }).then(function () {
+      el('tix-route-name').value = '';
+      el('tix-route-stations').value = '';
+      return loadAll();
+    }).catch(function (e) { el('tix-find-note').textContent = e.message; });
+  });
+  el('tix-fare-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    function numOrNull(id) { var v = el(id).value; return v === '' ? null : Number(v); }
+    api('/api/tickets/fares', {
+      method: 'POST',
+      body: JSON.stringify({
+        from_station: el('tix-f-from').value,
+        to_station: el('tix-f-to').value,
+        single_price: numOrNull('tix-f-single'),
+        return_price: numOrNull('tix-f-return'),
+        single_railcard_price: numOrNull('tix-f-rc-single'),
+        return_railcard_price: numOrNull('tix-f-rc-return'),
+        railcard_verified: el('tix-f-verified').checked,
+        source: el('tix-f-source').value,
+        checked_date: el('tix-f-checked').value || null
+      })
+    }).then(function () {
+      ['tix-f-from', 'tix-f-to', 'tix-f-single', 'tix-f-return', 'tix-f-rc-single', 'tix-f-rc-return', 'tix-f-source', 'tix-f-checked'].forEach(function (id) { el(id).value = ''; });
+      el('tix-f-verified').checked = false;
+      return loadAll();
+    }).catch(function (e) { el('tix-find-note').textContent = e.message; });
+  });
+  document.getElementById('tab-tickets').addEventListener('click', function (ev) {
+    var dr = ev.target.closest('[data-del-route]');
+    if (dr) {
+      api('/api/tickets/routes/' + dr.dataset.delRoute, { method: 'DELETE' }).then(loadAll);
+      return;
+    }
+    var df = ev.target.closest('[data-del-fare]');
+    if (df) api('/api/tickets/fares/' + df.dataset.delFare, { method: 'DELETE' }).then(loadAll);
+  });
+  el('tix-date').valueAsDate = new Date();
+  renderPassengers();
+  if (document.getElementById('tab-tickets').classList.contains('active')) loadAll();
+  document.querySelectorAll('[data-tab="tickets"]').forEach(function (btn) {
+    btn.addEventListener('click', loadAll);
+  });
+})();
+</script>

@@ -241,7 +241,7 @@ def main():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    check("DB is user_version 11 after migration", v == 11, f"got {v}")
+    check("DB is user_version 12 after migration", v == 12, f"got {v}")
     after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
              for t in ("calorie_entries", "transactions",
                        "agents", "work_days", "bills")}

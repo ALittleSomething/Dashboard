@@ -19,7 +19,10 @@ Usage:
   (user_version 11: system redesign — shops / categories /
   products / batches / events / foods / configs / recipes, the
   transactions + calorie_entries + budgets + work_days + accounts
-  changes, grocery_items dropped; see migrate_011_data below).
+  changes, grocery_items dropped; see migrate_011_data below),
+  then migration 012 (user_version 12: Tickets tab — ticket_routes /
+  ticket_route_stations / ticket_fares, seeded with the verified
+  James Street to Ellesmere Port route and its 37 checked fares).
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, columns dropped only if
   present, tables/indexes use IF NOT EXISTS, seeds use
@@ -45,7 +48,7 @@ import sys
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 11
+TARGET_VERSION = 12
 
 
 def _load_seeds():
@@ -480,6 +483,50 @@ STATEMENTS_011 = [
 ]
 
 
+STATEMENTS_012 = [
+    ("ticket_routes table",
+     "CREATE TABLE IF NOT EXISTS ticket_routes ("
+     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+     " name TEXT NOT NULL UNIQUE,"
+     " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+     lambda c: _table_exists(c, "ticket_routes")),
+    ("ticket_route_stations table",
+     "CREATE TABLE IF NOT EXISTS ticket_route_stations ("
+     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+     " route_id INTEGER NOT NULL REFERENCES ticket_routes(id)"
+     " ON DELETE CASCADE,"
+     " position INTEGER NOT NULL,"
+     " station TEXT NOT NULL,"
+     " UNIQUE(route_id, position),"
+     " UNIQUE(route_id, station) )",
+     lambda c: _table_exists(c, "ticket_route_stations")),
+    ("ticket_fares table",
+     "CREATE TABLE IF NOT EXISTS ticket_fares ("
+     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+     " from_station TEXT NOT NULL,"
+     " to_station TEXT NOT NULL,"
+     " single_price REAL NOT NULL,"
+     " return_price REAL NOT NULL,"
+     " single_railcard_price REAL,"
+     " return_railcard_price REAL,"
+     " railcard_verified INTEGER NOT NULL DEFAULT 0,"
+     " source TEXT,"
+     " checked_date TEXT,"
+     " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+     " updated_at TEXT NOT NULL DEFAULT (datetime('now')),"
+     " UNIQUE(from_station, to_station) )",
+     lambda c: _table_exists(c, "ticket_fares")),
+    ("idx_ticket_fares_pair index",
+     "CREATE INDEX IF NOT EXISTS idx_ticket_fares_pair "
+     "ON ticket_fares(from_station, to_station)",
+     lambda c: _index_exists(c, "idx_ticket_fares_pair")),
+    ("idx_ticket_route_stations_route index",
+     "CREATE INDEX IF NOT EXISTS idx_ticket_route_stations_route "
+     "ON ticket_route_stations(route_id, position)",
+     lambda c: _index_exists(c, "idx_ticket_route_stations_route")),
+]
+
+
 # (target version, sql file, steps) — applied in order, skipping any
 # migration whose version is already reached.
 MIGRATIONS = [
@@ -662,6 +709,7 @@ MIGRATIONS = [
          lambda c: _column_exists(c, "upload_queue", "claimed_at")),
     ]),
     (11, "011_system_redesign.sql", STATEMENTS_011),
+    (12, "012_tickets.sql", STATEMENTS_012),
 ]
 
 
@@ -1511,6 +1559,111 @@ def seed_work_days(conn):
         "VALUES ('contract_hours_per_week', '37.5')")
     return n, linked
 
+# Tickets tab seed (migration 012): the James Street to Ellesmere
+# Port route and the 37 station-pair fares checked 7 Dec 2026.
+# Railcard prices are stored ONLY for the direct pair (verified
+# £4.95 single / £5.05 return); every other railcard fare is
+# computed by the finder as 1/3 off rounded down to 5p and
+# flagged "estimated". Blank pairs stay absent — never guessed.
+TICKET_ROUTE_SEED = "James Street to Ellesmere Port"
+TICKET_STATIONS_SEED = [
+    'Liverpool James Street',
+    'Hamilton Square',
+    'Birkenhead Central',
+    'Green Lane',
+    'Rock Ferry',
+    'Bebington',
+    'Port Sunlight',
+    'Spital',
+    'Bromborough Rake',
+    'Bromborough',
+    'Eastham Rake',
+    'Hooton',
+    'Little Sutton',
+    'Overpool',
+    'Ellesmere Port',
+]
+TICKET_FARE_SEED = [
+    ('Liverpool James Street', 'Hamilton Square', 3.95, 4.15, 'traintickets.com; Trainline £3.95 single'),
+    ('Liverpool James Street', 'Birkenhead Central', 4, 4.2, 'traintickets.com'),
+    ('Liverpool James Street', 'Green Lane', 4.2, 4.4, 'traintickets.com (reverse fare confirmed)'),
+    ('Liverpool James Street', 'Rock Ferry', 4.6, 4.8, 'traintickets.com; Trainline £4.60 single'),
+    ('Liverpool James Street', 'Bebington', 4.6, 4.8, 'traintickets.com; Trainline £4.60 single'),
+    ('Liverpool James Street', 'Port Sunlight', 4.85, 5.05, 'traintickets.com'),
+    ('Liverpool James Street', 'Spital', 4.85, 5.05, 'traintickets.com'),
+    ('Liverpool James Street', 'Bromborough Rake', 5.3, 5.5, 'traintickets.com; TrainPal £5.30 single'),
+    ('Liverpool James Street', 'Bromborough', 5.3, 5.5, 'traintickets.com'),
+    ('Liverpool James Street', 'Eastham Rake', 5.6, 5.8, 'traintickets.com; Trainline £5.60 single'),
+    ('Liverpool James Street', 'Hooton', 5.6, 5.8, 'traintickets.com; Trainline £5.60 single'),
+    ('Liverpool James Street', 'Little Sutton', 7.45, 7.65, 'traintickets.com; Trainline £7.45 single'),
+    ('Liverpool James Street', 'Overpool', 7.45, 7.65, "ESTIMATED - TrainPal 'from £7.54' sits between single and return; not directly confirmed"),
+    ('Liverpool James Street', 'Ellesmere Port', 7.45, 7.65, 'National Rail (verified 7 Dec). Railcard fares verified: single £4.95, return £5.05 (formula would give £5.10 for the return)'),
+    ('Hamilton Square', 'Port Sunlight', 4.2, 4.4, 'traintickets.com'),
+    ('Hamilton Square', 'Ellesmere Port', 5.75, 5.95, 'traintickets.com'),
+    ('Birkenhead Central', 'Hooton', 5, 5.2, 'traintickets.com; Trainline £5.00 single'),
+    ('Birkenhead Central', 'Ellesmere Port', 5.75, 5.95, 'traintickets.com; Southeastern £5.75 single'),
+    ('Green Lane', 'Overpool', 5.75, 5.95, 'traintickets.com'),
+    ('Green Lane', 'Ellesmere Port', 5.75, 5.95, 'traintickets.com; Southeastern £5.75 single'),
+    ('Rock Ferry', 'Port Sunlight', 3.1, 3.3, 'traintickets.com'),
+    ('Rock Ferry', 'Hooton', 4.5, 4.7, 'traintickets.com; TrainPal £4.65 est.'),
+    ('Rock Ferry', 'Ellesmere Port', 5, 5.2, 'traintickets.com'),
+    ('Bebington', 'Bromborough Rake', 3.25, 3.45, 'traintickets.com; Trainline £3.25 single'),
+    ('Bebington', 'Eastham Rake', 4.35, 4.55, 'traintickets.com; Trainline £4.35 single'),
+    ('Bebington', 'Hooton', 4.35, 4.55, 'traintickets.com; TrainPal £4.38 est.'),
+    ('Bebington', 'Overpool', 5, 5.2, 'traintickets.com; TrainPal £5.00 single'),
+    ('Bebington', 'Ellesmere Port', 5, 5.2, 'traintickets.com; TrainPal £5.08 est.'),
+    ('Port Sunlight', 'Ellesmere Port', 5, 5.2, 'traintickets.com'),
+    ('Spital', 'Overpool', 5, 5.2, 'traintickets.com'),
+    ('Spital', 'Ellesmere Port', 5, 5.2, 'traintickets.com'),
+    ('Bromborough Rake', 'Ellesmere Port', 4.55, 4.75, 'traintickets.com; TrainPal £4.61 est.'),
+    ('Bromborough', 'Ellesmere Port', 4.55, 4.75, 'traintickets.com'),
+    ('Eastham Rake', 'Ellesmere Port', 3.75, 3.95, 'traintickets.com; Trainline £3.75 single'),
+    ('Hooton', 'Ellesmere Port', 3.5, 3.95, 'traintickets.com; TrainPal £3.61 est.'),
+    ('Little Sutton', 'Ellesmere Port', 3.5, 3.95, 'traintickets.com; Southeastern £3.50 single; Trainline £3.50 single'),
+    ('Overpool', 'Ellesmere Port', 2.6, 2.8, 'traintickets.com; Southeastern £2.60 single'),
+]
+
+
+def seed_tickets(conn):
+    """Insert the seeded route + stations + fares if missing.
+
+    Never overwrites live rows: INSERT OR IGNORE on the route
+    name and the fare pair. The direct pair carries the
+    verified railcard prices; all other railcard prices stay
+    NULL so the finder computes them as estimates.
+    Returns (routes, stations, fares) new-row counts.
+    """
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO ticket_routes (name) VALUES (?)",
+        (TICKET_ROUTE_SEED,))
+    n_routes = cur.rowcount
+    row = conn.execute(
+        "SELECT id FROM ticket_routes WHERE name = ?",
+        (TICKET_ROUTE_SEED,)).fetchone()
+    route_id = row[0]
+    n_stations = 0
+    for pos, station in enumerate(TICKET_STATIONS_SEED):
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO ticket_route_stations "
+            "(route_id, position, station) VALUES (?,?,?)",
+            (route_id, pos, station))
+        n_stations += cur.rowcount
+    n_fares = 0
+    for frm, to, single, ret, source in TICKET_FARE_SEED:
+        verified = 1 if (frm, to) == (
+            "Liverpool James Street", "Ellesmere Port") else 0
+        rc_single = 4.95 if verified else None
+        rc_return = 5.05 if verified else None
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO ticket_fares "
+            "(from_station, to_station, single_price, return_price, "
+            " single_railcard_price, return_railcard_price, "
+            " railcard_verified, source, checked_date) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (frm, to, single, ret, rc_single, rc_return,
+             verified, source, "2026-12-07"))
+        n_fares += cur.rowcount
+    return n_routes, n_stations, n_fares
 
 def counts(conn):
     out = {}
@@ -1522,7 +1675,8 @@ def counts(conn):
                   "grocery_batches", "grocery_events", "waste_reasons",
                   "foods", "saved_configs", "config_addons", "recipes",
                   "recipe_ingredients", "budget_categories",
-                  "shop_aliases", "product_barcodes"):
+                  "shop_aliases", "product_barcodes",
+                  "ticket_routes", "ticket_route_stations", "ticket_fares"):
         try:
             out[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         except sqlite3.Error:
@@ -1531,7 +1685,7 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 11")
+    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 12")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -1591,6 +1745,10 @@ def main():
                       f"budgets: {seeded_budgets} new row(s)")
             if target == 11:
                 migrate_011_data(conn)
+            if target == 12:
+                seeded = seed_tickets(conn)
+                print(f"  seeded tickets: {seeded[0]} route(s), "
+                      f"{seeded[1]} station(s), {seeded[2]} fare(s)")
             conn.execute(f"PRAGMA user_version={target}")
             conn.commit()
             version = target
@@ -1643,9 +1801,11 @@ def main():
         _bt = before["transfers"] if isinstance(before["transfers"], int) else 0
         assert after["transfers"] == _bt, \
             f"transfers row count changed: {_bt} -> {after['transfers']}"
-        print("Migrations applied — user_version 11. Row counts preserved, "
+        print("Migrations applied — user_version 12. Row counts preserved, "
               f"5 agents seeded, {after['work_days']} work days, "
-              f"{after['accounts']} accounts + {after['budgets']} budgets.")
+              f"{after['accounts']} accounts + {after['budgets']} budgets, "
+              f"{after['ticket_routes']} ticket route(s) + "
+              f"{after['ticket_fares']} fare(s).")
     finally:
         conn.close()
 

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Dashboard — self-hosted calories + finance + groceries + work tracker.
 
-One page, seven tabs (Overview / Calories / Finance / Groceries / Work /
-Agents / Uploads), SQLite, Flask + Waitress. The data model, API table
-and deploy steps are documented in README.md; the copy rule (generic,
-stable, short) in docs/copy-audit.md.
+One page, eight tabs (Overview / Calories / Finance / Groceries /
+Monthly / Work / Tickets / Agents / Uploads), SQLite, Flask +
+Waitress. The data model, API table and deploy steps are documented
+in README.md; the copy rule (generic, stable, short) in
+docs/copy-audit.md.
 
 Layout of this package:
 - config.py — env vars, paths, structural constants (enums, limits).
