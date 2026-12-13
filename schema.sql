@@ -842,3 +842,24 @@ CREATE INDEX IF NOT EXISTS idx_jobs_claimed
     ON jobs(status, claimed_at);
 CREATE INDEX IF NOT EXISTS idx_job_events_job
     ON job_events(job_id, id);
+
+-- v14 — Screenshot retention metadata (Migration 014). Bytes live
+-- in private files under the data dir, never in result JSON/static.
+CREATE TABLE IF NOT EXISTS job_screenshots (
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    agent TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    monitor INTEGER,
+    sha256 TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'stored'
+        CHECK (status IN ('stored', 'expired', 'missing')),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_job_screenshots_expiry
+    ON job_screenshots(status, expires_at);

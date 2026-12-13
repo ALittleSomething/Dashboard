@@ -6,8 +6,13 @@ GET /api/jobs/next, claims one job atomically, runs it, and posts
 the result back. Rules that live here and nowhere else:
 
 - Types are the closed set in config.JOB_TYPES. Payload is a JSON
-  object capped at 64 KB; result is JSON capped at 3 MB (a
-  screenshot rides in the result as base64).
+  object capped at 64 KB; result is JSON capped at 3 MB. A
+  screenshot's base64 is extracted on receipt into a private file
+  (config.SCREENSHOT_DIR/YYYY/MM/DD/<AGENT>/job-<id>.<ext>, never
+  static), replaced in the result by metadata, and auto-deleted
+  after 3 days; the job_screenshots metadata row is kept, marked
+  expired. Cleanup runs on poll/list/get and via the standalone
+  cleanup_screenshots() (safe to schedule).
 - Approval gate: an antigravity job whose payload mode is not
   "plan", or any job whose payload (or create body) is flagged
   destructive / requires_approval / confirm-tier, is created as
@@ -28,7 +33,11 @@ the result back. Rules that live here and nowhere else:
 
 All timestamps are ISO 8601 UTC text ("...Z") written here.
 """
+import base64
+import binascii
+import hashlib
 import json
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -175,6 +184,243 @@ def _fetch(db, job_id):
                       (job_id,)).fetchone()
 
 
+
+# ------------------------------------------------------------------
+# Screenshot retention: private files, 3-day auto-delete
+# ------------------------------------------------------------------
+
+_IMAGE_FIELDS = ("image_base64", "png_b64", "jpeg_b64", "jpg_b64",
+                 "screenshot_base64", "base64")
+_IMAGE_TYPES = {  # magic prefix -> (mime, ext)
+    b"\xff\xd8\xff": ("image/jpeg", "jpg"),
+    b"\x89PNG\r\n\x1a\n": ("image/png", "png"),
+    b"RIFF": ("image/webp", "webp"),  # + WEBP at offset 8, checked below
+}
+
+
+def _has_screenshots_table(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='job_screenshots'").fetchone() is not None
+
+
+def _screenshot_meta(row):
+    if row is None:
+        return None
+    meta = dict(row)
+    meta["stored"] = meta.get("status") == "stored"
+    meta["url"] = f"/api/jobs/{meta['job_id']}/screenshot"
+    meta.pop("rel_path", None)  # server path never leaves the API
+    return meta
+
+
+def _attach_screenshot(db, job):
+    if job is not None and _has_screenshots_table(db):
+        row = db.execute(
+            "SELECT * FROM job_screenshots WHERE job_id = ?",
+            (job["id"],)).fetchone()
+        if row is not None:
+            job["screenshot"] = _screenshot_meta(row)
+    return job
+
+
+def _detect_image(data):
+    for magic, (mime, ext) in _IMAGE_TYPES.items():
+        if data.startswith(magic):
+            if ext == "webp" and data[8:12] != b"WEBP":
+                continue
+            return mime, ext
+    return None, None
+
+
+def _decode_screenshot(result):
+    """(clean_result, info|None). Raises JobError on bad image data.
+    The base64 field is removed from the clean result either way."""
+    if not isinstance(result, dict):
+        return result, None
+    field = next((f for f in _IMAGE_FIELDS
+                  if isinstance(result.get(f), str) and result[f]),
+                 None)
+    if field is None:
+        return result, None
+    try:
+        data = base64.b64decode(result[field], validate=True)
+    except (binascii.Error, ValueError):
+        raise JobError(400, copy.ERR_JOB_SCREENSHOT_INVALID)
+    mime, ext = _detect_image(data)
+    if mime is None or not data \
+            or len(data) > config.JOB_SCREENSHOT_MAX_BYTES:
+        raise JobError(400, copy.ERR_JOB_SCREENSHOT_INVALID)
+    clean = {k: v for k, v in result.items()
+             if k not in _IMAGE_FIELDS and k != "base64_bytes"}
+    def _int_or_none(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+    info = {"data": data, "mime_type": mime, "ext": ext,
+            "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "width": _int_or_none(result.get("width")),
+            "height": _int_or_none(result.get("height")),
+            "monitor": _int_or_none(result.get("monitor"))}
+    return clean, info
+
+
+def _screenshot_rel_path(job_id, agent, created, ext):
+    return os.path.join(created.strftime("%Y"), created.strftime("%m"),
+                        created.strftime("%d"), agent,
+                        f"job-{job_id}.{ext}")
+
+
+def _write_screenshot_file(rel_path, data):
+    path = os.path.join(config.SCREENSHOT_DIR, rel_path)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return path
+
+
+def _record_screenshot(db, job_id, agent, info, created, expired=False):
+    """Insert/replace metadata + write file (unless already expired).
+    Returns (meta_dict, written_path|None). Caller owns transaction."""
+    expires = created + timedelta(
+        seconds=config.JOB_SCREENSHOT_RETENTION_SECONDS)
+    rel = _screenshot_rel_path(job_id, agent, created, info["ext"])
+    path = None
+    if not expired:
+        path = _write_screenshot_file(rel, info["data"])
+    db.execute(
+        "INSERT OR REPLACE INTO job_screenshots (job_id, agent, "
+        "rel_path, mime_type, size_bytes, width, height, monitor, "
+        "sha256, status, created_at, expires_at, deleted_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (job_id, agent, rel, info["mime_type"], info["size_bytes"],
+         info["width"], info["height"], info["monitor"],
+         info["sha256"], "expired" if expired else "stored",
+         _fmt(created), _fmt(expires),
+         _fmt(expires) if expired else None))
+    row = db.execute("SELECT * FROM job_screenshots WHERE job_id = ?",
+                     (job_id,)).fetchone()
+    return _screenshot_meta(row), path
+
+
+def _prune_empty_dirs(path):
+    root = os.path.abspath(config.SCREENSHOT_DIR)
+    current = os.path.abspath(os.path.dirname(path))
+    while current.startswith(root) and current != root:
+        try:
+            os.rmdir(current)
+        except OSError:
+            break
+        current = os.path.dirname(current)
+
+
+def _migrate_legacy_screenshots(db, now):
+    """Move base64 screenshots still inside jobs.result (pre-v14,
+    e.g. job #2) to private files; expiry counts from the job's
+    completion/creation time, so an already-old one lands expired
+    with metadata only. Idempotent; returns count migrated."""
+    if not _has_screenshots_table(db):
+        return 0
+    rows = db.execute(
+        "SELECT j.* FROM jobs j LEFT JOIN job_screenshots s "
+        "ON s.job_id = j.id WHERE j.type = 'screenshot' "
+        "AND j.result IS NOT NULL AND s.job_id IS NULL").fetchall()
+    migrated = 0
+    for row in rows:
+        result = _loads(row["result"], None)
+        try:
+            clean, info = _decode_screenshot(result)
+        except JobError:
+            continue  # never guess at corrupt legacy data
+        if info is None:
+            continue
+        try:
+            created = _parse_dt(row["completed_at"] or row["created_at"],
+                                "created_at")
+        except JobError:
+            created = now
+        expired = created + timedelta(
+            seconds=config.JOB_SCREENSHOT_RETENTION_SECONDS) <= now
+        _begin(db)
+        written = None
+        try:
+            meta, written = _record_screenshot(
+                db, row["id"], row["claimed_by"] or row["agent"],
+                info, created, expired=expired)
+            clean["screenshot"] = meta
+            db.execute("UPDATE jobs SET result = ? WHERE id = ?",
+                       (json.dumps(clean, ensure_ascii=False), row["id"]))
+            db.commit()
+            migrated += 1
+        except Exception:
+            db.rollback()
+            if written and os.path.exists(written):
+                os.unlink(written)
+            raise
+    return migrated
+
+
+def cleanup_screenshots(db, now=None):
+    """Scheduled-safe retention sweep: migrate any legacy inline
+    screenshots, then delete stored files past their 3-day expiry
+    and mark metadata expired (row kept). Idempotent, returns
+    {"migrated": n, "deleted": n}. Safe to run from cron/a timer
+    as well as on poll/list/get."""
+    now = now or _now()
+    if not _has_screenshots_table(db):
+        return {"migrated": 0, "deleted": 0}
+    migrated = _migrate_legacy_screenshots(db, now)
+    deleted = 0
+    _begin(db)
+    try:
+        rows = db.execute(
+            "SELECT * FROM job_screenshots WHERE status = 'stored' "
+            "AND expires_at <= ?", (_fmt(now),)).fetchall()
+        for row in rows:
+            path = os.path.join(config.SCREENSHOT_DIR, row["rel_path"])
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            db.execute(
+                "UPDATE job_screenshots SET status = 'expired', "
+                "deleted_at = ? WHERE job_id = ?",
+                (_fmt(now), row["job_id"]))
+            _prune_empty_dirs(path)
+            deleted += 1
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {"migrated": migrated, "deleted": deleted}
+
+
+def get_screenshot(db, job_id):
+    """(abs_path, mime_type, meta) for admin download, or JobError
+    404 (none) / 410 (expired/deleted). Runs retention first."""
+    cleanup_screenshots(db)
+    if not _has_screenshots_table(db):
+        raise JobError(404, copy.ERR_JOB_SCREENSHOT_NOT_FOUND)
+    row = db.execute("SELECT * FROM job_screenshots WHERE job_id = ?",
+                     (job_id,)).fetchone()
+    if row is None:
+        raise JobError(404, copy.ERR_JOB_SCREENSHOT_NOT_FOUND)
+    if row["status"] != "stored":
+        raise JobError(410, copy.ERR_JOB_SCREENSHOT_EXPIRED)
+    root = os.path.abspath(config.SCREENSHOT_DIR)
+    path = os.path.abspath(os.path.join(root, row["rel_path"]))
+    if not path.startswith(root + os.sep) or not os.path.isfile(path):
+        db.execute("UPDATE job_screenshots SET status = 'missing' "
+                   "WHERE job_id = ?", (job_id,))
+        db.commit()
+        raise JobError(410, copy.ERR_JOB_SCREENSHOT_EXPIRED)
+    return path, row["mime_type"], _screenshot_meta(row)
+
 # ------------------------------------------------------------------
 # Sweep: expiry + stale-claim requeue. Runs inside the caller's
 # transaction (the caller commits), so a claim and the sweep that
@@ -245,6 +491,7 @@ def sweep_jobs(db, now=None):
     except Exception:
         db.rollback()
         raise
+    cleanup_screenshots(db, now)
 
 
 # ------------------------------------------------------------------
@@ -402,7 +649,8 @@ def list_jobs(db, status=None, agent=None, job_type=None, limit=100):
         params.append(job_type)
     query += " ORDER BY id DESC LIMIT ?"
     params.append(limit)
-    return [job_dict(r) for r in db.execute(query, params).fetchall()]
+    return [_attach_screenshot(db, job_dict(r))
+            for r in db.execute(query, params).fetchall()]
 
 
 def get_job(db, job_id):
@@ -410,7 +658,7 @@ def get_job(db, job_id):
     row = _fetch(db, job_id)
     if row is None:
         raise JobError(404, copy.ERR_JOB_NOT_FOUND)
-    return job_dict(row, events=_events(db, job_id))
+    return _attach_screenshot(db, job_dict(row, events=_events(db, job_id)))
 
 
 def approve_job(db, job_id, data):
@@ -491,6 +739,7 @@ def claim_next(db, agent, wait_seconds=0):
     wait = max(0.0, min(float(wait_seconds or 0),
                         float(config.JOB_LONG_POLL_MAX_SECONDS)))
     deadline = time.monotonic() + wait
+    cleanup_screenshots(db)  # retention also runs on agent poll
     while True:
         job = _claim_once(db, agent, _now())
         if job is not None:
@@ -551,6 +800,17 @@ def submit_result(db, job_id, agent, data):
         if row["status"] != "running" or row["claimed_by"] != agent:
             db.rollback()
             raise JobError(409, copy.ERR_JOB_NOT_CLAIMED)
+        # Screenshot bytes never stay in result JSON: extract to a
+        # private file + metadata row in this same transaction.
+        written_path = None
+        if row["type"] == "screenshot" and status == "completed" \
+                and _has_screenshots_table(db):
+            clean, info = _decode_screenshot(result)
+            if info is not None:
+                meta, written_path = _record_screenshot(
+                    db, job_id, agent, info, now)
+                clean["screenshot"] = meta
+                result = clean
         cur = db.execute(
             "UPDATE jobs SET status = ?, result = ?, error = ?, "
             "quota_before = COALESCE(?, quota_before), "
@@ -565,6 +825,8 @@ def submit_result(db, job_id, agent, data):
              _fmt(now), _fmt(now), job_id, agent))
         if not cur.rowcount:
             db.rollback()
+            if written_path and os.path.exists(written_path):
+                os.unlink(written_path)
             raise JobError(409, copy.ERR_JOB_NOT_CLAIMED)
         _audit(db, job_id, status, agent,
                {"attempt": row["attempts"],
@@ -572,9 +834,10 @@ def submit_result(db, job_id, agent, data):
                now)
         row = _fetch(db, job_id)
         db.commit()
-    except JobError:
-        raise
     except Exception:
         db.rollback()
+        wp = locals().get("written_path")
+        if wp and os.path.exists(wp):
+            os.unlink(wp)
         raise
-    return job_dict(row)
+    return _attach_screenshot(db, job_dict(row))

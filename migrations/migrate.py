@@ -24,7 +24,8 @@ Usage:
   ticket_route_stations / ticket_fares, seeded with the verified
   James Street to Ellesmere Port route and its 37 checked fares),
   then migration 013 (user_version 13: jobs queue — jobs /
-  job_events for agent work over HTTP long-poll).
+  job_events for agent work over HTTP long-poll), then migration
+  014 (user_version 14: job_screenshots retention metadata).
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, columns dropped only if
   present, tables/indexes use IF NOT EXISTS, seeds use
@@ -50,7 +51,7 @@ import sys
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 13
+TARGET_VERSION = 14
 
 
 def _load_seeds():
@@ -591,6 +592,27 @@ STATEMENTS_013 = [
 ]
 
 
+
+STATEMENTS_014 = [
+    ("job_screenshots table",
+     "CREATE TABLE IF NOT EXISTS job_screenshots ("
+     " job_id INTEGER PRIMARY KEY REFERENCES jobs(id)"
+     " ON DELETE CASCADE,"
+     " agent TEXT NOT NULL, rel_path TEXT NOT NULL,"
+     " mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,"
+     " width INTEGER, height INTEGER, monitor INTEGER,"
+     " sha256 TEXT NOT NULL,"
+     " status TEXT NOT NULL DEFAULT 'stored'"
+     " CHECK (status IN ('stored', 'expired', 'missing')),"
+     " created_at TEXT NOT NULL, expires_at TEXT NOT NULL,"
+     " deleted_at TEXT )",
+     lambda c: _table_exists(c, "job_screenshots")),
+    ("idx_job_screenshots_expiry index",
+     "CREATE INDEX IF NOT EXISTS idx_job_screenshots_expiry "
+     "ON job_screenshots(status, expires_at)",
+     lambda c: _index_exists(c, "idx_job_screenshots_expiry")),
+]
+
 # (target version, sql file, steps) — applied in order, skipping any
 # migration whose version is already reached.
 MIGRATIONS = [
@@ -775,6 +797,7 @@ MIGRATIONS = [
     (11, "011_system_redesign.sql", STATEMENTS_011),
     (12, "012_tickets.sql", STATEMENTS_012),
     (13, "013_jobs.sql", STATEMENTS_013),
+    (14, "014_job_screenshots.sql", STATEMENTS_014),
 ]
 
 
@@ -1742,7 +1765,7 @@ def counts(conn):
                   "recipe_ingredients", "budget_categories",
                   "shop_aliases", "product_barcodes",
                   "ticket_routes", "ticket_route_stations", "ticket_fares",
-                  "jobs", "job_events"):
+                  "jobs", "job_events", "job_screenshots"):
         try:
             out[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         except sqlite3.Error:

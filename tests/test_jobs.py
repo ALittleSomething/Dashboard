@@ -5,7 +5,7 @@ Run: ~/workspace/.dash-venv/bin/python tests/test_jobs.py
 (exits non-zero if any check fails; prints a summary at the end)
 
 Covers:
-- migration 12 -> 13 (jobs / job_events created, user_version 13,
+- migration 12 -> 14 (jobs / job_events / job_screenshots, v14,
   re-runnable)
 - admin auth: X-Api-Key only on create/list/get/approve
 - agent auth: X-Agent-Token checked against SHA-256 hashes from
@@ -103,6 +103,7 @@ def past_iso(seconds_ago):
 def main():
     # -- 1. migration 12 -> 13 ---------------------------------------
     app_mod.init_db()
+    db_exec("DROP TABLE IF EXISTS job_screenshots")
     db_exec("DROP TABLE IF EXISTS job_events")
     db_exec("DROP TABLE IF EXISTS jobs")
     db_exec("PRAGMA user_version=12")
@@ -115,9 +116,9 @@ def main():
     v = conn.execute("PRAGMA user_version").fetchone()[0]
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
-    check("DB is user_version 13 after migration", v == 13, f"got {v}")
-    check("jobs + job_events tables created",
-          {"jobs", "job_events"} <= tables, str(sorted(tables)))
+    check("DB is user_version 14 after migration", v == 14, f"got {v}")
+    check("jobs + events + screenshots tables created",
+          {"jobs", "job_events", "job_screenshots"} <= tables, str(sorted(tables)))
     conn.close()
     r = subprocess.run(
         [sys.executable, os.path.join(REPO, "migrations", "migrate.py"),
@@ -385,9 +386,54 @@ def main():
     r = requests.post(base + f"/api/jobs/{shot_id}/result",
                       headers=edith,
                       json={"status": "completed",
-                            "result": {"png_b64": "aGVsbG8="}})
+                            "result": {"image_base64": "/9j/4HRlc3QtanBlZy1ieXRlc//Z", "format": "jpeg", "width": 1280, "height": 720, "monitor": 2}})
     check("job still completable after oversized result rejected",
           r.status_code == 200 and r.json()["status"] == "completed")
+
+
+    # -- 7b. screenshot retention: private file, 3-day expiry -------
+    job = get_job(shot_id).json()
+    check("screenshot result has no base64",
+          "image_base64" not in json.dumps(job["result"]))
+    meta = job.get("screenshot") or {}
+    check("screenshot metadata stored + expiry set",
+          meta.get("status") == "stored" and meta.get("expires_at"),
+          str(meta))
+    shot_files = []
+    for root, _dirs, files in os.walk(os.path.join(DATA, "screenshots")):
+        shot_files += [os.path.join(root, f) for f in files]
+    check("screenshot file organised by date/agent/job",
+          len(shot_files) == 1 and "EDITH" in shot_files[0]
+          and f"job-{shot_id}.jpg" in shot_files[0], str(shot_files))
+    check("screenshot download needs admin key",
+          requests.get(base + f"/api/jobs/{shot_id}/screenshot").status_code == 401)
+    r = requests.get(base + f"/api/jobs/{shot_id}/screenshot", headers=admin)
+    check("admin screenshot download 200 jpeg no-store",
+          r.status_code == 200 and r.headers.get("Content-Type", "").startswith("image/jpeg")
+          and "no-store" in r.headers.get("Cache-Control", ""))
+    # legacy inline screenshot (pre-v14 shape) migrates on list
+    r = create({"type": "screenshot", "payload": {}})
+    legacy_id = r.json()["id"]
+    check("legacy screenshot job claimed", next_job().json()["id"] == legacy_id)
+    db_exec("UPDATE jobs SET status='completed', completed_at=?, result=? WHERE id=?",
+            (past_iso(3600), json.dumps({"image_base64": "/9j/4HRlc3QtanBlZy1ieXRlc//Z", "width": 10}), legacy_id))
+    job = get_job(legacy_id).json()
+    check("legacy screenshot migrated out of result",
+          "image_base64" not in json.dumps(job["result"])
+          and (job.get("screenshot") or {}).get("status") == "stored",
+          str(job.get("screenshot")))
+    # expiry: force both past 3 days, list triggers cleanup
+    db_exec("UPDATE job_screenshots SET expires_at=?", (past_iso(60),))
+    requests.get(base + "/api/jobs", headers=admin)
+    check("expired screenshot files deleted",
+          not any(os.path.exists(f) for f in shot_files))
+    job = get_job(shot_id).json()
+    check("metadata kept marked expired after deletion",
+          (job.get("screenshot") or {}).get("status") == "expired"
+          and (job.get("screenshot") or {}).get("deleted_at"))
+    check("expired screenshot download -> 410",
+          requests.get(base + f"/api/jobs/{shot_id}/screenshot",
+                       headers=admin).status_code == 410)
 
     # -- 8. long-poll returns a job created mid-wait ------------------
     outcome = {}

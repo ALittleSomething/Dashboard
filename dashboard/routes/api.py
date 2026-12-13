@@ -10,7 +10,7 @@ import os
 import sqlite3
 from datetime import datetime, timedelta
 
-from flask import jsonify, request, session
+from flask import jsonify, request, send_file, session
 from werkzeug.utils import secure_filename
 
 from .. import config, copy
@@ -111,6 +111,7 @@ from ..services.jobs import (
     claim_next,
     create_job,
     get_job,
+    get_screenshot,
     list_jobs,
     submit_result,
 )
@@ -3602,3 +3603,21 @@ def api_jobs_result(job_id):
     except JobError as e:
         return _job_error(e)
     return jsonify(job)
+
+
+@app.route("/api/jobs/<int:job_id>/screenshot", methods=["GET"])
+def api_jobs_screenshot(job_id):
+    """Admin-only screenshot download from private storage.
+    410 once the 3-day retention has deleted the file."""
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    try:
+        path, mime, _meta = get_screenshot(get_db(), job_id)
+    except JobError as e:
+        return _job_error(e)
+    resp = send_file(path, mimetype=mime, as_attachment=False,
+                     download_name=f"job-{job_id}-screenshot")
+    resp.headers["Cache-Control"] = "private, no-store"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp

@@ -11,6 +11,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.environ.get("DASHBOARD_DB", os.path.join(ROOT, "data", "dashboard.db"))
 DATA_DIR = os.path.dirname(os.path.abspath(DB_PATH))
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
+# Private screenshot files (never under static/): organised
+# screenshots/YYYY/MM/DD/<AGENT>/job-<id>.<ext>, auto-deleted
+# after JOB_SCREENSHOT_RETENTION_SECONDS; metadata row is kept.
+SCREENSHOT_DIR = os.environ.get(
+    "DASHBOARD_SCREENSHOT_DIR", os.path.join(DATA_DIR, "screenshots"))
 API_KEY = os.environ.get("DASHBOARD_API_KEY", "")
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 PORT = int(os.environ.get("PORT", "8080"))
@@ -169,5 +174,7 @@ JOB_MAX_ATTEMPTS = 3
 JOB_STALE_GRACE_SECONDS = 180  # requeue at claimed + timeout + 180 s
 JOB_LONG_POLL_MAX_SECONDS = 25
 JOB_DEFAULT_AGENT = "EDITH"
+JOB_SCREENSHOT_RETENTION_SECONDS = 3 * 24 * 60 * 60  # 3 days
+JOB_SCREENSHOT_MAX_BYTES = 2 * 1024 * 1024
 
 
