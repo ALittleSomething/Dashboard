@@ -15,6 +15,19 @@ API_KEY = os.environ.get("DASHBOARD_API_KEY", "")
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 PORT = int(os.environ.get("PORT", "8080"))
 
+# Jobs queue agent auth: SHA-256 hex digests of agent tokens ONLY —
+# a plain token never appears in code, config or the DB. Either a
+# JSON map {"EDITH": "<sha256hex>", ...} in
+# DASHBOARD_AGENT_TOKEN_HASHES, or the single-agent fallback
+# EDITH_AGENT_TOKEN_HASH (used only when EDITH is absent from the
+# JSON map). Generate a hash with:
+#   printf %s "$TOKEN" | sha256sum
+AGENTS_UI_ENABLED = os.environ.get(
+    "DASHBOARD_AGENTS_UI", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+AGENT_TOKEN_HASHES = os.environ.get("DASHBOARD_AGENT_TOKEN_HASHES", "")
+EDITH_AGENT_TOKEN_HASH = os.environ.get("EDITH_AGENT_TOKEN_HASH", "")
+
 # Donut colours for the Finance balances card, in account order
 # (reused round-robin). Kept here so a visual change is one edit.
 DONUT_COLORS = ["#2dd4bf", "#8b5cf6", "#f59e0b", "#34d399",
@@ -131,5 +144,30 @@ ALLOWED_UPLOAD_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
 MAX_UPLOAD_FILES = 10
+
+
+# Jobs queue (v13): work handed to an agent (EDITH on the PC) over
+# HTTP long-poll. Types/statuses are closed sets; the limits below
+# are the queue contract — payload/result caps, expiry window,
+# stale-claim requeue and the long-poll ceiling.
+JOB_TYPES = ("health", "screenshot", "antigravity", "powershell",
+             "uia", "mouse", "keyboard")
+
+JOB_STATUSES = ("awaiting_approval", "pending", "running",
+                "completed", "failed", "expired")
+
+JOB_EVENT_TYPES = ("created", "approved", "claimed", "completed",
+                   "failed", "expired", "requeued")
+
+JOB_PAYLOAD_MAX_BYTES = 64 * 1024
+JOB_RESULT_MAX_BYTES = 3 * 1024 * 1024
+JOB_DEFAULT_TTL_SECONDS = 60 * 60          # expires_at default: 1 h
+JOB_MAX_TTL_SECONDS = 7 * 24 * 60 * 60     # expires_at ceiling: 7 d
+JOB_DEFAULT_TIMEOUT_SECONDS = 300
+JOB_MAX_TIMEOUT_SECONDS = 2 * 60 * 60
+JOB_MAX_ATTEMPTS = 3
+JOB_STALE_GRACE_SECONDS = 180  # requeue at claimed + timeout + 180 s
+JOB_LONG_POLL_MAX_SECONDS = 25
+JOB_DEFAULT_AGENT = "EDITH"
 
 

@@ -22,7 +22,9 @@ Usage:
   changes, grocery_items dropped; see migrate_011_data below),
   then migration 012 (user_version 12: Tickets tab — ticket_routes /
   ticket_route_stations / ticket_fares, seeded with the verified
-  James Street to Ellesmere Port route and its 37 checked fares).
+  James Street to Ellesmere Port route and its 37 checked fares),
+  then migration 013 (user_version 13: jobs queue — jobs /
+  job_events for agent work over HTTP long-poll).
 - Safe to re-run: checks PRAGMA user_version first, and each step is
   guarded (columns added only if missing, columns dropped only if
   present, tables/indexes use IF NOT EXISTS, seeds use
@@ -48,7 +50,7 @@ import sys
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET_VERSION = 12
+TARGET_VERSION = 13
 
 
 def _load_seeds():
@@ -527,6 +529,68 @@ STATEMENTS_012 = [
 ]
 
 
+STATEMENTS_013 = [
+    ("jobs table",
+     "CREATE TABLE IF NOT EXISTS jobs ("
+     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+     " agent TEXT NOT NULL DEFAULT 'EDITH',"
+     " type TEXT NOT NULL CHECK (type IN ("
+     "  'health', 'screenshot', 'antigravity', 'powershell',"
+     "  'uia', 'mouse', 'keyboard')),"
+     " status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ("
+     "  'awaiting_approval', 'pending', 'running',"
+     "  'completed', 'failed', 'expired')),"
+     " payload TEXT NOT NULL DEFAULT '{}',"
+     " result TEXT,"
+     " error TEXT,"
+     " requires_approval INTEGER NOT NULL DEFAULT 0,"
+     " approved INTEGER NOT NULL DEFAULT 0,"
+     " approved_at TEXT,"
+     " priority INTEGER NOT NULL DEFAULT 0,"
+     " timeout_seconds INTEGER NOT NULL DEFAULT 300,"
+     " attempts INTEGER NOT NULL DEFAULT 0,"
+     " max_attempts INTEGER NOT NULL DEFAULT 3,"
+     " claimed_by TEXT,"
+     " claimed_at TEXT,"
+     " quota_before TEXT,"
+     " quota_after TEXT,"
+     " quota_reset_at TEXT,"
+     " expires_at TEXT NOT NULL,"
+     " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+     " updated_at TEXT NOT NULL DEFAULT (datetime('now')),"
+     " completed_at TEXT )",
+     lambda c: _table_exists(c, "jobs")),
+    ("job_events table",
+     "CREATE TABLE IF NOT EXISTS job_events ("
+     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+     " job_id INTEGER NOT NULL REFERENCES jobs(id)"
+     " ON DELETE CASCADE,"
+     " event_type TEXT NOT NULL CHECK (event_type IN ("
+     "  'created', 'approved', 'claimed', 'completed',"
+     "  'failed', 'expired', 'requeued')),"
+     " actor TEXT,"
+     " detail TEXT NOT NULL DEFAULT '{}',"
+     " created_at TEXT NOT NULL DEFAULT (datetime('now')) )",
+     lambda c: _table_exists(c, "job_events")),
+    ("idx_jobs_claim index",
+     "CREATE INDEX IF NOT EXISTS idx_jobs_claim "
+     "ON jobs(agent, status, priority DESC, id)",
+     lambda c: _index_exists(c, "idx_jobs_claim")),
+    ("idx_jobs_status_expires index",
+     "CREATE INDEX IF NOT EXISTS idx_jobs_status_expires "
+     "ON jobs(status, expires_at)",
+     lambda c: _index_exists(c, "idx_jobs_status_expires")),
+    ("idx_jobs_claimed index",
+     "CREATE INDEX IF NOT EXISTS idx_jobs_claimed "
+     "ON jobs(status, claimed_at)",
+     lambda c: _index_exists(c, "idx_jobs_claimed")),
+    ("idx_job_events_job index",
+     "CREATE INDEX IF NOT EXISTS idx_job_events_job "
+     "ON job_events(job_id, id)",
+     lambda c: _index_exists(c, "idx_job_events_job")),
+]
+
+
 # (target version, sql file, steps) — applied in order, skipping any
 # migration whose version is already reached.
 MIGRATIONS = [
@@ -710,6 +774,7 @@ MIGRATIONS = [
     ]),
     (11, "011_system_redesign.sql", STATEMENTS_011),
     (12, "012_tickets.sql", STATEMENTS_012),
+    (13, "013_jobs.sql", STATEMENTS_013),
 ]
 
 
@@ -1676,7 +1741,8 @@ def counts(conn):
                   "foods", "saved_configs", "config_addons", "recipes",
                   "recipe_ingredients", "budget_categories",
                   "shop_aliases", "product_barcodes",
-                  "ticket_routes", "ticket_route_stations", "ticket_fares"):
+                  "ticket_routes", "ticket_route_stations", "ticket_fares",
+                  "jobs", "job_events"):
         try:
             out[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         except sqlite3.Error:
@@ -1685,7 +1751,8 @@ def counts(conn):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Migrate dashboard DB to user_version 12")
+    ap = argparse.ArgumentParser(
+        description=f"Migrate dashboard DB to user_version {TARGET_VERSION}")
     ap.add_argument("--db", default=os.environ.get(
         "DASHBOARD_DB", os.path.join(HERE, "..", "data", "dashboard.db")),
         help="SQLite DB path")
@@ -1801,7 +1868,8 @@ def main():
         _bt = before["transfers"] if isinstance(before["transfers"], int) else 0
         assert after["transfers"] == _bt, \
             f"transfers row count changed: {_bt} -> {after['transfers']}"
-        print("Migrations applied — user_version 12. Row counts preserved, "
+        print(f"Migrations applied — user_version {TARGET_VERSION}. "
+              "Row counts preserved, "
               f"5 agents seeded, {after['work_days']} work days, "
               f"{after['accounts']} accounts + {after['budgets']} budgets, "
               f"{after['ticket_routes']} ticket route(s) + "

@@ -14,7 +14,7 @@ from flask import jsonify, request, session
 from werkzeug.utils import secure_filename
 
 from .. import config, copy
-from ..auth import api_auth, api_error, login_required
+from ..auth import agent_auth, api_auth, api_error, login_required
 from ..db import account_exists, get_db, get_setting, purchase_exists
 from ..copy import CAL_FIELDS
 from ..flask_app import app
@@ -104,6 +104,15 @@ from ..services.groceries import (
     use_some,
     waste_summary,
     add_shop_alias,
+)
+from ..services.jobs import (
+    JobError,
+    approve_job,
+    claim_next,
+    create_job,
+    get_job,
+    list_jobs,
+    submit_result,
 )
 from ..services.reporting import monthly_report
 from ..services.tickets import (
@@ -3490,3 +3499,106 @@ def api_tickets_find():
     except ValueError as e:
         return api_error(400, {"error": str(e)})
     return jsonify(result)
+
+
+# ----------------------------------------------------------------------
+# Jobs queue (v13) — admin creates/approves/inspects with X-Api-Key
+# only (no web session); the target agent claims with X-Agent-Token
+# (hashed tokens, see dashboard/auth.py) and posts its result.
+# ----------------------------------------------------------------------
+
+def _job_error(e):
+    return api_error(e.status, {"error": e.message})
+
+
+@app.route("/api/jobs", methods=["POST"])
+def api_jobs_create():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return api_error(400, {"error": copy.ERR_JOB_PAYLOAD_OBJECT})
+    try:
+        job = create_job(get_db(), data)
+    except JobError as e:
+        return _job_error(e)
+    return jsonify(job), 201
+
+
+@app.route("/api/jobs", methods=["GET"])
+def api_jobs_list():
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    try:
+        jobs = list_jobs(get_db(),
+                         status=request.args.get("status") or None,
+                         agent=request.args.get("agent") or None,
+                         job_type=request.args.get("type") or None,
+                         limit=request.args.get("limit", 100))
+    except JobError as e:
+        return _job_error(e)
+    return jsonify(jobs)
+
+
+@app.route("/api/jobs/next", methods=["GET"])
+def api_jobs_next():
+    """Agent long-poll: ?agent=EDITH&wait=25 (wait clamped to 25 s).
+    200 with the claimed job, or 204 when the wait runs out."""
+    requested = request.args.get("agent") or None
+    agent, err = agent_auth(requested)
+    if err:
+        return api_error(*err)
+    raw_wait = request.args.get("wait", "0")
+    try:
+        wait = float(raw_wait)
+    except (TypeError, ValueError):
+        return api_error(400, {"error": copy.ERR_JOB_WAIT})
+    if wait < 0:
+        return api_error(400, {"error": copy.ERR_JOB_WAIT})
+    job = claim_next(get_db(), agent, wait)
+    if job is None:
+        return "", 204
+    return jsonify(job)
+
+
+@app.route("/api/jobs/<int:job_id>", methods=["GET"])
+def api_jobs_get(job_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    try:
+        job = get_job(get_db(), job_id)
+    except JobError as e:
+        return _job_error(e)
+    return jsonify(job)
+
+
+@app.route("/api/jobs/<int:job_id>/approve", methods=["POST"])
+def api_jobs_approve(job_id):
+    err = api_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True) or {}
+    try:
+        job = approve_job(get_db(), job_id, data)
+    except JobError as e:
+        return _job_error(e)
+    return jsonify(job)
+
+
+@app.route("/api/jobs/<int:job_id>/result", methods=["POST"])
+def api_jobs_result(job_id):
+    """Result from the claiming agent only (token identifies it)."""
+    agent, err = agent_auth()
+    if err:
+        return api_error(*err)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return api_error(400, {"error": copy.ERR_JOB_PAYLOAD_OBJECT})
+    try:
+        job = submit_result(get_db(), job_id, agent, data)
+    except JobError as e:
+        return _job_error(e)
+    return jsonify(job)

@@ -789,3 +789,56 @@ CREATE INDEX IF NOT EXISTS idx_ticket_fares_pair
     ON ticket_fares(from_station, to_station);
 CREATE INDEX IF NOT EXISTS idx_ticket_route_stations_route
     ON ticket_route_stations(route_id, position);
+
+-- v13 — Jobs queue: agent work over HTTP long-poll + audit trail.
+-- (Migration 013; a fresh DB gets the empty tables here. Payload /
+-- result JSON caps and the approval/expiry/stale rules live in
+-- dashboard/services/jobs.py; audit detail never holds payload or
+-- result content.)
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent TEXT NOT NULL DEFAULT 'EDITH',
+    type TEXT NOT NULL CHECK (type IN (
+        'health', 'screenshot', 'antigravity', 'powershell',
+        'uia', 'mouse', 'keyboard')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+        'awaiting_approval', 'pending', 'running',
+        'completed', 'failed', 'expired')),
+    payload TEXT NOT NULL DEFAULT '{}',
+    result TEXT,
+    error TEXT,
+    requires_approval INTEGER NOT NULL DEFAULT 0,
+    approved INTEGER NOT NULL DEFAULT 0,
+    approved_at TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    timeout_seconds INTEGER NOT NULL DEFAULT 300,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    claimed_by TEXT,
+    claimed_at TEXT,
+    quota_before TEXT,
+    quota_after TEXT,
+    quota_reset_at TEXT,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS job_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL CHECK (event_type IN (
+        'created', 'approved', 'claimed', 'completed',
+        'failed', 'expired', 'requeued')),
+    actor TEXT,
+    detail TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim
+    ON jobs(agent, status, priority DESC, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_expires
+    ON jobs(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_claimed
+    ON jobs(status, claimed_at);
+CREATE INDEX IF NOT EXISTS idx_job_events_job
+    ON job_events(job_id, id);

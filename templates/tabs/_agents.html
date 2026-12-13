@@ -2,6 +2,7 @@
   <section id="tab-agents" class="tab-panel {{ 'active' if tab == 'agents' else '' }}">
     <div class="sec-head"><h2>{{ icon('bot', 17) }} Agents</h2>
       <span class="sec-actions"><span class="hint">{{ copy.agents_hint }}</span>
+      <a class="btn" href="/agents">System map</a>
       <button class="icon-btn gear-btn" type="button" title="Agents settings" aria-label="Agents settings" data-open-settings="agents">{{ icon('gear', 16) }}</button></span></div>
 
     {% include 'tabs/_hub_live.html' %}

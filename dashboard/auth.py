@@ -6,7 +6,10 @@ Also home to the two dependency-free web protections (stdlib only):
 - CSRF: a per-session token (secrets.token_hex) checked on browser
   POSTs to web routes; the JSON API (X-Api-Key) is not in scope.
 """
+import hashlib
 import hmac
+import json
+import re
 import secrets
 import time
 from functools import wraps
@@ -39,6 +42,72 @@ def api_auth():
 
 def api_error(status, payload):
     return jsonify(payload), status
+
+
+# ------------------------------------------------------------------
+# Agent auth for the jobs queue: the agent sends its plain token in
+# X-Agent-Token; the server stores only SHA-256 hex digests, from
+# DASHBOARD_AGENT_TOKEN_HASHES (JSON {"EDITH": "<sha256hex>"}) or
+# the EDITH_AGENT_TOKEN_HASH fallback. A plain token is never in
+# code, config or the DB. Config values are read on every call so
+# a hash can be rotated (and tests can swap them) without a restart
+# of the auth logic itself.
+# ------------------------------------------------------------------
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _agent_token_hashes():
+    """{AGENT: sha256hex} from config; malformed entries are dropped
+    (a bad hash configures nobody, it never matches anything)."""
+    hashes = {}
+    raw = (config.AGENT_TOKEN_HASHES or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for agent, digest in parsed.items():
+                digest = str(digest or "").strip().lower()
+                if digest.startswith("sha256:"):
+                    digest = digest[len("sha256:"):]
+                agent = str(agent or "").strip().upper()
+                if agent and _SHA256_HEX.match(digest):
+                    hashes[agent] = digest
+    edith = (config.EDITH_AGENT_TOKEN_HASH or "").strip().lower()
+    if edith.startswith("sha256:"):
+        edith = edith[len("sha256:"):]
+    if "EDITH" not in hashes and _SHA256_HEX.match(edith):
+        hashes["EDITH"] = edith
+    return hashes
+
+
+def agent_auth(expected_agent=None):
+    """Authenticate X-Agent-Token. Returns (agent, None) on success
+    or (None, (status, payload)) on failure.
+
+    With `expected_agent`, the token must belong to that agent.
+    Without it, the token itself identifies the agent — and must
+    match exactly one configured hash, so a token shared by two
+    agents cannot impersonate either when submitting a result.
+    Every configured hash is compared (constant-time per compare,
+    no early exit on a match)."""
+    supplied = request.headers.get("X-Agent-Token", "")
+    if not supplied:
+        return None, (401, {"error": copy.ERR_AGENT_TOKEN_INVALID})
+    digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
+    matched = []
+    for agent, stored in _agent_token_hashes().items():
+        if hmac.compare_digest(digest, stored):
+            matched.append(agent)
+    if expected_agent:
+        expected = str(expected_agent).strip().upper()
+        if expected in matched:
+            return expected, None
+        return None, (401, {"error": copy.ERR_AGENT_TOKEN_INVALID})
+    if len(matched) == 1:
+        return matched[0], None
+    return None, (401, {"error": copy.ERR_AGENT_TOKEN_INVALID})
 
 
 # ------------------------------------------------------------------
