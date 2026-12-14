@@ -52,6 +52,7 @@
       {% set pending_n = queue_items | selectattr('status', 'equalto', 'pending') | list | length %}
       {% if pending_n %}<span class="count">{{ pending_n }}</span>{% endif %}
     </button>
+    <a class="tab-link" href="/services">{{ icon('link', 16) }} Services</a>
     <a class="tab-link" href="/knowledge">{{ icon('nodes', 16) }} Knowledge</a>
     <a class="tab-link" href="/library">{{ icon('box', 16) }} Library</a>
   </nav>

@@ -1,0 +1,47 @@
+{% from '_icons.html' import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Services · Dashboard</title>
+<script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+<style>{% include '_styles.html' %}</style>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tailwind.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='agents-ui.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='services-ui.css') }}">
+</head>
+<body class="aui-body">
+<header class="topbar"><div class="topbar-in">
+  <div class="brand"><span class="brand-mark">{{ icon('link', 22) }}</span>
+    <div><h1>Services</h1><p>Every private site on the VPS, one tap away</p></div></div>
+  <div class="top-actions">
+    <a class="icon-btn" href="/agents" title="System map" aria-label="System map">{{ icon('bot', 18) }}</a>
+    <a class="icon-btn" href="/knowledge" title="Knowledge" aria-label="Knowledge">{{ icon('nodes', 18) }}</a>
+    <a class="icon-btn" href="/dashboard" title="Back to dashboard" aria-label="Back to dashboard">{{ icon('grid', 18) }}</a>
+  </div>
+</div></header>
+
+<main class="wrap aui-wrap s-wrap">
+  <p class="s-note"><span class="s-live-dot" aria-hidden="true"></span>
+    Tailscale-only — these links work when Tailscale is on. Each service keeps its own login.</p>
+  {% for group in groups %}
+  <section class="s-group" aria-label="{{ group.title }}">
+    <h2 class="s-group-title">{{ group.title }}</h2>
+    <div class="s-grid">
+      {% for item in group['items'] %}
+      <a class="s-card" href="{{ item.url }}"{% if item.external %} target="_blank" rel="noopener noreferrer"{% endif %}>
+        <span class="s-card-icon">{{ icon(item.icon, 22) }}</span>
+        <span class="s-card-body">
+          <span class="s-card-name">{{ item.name }}{% if item.external %} <span class="s-ext" aria-label="opens in a new tab">↗</span>{% endif %}</span>
+          <span class="s-card-desc">{{ item.desc }}</span>
+          <span class="s-card-meta">{{ item.meta }}</span>
+        </span>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+  {% endfor %}
+</main>
+</body>
+</html>

@@ -1,0 +1,42 @@
+/* Services page — Relay-consistent with agents-ui.css (aui vars). */
+.s-wrap { max-width: 1320px; }
+.s-note { color: var(--aui-muted); margin: 4px 0 20px; display: flex;
+  align-items: center; gap: 9px; flex-wrap: wrap; }
+.s-live-dot { width: 9px; height: 9px; border-radius: 999px; flex: none;
+  background: var(--aui-green); box-shadow: 0 0 12px var(--aui-green); }
+.s-group { margin-bottom: 26px; }
+.s-group-title { font-size: 1rem; letter-spacing: .04em;
+  text-transform: uppercase; color: var(--aui-muted);
+  margin: 0 0 12px; font-weight: 700; }
+.s-grid { display: grid; gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
+.s-card { display: flex; gap: 14px; align-items: flex-start;
+  padding: 18px; border-radius: 20px; text-decoration: none;
+  border: 1px solid var(--aui-line); background: var(--aui-panel-2);
+  color: var(--aui-ink); min-height: 44px;
+  transition: border-color .15s ease, box-shadow .15s ease,
+    transform .15s ease; }
+.s-card:hover, .s-card:focus-visible {
+  border-color: var(--aui-violet);
+  box-shadow: 0 0 0 1px var(--aui-violet),
+    0 10px 30px rgba(124, 58, 237, .25); }
+.s-card:active { transform: scale(.99); }
+.s-card-icon { flex: none; width: 46px; height: 46px; border-radius: 14px;
+  display: grid; place-items: center; color: var(--aui-violet);
+  border: 1px solid var(--aui-line-strong);
+  background: rgba(124, 58, 237, .12); }
+.s-card-body { display: flex; flex-direction: column; gap: 3px;
+  min-width: 0; }
+.s-card-name { font-weight: 700; font-size: 1.05rem; }
+.s-ext { color: var(--aui-muted); font-size: .85em; }
+.s-card-desc { color: var(--aui-ink-2); line-height: 1.45; }
+.s-card-meta { color: var(--aui-muted); font-size: .85em;
+  font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) {
+  .s-grid { grid-template-columns: 1fr; }
+  .s-card { padding: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .s-card { transition: none; }
+  .s-card:active { transform: none; }
+}
