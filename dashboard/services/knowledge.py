@@ -74,8 +74,8 @@ def _parse_note(path):
                 if line.lower().startswith("title:"):
                     title = line.split(":", 1)[1].strip().strip("\"'")
                 elif line.lower().startswith("tags:"):
-                    tags = [t.strip() for t in
-                            line.split(":", 1)[1].strip("[]").split(",")
+                    tags = [t.strip().strip("[]") for t in
+                            line.split(":", 1)[1].split(",")
                             if t.strip()]
             body = text[end + 4:].lstrip("\n")
     if not title:
