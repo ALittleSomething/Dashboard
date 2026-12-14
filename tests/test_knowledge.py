@@ -99,6 +99,59 @@ def main():
           client.post("/api/knowledge/propose",
                       json={"title": "x", "body": "y"}).status_code == 401)
 
+    # Knowledge page UI: login-only, people/ hidden, review moves.
+    check("knowledge page logged out -> login redirect",
+          client.get("/knowledge").status_code == 302)
+    check("knowledge data logged out -> login redirect",
+          client.get("/knowledge/data").status_code == 302)
+    client.post("/login", data={"password": "test-pass"})
+    page = client.get("/knowledge")
+    check("knowledge page loads logged in",
+          page.status_code == 200 and b"Proposal inbox" in page.data)
+    data = client.get("/knowledge/data").get_json()
+    check("UI data hides people folder",
+          all(f["name"] != "people" for f in data["folders"])
+          and all(n["folder"] != "people" for n in data["notes"]))
+    check("UI data lists pending proposals",
+          data["pending_proposals"] >= 2, str(data["proposals"]))
+    check("UI search works logged in",
+          client.get("/knowledge/search?q=deploy").status_code == 200)
+    check("UI note read works",
+          client.get("/knowledge/note",
+                     query_string={"path": "runbooks/deploy-dashboard.md"}
+                     ).status_code == 200)
+    check("UI people note hidden",
+          client.get("/knowledge/note",
+                     query_string={"path": "people/README.md"}
+                     ).status_code == 404)
+    prop = client.get("/knowledge/proposal",
+                      query_string={"name": first}).get_json()
+    check("UI proposal read", "hello hub" in prop["body"])
+    check("proposal traversal refused",
+          client.get("/knowledge/proposal",
+                     query_string={"name": "../x.md"}).status_code == 400)
+    with client.session_transaction() as sess:
+        token = sess.get("_csrf_token")
+    if not token:
+        client.get("/knowledge")
+        with client.session_transaction() as sess:
+            token = sess.get("_csrf_token")
+    r = client.post("/knowledge/proposal/review",
+                    data={"name": first, "action": "approve",
+                          "csrf_token": token},
+                    headers={"Origin": "http://localhost"})
+    check("approve moves proposal", r.status_code == 200
+          and r.get_json()["status"] == "approved", r.text[:200])
+    check("approved file kept, pending gone",
+          os.path.isfile(os.path.join(TMP, "inbox", "approved", first))
+          and not os.path.exists(os.path.join(TMP, "inbox", first)))
+    check("review bad action -> 400",
+          client.post("/knowledge/proposal/review",
+                      data={"name": first, "action": "delete",
+                            "csrf_token": token},
+                      headers={"Origin": "http://localhost"}
+                      ).status_code == 400)
+
     # Quota alert thresholds 50/20/5.
     check("quota levels", [quota_alert_level(p) for p in
           (100, 51, 50, 21, 20, 6, 5, 0, None)] ==

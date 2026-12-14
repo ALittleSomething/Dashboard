@@ -193,3 +193,84 @@ def propose_write(title, body, folder="inbox", proposed_by="agent"):
     os.replace(tmp, path)
     return {"proposal": name, "target_folder": folder,
             "status": "awaiting_review"}
+
+
+# --- Proposal inbox review (UI) -----------------------------------
+# Review never deletes and never writes the vault: approve/reject
+# moves the proposal file into inbox/approved|rejected (reversible,
+# same volume). Promotion into the vault stays a git commit.
+_PROPOSAL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.md$")
+
+
+def _proposal_meta(path, status):
+    with open(path, "rb") as fh:
+        raw = fh.read(_MAX_PROPOSAL_BYTES + 1)
+    text = raw[:_MAX_PROPOSAL_BYTES].decode("utf-8", "replace")
+    meta = {"name": os.path.basename(path), "status": status,
+            "title": os.path.splitext(os.path.basename(path))[0],
+            "target_folder": None, "proposed_by": None,
+            "modified": datetime.fromtimestamp(
+                os.stat(path).st_mtime, timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ")}
+    body = text
+    if text.startswith("---\n"):
+        end = text.find("\n---", 4)
+        if end != -1:
+            for line in text[4:end].splitlines():
+                for key in ("title", "target_folder", "proposed_by"):
+                    if line.lower().startswith(key + ":"):
+                        meta[key] = line.split(":", 1)[1].strip()
+            body = text[end + 4:].lstrip("\n")
+    meta["body"] = body
+    return meta
+
+
+def _inbox_dir(status="pending"):
+    inbox = os.path.abspath(config.KNOWLEDGE_INBOX_DIR)
+    return inbox if status == "pending" else os.path.join(inbox, status)
+
+
+def list_proposals():
+    out = []
+    for status in ("pending", "approved", "rejected"):
+        base = _inbox_dir(status)
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base), reverse=True):
+            path = os.path.join(base, name)
+            if name.endswith(".md") and os.path.isfile(path):
+                meta = _proposal_meta(path, status)
+                meta.pop("body")
+                out.append(meta)
+    return out
+
+
+def _proposal_path(name, status="pending"):
+    name = str(name or "")
+    if not _PROPOSAL_NAME_RE.match(name) or ".." in name:
+        raise KnowledgeError(400, "invalid proposal name")
+    if status not in ("pending", "approved", "rejected"):
+        raise KnowledgeError(400, "invalid proposal status")
+    path = os.path.join(_inbox_dir(status), name)
+    if not os.path.isfile(path):
+        raise KnowledgeError(404, "proposal not found")
+    return path
+
+
+def read_proposal(name, status="pending"):
+    return _proposal_meta(_proposal_path(name, status), status)
+
+
+def review_proposal(name, action):
+    """Approve/reject a pending proposal by moving it aside."""
+    if action not in ("approve", "reject"):
+        raise KnowledgeError(400, "invalid review action")
+    src = _proposal_path(name, "pending")
+    status = "approved" if action == "approve" else "rejected"
+    dest_dir = _inbox_dir(status)
+    os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+    dest = os.path.join(dest_dir, os.path.basename(src))
+    if os.path.exists(dest):
+        raise KnowledgeError(409, "already reviewed")
+    os.replace(src, dest)
+    return {"name": os.path.basename(src), "status": status}

@@ -13,12 +13,19 @@ this is admin-only like the rest of /api, and agents propose
 through JARVIS. Removal: delete this file, services/knowledge.py,
 knowledge/ and the import line in routes/__init__.py.
 """
-from flask import jsonify, request
+from flask import jsonify, render_template, request
 
-from ..auth import api_auth, api_error
+from .. import config
+from ..auth import api_auth, api_error, login_required
 from ..flask_app import app
 from ..services.knowledge import (KnowledgeError, list_notes,
-                                  propose_write, read_note, search)
+                                  list_proposals, propose_write,
+                                  read_note, read_proposal,
+                                  review_proposal, search)
+
+# The UI never surfaces people/ (personal notes stay out of this
+# page by design); the admin API behaviour is unchanged.
+_UI_HIDDEN_FOLDERS = {"people"}
 
 
 def _guard():
@@ -74,3 +81,76 @@ def api_knowledge_propose():
     except KnowledgeError as e:
         return jsonify({"error": e.message}), e.status
     return jsonify(result), 201
+
+
+# --- Knowledge page UI (session login only) ------------------------
+
+@app.route("/knowledge")
+@login_required
+def knowledge_page():
+    return render_template("knowledge.html")
+
+
+@app.route("/knowledge/data")
+@login_required
+def knowledge_data():
+    notes = [n for n in list_notes()
+             if n["folder"] not in _UI_HIDDEN_FOLDERS]
+    folders = [{"name": f,
+                "count": sum(1 for n in notes if n["folder"] == f)}
+               for f in config.KNOWLEDGE_FOLDERS
+               if f not in _UI_HIDDEN_FOLDERS]
+    proposals = list_proposals()
+    return jsonify({
+        "folders": folders, "notes": notes, "proposals": proposals,
+        "pending_proposals": sum(
+            1 for x in proposals if x["status"] == "pending")})
+
+
+@app.route("/knowledge/search")
+@login_required
+def knowledge_search():
+    try:
+        results = search(request.args.get("q", ""),
+                         folder=request.args.get("folder") or None,
+                         limit=request.args.get("limit", 30))
+    except (KnowledgeError, ValueError) as e:
+        return jsonify({"error": getattr(e, "message", "bad request")}), \
+            getattr(e, "status", 400)
+    return jsonify({"results": [
+        r for r in results if r["folder"] not in _UI_HIDDEN_FOLDERS]})
+
+
+@app.route("/knowledge/note")
+@login_required
+def knowledge_note():
+    try:
+        note = read_note(request.args.get("path", ""))
+    except KnowledgeError as e:
+        return jsonify({"error": e.message}), e.status
+    if note["folder"] in _UI_HIDDEN_FOLDERS:
+        return jsonify({"error": "note not found"}), 404
+    return jsonify(note)
+
+
+@app.route("/knowledge/proposal")
+@login_required
+def knowledge_proposal():
+    try:
+        return jsonify(read_proposal(
+            request.args.get("name", ""),
+            request.args.get("status", "pending")))
+    except KnowledgeError as e:
+        return jsonify({"error": e.message}), e.status
+
+
+@app.route("/knowledge/proposal/review", methods=["POST"])
+@login_required
+def knowledge_proposal_review():
+    # CSRF enforced by web before_request gate (non-/api POST).
+    data = request.get_json(silent=True) or request.form
+    try:
+        return jsonify(review_proposal(
+            data.get("name"), data.get("action")))
+    except KnowledgeError as e:
+        return jsonify({"error": e.message}), e.status

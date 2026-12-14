@@ -1,0 +1,63 @@
+{% from '_icons.html' import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<title>Knowledge · Dashboard</title>
+<script>(function(){try{var t=localStorage.getItem('dash-theme');if(t){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+<style>{% include '_styles.html' %}</style>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tailwind.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='agents-ui.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='knowledge-ui.css') }}">
+</head>
+<body class="aui-body">
+<header class="topbar"><div class="topbar-in">
+  <div class="brand"><span class="brand-mark">{{ icon('nodes', 22) }}</span>
+    <div><h1>Knowledge</h1><p>Vault · search · proposal inbox</p></div></div>
+  <div class="top-actions">
+    <span id="k-pending" class="hint" role="status"></span>
+    <a class="icon-btn" href="/agents" title="Agents" aria-label="Agents">{{ icon('bot', 18) }}</a>
+    <a class="icon-btn" href="/dashboard?tab=agents" title="Back to dashboard" aria-label="Back to dashboard">{{ icon('grid', 18) }}</a>
+  </div>
+</div></header>
+
+<main class="wrap aui-wrap k-wrap">
+  <section class="card k-search-card">
+    <form id="k-search" class="k-search" role="search">
+      <input type="search" name="q" placeholder="Search the vault…" aria-label="Search the vault" autocomplete="off">
+      <select name="folder" aria-label="Folder"><option value="">All folders</option></select>
+      <button class="btn k-btn-lime" type="submit">Search</button>
+      <button class="btn" type="button" id="k-clear">Browse all</button>
+    </form>
+    <div id="k-folders" class="k-folders" aria-label="Folders"></div>
+  </section>
+
+  <section class="k-cols">
+    <div class="card">
+      <div class="sec-head"><h2>{{ icon('nodes', 17) }} Notes</h2>
+        <span class="hint" id="k-notes-count"></span></div>
+      <div id="k-notes" class="k-list"></div>
+    </div>
+    <div class="card">
+      <div class="sec-head"><h2>{{ icon('activity', 17) }} Reader</h2>
+        <span class="hint" id="k-reader-path"></span></div>
+      <article id="k-reader" class="k-reader"><p class="hint">Select a note or proposal to read it here.</p></article>
+      <div id="k-review" class="k-review" hidden>
+        <button class="btn k-btn-lime" type="button" data-action="approve">Approve proposal</button>
+        <button class="btn k-btn-danger" type="button" data-action="reject">Reject</button>
+        <span class="hint">Approve moves it to the approved inbox for git promotion — nothing is written to the vault automatically.</span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="sec-head"><h2>{{ icon('clock', 17) }} Proposal inbox</h2>
+        <span class="hint" id="k-proposals-count"></span></div>
+      <div id="k-proposals" class="k-list"></div>
+    </div>
+  </section>
+  <p id="k-error" class="upload-error" role="alert"></p>
+</main>
+<script src="{{ url_for('static', filename='knowledge-ui.js') }}" defer></script>
+</body>
+</html>
