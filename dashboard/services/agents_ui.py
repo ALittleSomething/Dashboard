@@ -84,6 +84,17 @@ def _quota_percent(value):
     return None
 
 
+def quota_alert_level(percent):
+    """Alert level for a % -remaining reading: critical <=5,
+    warning <=20, notice <=50, else ok (None when unknown)."""
+    if percent is None:
+        return None
+    for threshold, level in config.QUOTA_ALERT_THRESHOLDS:
+        if percent <= threshold:
+            return level
+    return "ok"
+
+
 def _loads(text):
     try:
         return json.loads(text) if text is not None else None
@@ -139,31 +150,58 @@ def overview(db, agent=None, status=None, job_type=None, limit=50):
             reading = _loads(row["quota_after"])
             if reading is None:
                 reading = _loads(row["quota_before"])
+            percent = _quota_percent(reading)
             quota[row["agent"]] = {
-                "percent_remaining": _quota_percent(reading),
+                "percent_remaining": percent,
+                "alert_level": quota_alert_level(percent),
                 "reset_at": row["quota_reset_at"],
                 "updated_at": row["updated_at"],
             }
-        query = ("SELECT id, agent, type, status, requires_approval, "
-                 "approved, priority, attempts, claimed_by, claimed_at, "
-                 "quota_reset_at, expires_at, created_at, updated_at, "
-                 "completed_at FROM jobs WHERE 1 = 1")
+        has_shots = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='job_screenshots'").fetchone() is not None
+        shot_cols = (", s.status AS shot_status, "
+                     "s.expires_at AS shot_expires_at"
+                     if has_shots else
+                     ", NULL AS shot_status, NULL AS shot_expires_at")
+        shot_join = (" LEFT JOIN job_screenshots s ON s.job_id = jobs.id"
+                     if has_shots else "")
+        query = ("SELECT jobs.id, jobs.agent, jobs.type, jobs.status, "
+                 "jobs.requires_approval, jobs.approved, jobs.priority, "
+                 "jobs.attempts, jobs.claimed_by, jobs.claimed_at, "
+                 "jobs.timeout_seconds, jobs.quota_reset_at, "
+                 "jobs.expires_at, jobs.created_at, jobs.updated_at, "
+                 "jobs.completed_at" + shot_cols +
+                 " FROM jobs" + shot_join + " WHERE 1 = 1")
         params = []
         if agent:
-            query += " AND agent = ?"
+            query += " AND jobs.agent = ?"
             params.append(str(agent).strip().upper())
         if status in config.JOB_STATUSES:
-            query += " AND status = ?"
+            query += " AND jobs.status = ?"
             params.append(status)
         if job_type in config.JOB_TYPES:
-            query += " AND type = ?"
+            query += " AND jobs.type = ?"
             params.append(job_type)
-        query += " ORDER BY id DESC LIMIT ?"
+        query += " ORDER BY jobs.id DESC LIMIT ?"
         params.append(max(1, min(int(limit or 50), 200)))
         for row in db.execute(query, params):
             job = dict(row)
             job["requires_approval"] = bool(job["requires_approval"])
             job["approved"] = bool(job["approved"])
+            # Screenshot expiry is visible metadata (no path/content):
+            # stored files auto-delete at expires_at, row is kept.
+            shot_status = job.pop("shot_status", None)
+            shot_expires = job.pop("shot_expires_at", None)
+            if shot_status:
+                expiry = _parse(shot_expires)
+                job["screenshot"] = {
+                    "status": shot_status,
+                    "expires_at": shot_expires,
+                    "seconds_until_expiry": (
+                        max(0, int((expiry - now).total_seconds()))
+                        if expiry and shot_status == "stored" else None),
+                }
             jobs.append(job)
         for row in db.execute(
                 "SELECT e.id, e.job_id, e.event_type, e.actor, "
@@ -271,6 +309,9 @@ def overview(db, agent=None, status=None, job_type=None, limit=50):
         "counts": {s: counts.get(s, 0) for s in config.JOB_STATUSES},
         "agents": sorted(per_agent),
         "quota": quota,
+        "quota_alerts": [
+            {"agent": agent, **q} for agent, q in sorted(quota.items())
+            if q.get("alert_level") in ("notice", "warning", "critical")],
         "jobs": jobs,
         "timeline": events,
         "filters": {"agent": agent, "status": status,

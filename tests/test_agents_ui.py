@@ -117,6 +117,37 @@ def main():
           and r.get_json()["status"] == "pending",
           r.get_data(as_text=True))
 
+    # Quota alerts (50/20/5) + screenshot expiry visibility.
+    with app_mod.app.app_context():
+        db = get_db()
+        low = create_job(db, {"agent": "FRIDAY", "type": "health",
+                              "payload": {},
+                              "quota_after": {"percent_remaining": 4}})
+        shot = create_job(db, {"agent": "EDITH", "type": "screenshot",
+                               "payload": {}})
+        db.execute(
+            "INSERT INTO job_screenshots (job_id, agent, rel_path, "
+            "mime_type, size_bytes, sha256, status, created_at, "
+            "expires_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (shot["id"], "EDITH", "2026/12/13/EDITH/job-x.png",
+             "image/png", 123, "0"*64, "stored", "2026-12-13T00:00:00Z",
+             "2099-01-01T00:00:00Z"))
+        db.commit()
+    data = client.get("/agents/data").get_json()
+    check("quota alert critical at 4%",
+          data["quota"]["FRIDAY"]["alert_level"] == "critical"
+          and any(a["agent"] == "FRIDAY"
+                  for a in data["quota_alerts"]), str(data["quota"]))
+    shot_job = [j for j in data["jobs"] if j["id"] == shot["id"]][0]
+    check("screenshot expiry visible in overview",
+          shot_job["screenshot"]["status"] == "stored"
+          and shot_job["screenshot"]["expires_at"].startswith("2099")
+          and shot_job["screenshot"]["seconds_until_expiry"] > 0,
+          str(shot_job))
+    check("screenshot server path never leaked",
+          "rel_path" not in str(data) and "job-x.png" not in str(data))
+    check("job timeout visible", shot_job["timeout_seconds"] == 300)
+
     config.AGENTS_UI_ENABLED = False
     try:
         check("flag off 404s page",

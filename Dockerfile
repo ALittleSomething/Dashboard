@@ -10,6 +10,7 @@ COPY app.py schema.sql seed.py ./
 COPY dashboard ./dashboard
 COPY templates ./templates
 COPY migrations ./migrations
+COPY knowledge ./knowledge
 COPY tools/tailwind-input.css tools/build-tailwind.sh ./tools/
 
 # Tailwind CSS (roadmap item 6): compile the utilities stylesheet at

@@ -35,6 +35,12 @@
     awaiting_approval: "!", failed: "\u2715", expired: "\u25cb",
     pending: "\u25f7", online: "\u2713", working: "\u25cf",
     standby: "\u25f7", off: "\u25cb", planned: "\u25cb" };
+  function quotaAlert(q) {
+    if (!q || !q.alert_level || q.alert_level === "ok") return "";
+    return " \u26a0 quota " + q.alert_level +
+      (q.alert_level === "critical" ? " \u2014 reserve for urgent fixes"
+       : q.alert_level === "warning" ? " \u2014 batch small tasks" : "");
+  }
   function badge(status) {
     var map = { running: "b-green", completed: "b-green",
       awaiting_approval: "b-amber", failed: "b-red",
@@ -102,11 +108,13 @@
         btn.append(el("div", "meta", ago(n.last_activity_at)));
       }
       if (n.quota && n.quota.percent_remaining != null) {
-        var bar = el("div", "aui-quota"), fill = el("i");
+        var bar = el("div", "aui-quota " +
+          (n.quota.alert_level || "")), fill = el("i");
         fill.style.width = n.quota.percent_remaining + "%";
         bar.append(fill); btn.append(bar,
           el("div", "meta", Math.round(n.quota.percent_remaining) +
-             "% quota · " + countdown(n.quota.reset_at)));
+             "% quota · " + countdown(n.quota.reset_at) +
+             quotaAlert(n.quota)));
       }
       btn.addEventListener("click", function () {
         selected = n.id; renderMap(); renderDetail();
@@ -127,7 +135,8 @@
         ? ago(n.last_activity_at) : "—"]];
     if (n.quota) {
       bits.push(["Quota", n.quota.percent_remaining == null ? "—"
-        : Math.round(n.quota.percent_remaining) + "% remaining"],
+        : Math.round(n.quota.percent_remaining) + "% remaining" +
+          quotaAlert(n.quota)],
         ["Quota reset", n.quota.reset_at
           ? countdown(n.quota.reset_at) : "—"]);
     }
@@ -156,7 +165,15 @@
           " · attempts " + job.attempts +
           (job.claimed_by ? " · claimed by " + job.claimed_by +
             " " + ago(job.claimed_at) : "") +
-          " · expires " + ago(job.expires_at).replace(" ago", "")));
+          " · expires " + ago(job.expires_at).replace(" ago", "") +
+          (job.timeout_seconds ? " · timeout " +
+            Math.round(job.timeout_seconds / 60) + "m" : "") +
+          (job.screenshot ? " · screenshot " + job.screenshot.status +
+            (job.screenshot.status === "stored" &&
+             job.screenshot.seconds_until_expiry != null
+              ? ", auto-deletes in " +
+                Math.ceil(job.screenshot.seconds_until_expiry / 3600) + "h"
+              : "") : "")));
       row.append(badge(job.status), grow);
       if (job.status === "awaiting_approval") {
         var btn = el("button", "aui-approve", "Approve");
@@ -236,8 +253,8 @@
       var row = el("div", "row");
       row.append(el("span", null, agent + "-AG quota"),
         el("span", null, Math.round(q.percent_remaining) + "% \u00b7 " +
-           countdown(q.reset_at)));
-      var bar = el("div", "bar"), fill = el("i");
+           countdown(q.reset_at) + quotaAlert(q)));
+      var bar = el("div", "bar " + (q.alert_level || "")), fill = el("i");
       fill.style.width = q.percent_remaining + "%";
       bar.append(fill); wrap.append(row, bar); tele.append(wrap);
     });

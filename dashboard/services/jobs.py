@@ -560,6 +560,12 @@ def create_job(db, data):
         raise JobError(413, copy.ERR_JOB_PAYLOAD_TOO_LARGE)
 
     now = _now()
+    timeout = data.get("timeout_seconds", payload.get("timeout_seconds"))
+    timeout = (config.JOB_TYPE_TIMEOUT_DEFAULTS.get(
+                   job_type, config.JOB_DEFAULT_TIMEOUT_SECONDS)
+               if timeout is None
+               else _as_int(timeout, "timeout_seconds"))
+    timeout = max(1, min(timeout, config.JOB_MAX_TIMEOUT_SECONDS))
     if data.get("expires_at") is not None:
         expires = _parse_dt(data["expires_at"], "expires_at")
     elif data.get("ttl_seconds") is not None \
@@ -571,18 +577,17 @@ def create_job(db, data):
             raise JobError(400, copy.ERR_JOB_EXPIRES_FUTURE)
         expires = now + timedelta(seconds=ttl)
     else:
-        expires = now + timedelta(
-            seconds=config.JOB_DEFAULT_TTL_SECONDS)
+        # Default expiry must outlive a long job's queue+run window,
+        # or an awaiting-approval antigravity job expires before it
+        # can be approved/claimed. Explicit expiry still wins.
+        expires = now + timedelta(seconds=max(
+            config.JOB_DEFAULT_TTL_SECONDS, timeout + 900))
     if expires <= now:
         raise JobError(400, copy.ERR_JOB_EXPIRES_FUTURE)
     # 7-day ceiling: a later expires_at is clamped, not honoured.
     expires = min(expires, now + timedelta(
         seconds=config.JOB_MAX_TTL_SECONDS))
 
-    timeout = data.get("timeout_seconds", payload.get("timeout_seconds"))
-    timeout = (config.JOB_DEFAULT_TIMEOUT_SECONDS if timeout is None
-               else _as_int(timeout, "timeout_seconds"))
-    timeout = max(1, min(timeout, config.JOB_MAX_TIMEOUT_SECONDS))
     priority = data.get("priority", 0)
     priority = 0 if priority is None else _as_int(priority, "priority")
     priority = max(-100, min(priority, 100))

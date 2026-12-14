@@ -169,7 +169,29 @@ JOB_RESULT_MAX_BYTES = 3 * 1024 * 1024
 JOB_DEFAULT_TTL_SECONDS = 60 * 60          # expires_at default: 1 h
 JOB_MAX_TTL_SECONDS = 7 * 24 * 60 * 60     # expires_at ceiling: 7 d
 JOB_DEFAULT_TIMEOUT_SECONDS = 300
+# Long-running types get a longer default: a flat 300 s meant an
+# antigravity job still working at 300+180 s was stale-requeued
+# (and could then run twice). Explicit timeout_seconds still wins,
+# clamped to JOB_MAX_TIMEOUT_SECONDS.
+JOB_TYPE_TIMEOUT_DEFAULTS = {
+    "antigravity": 3600,   # coding/audit runs routinely exceed 5 min
+    "powershell": 900,
+    "uia": 900,
+}
 JOB_MAX_TIMEOUT_SECONDS = 2 * 60 * 60
+# Quota alert thresholds (% remaining): at/below -> level.
+QUOTA_ALERT_THRESHOLDS = ((5, "critical"), (20, "warning"),
+                          (50, "notice"))
+# Knowledge hub v1: Markdown vault baked into the image from the
+# repo (knowledge/); proposals land in the data volume inbox and
+# are promoted into the vault by git, never written in place.
+KNOWLEDGE_DIR = os.environ.get(
+    "DASHBOARD_KNOWLEDGE_DIR", os.path.join(ROOT, "knowledge"))
+KNOWLEDGE_INBOX_DIR = os.environ.get(
+    "DASHBOARD_KNOWLEDGE_INBOX_DIR",
+    os.path.join(DATA_DIR, "knowledge-inbox"))
+KNOWLEDGE_FOLDERS = ("people", "projects", "system", "runbooks",
+                     "skills", "commands", "decisions", "inbox")
 JOB_MAX_ATTEMPTS = 3
 JOB_STALE_GRACE_SECONDS = 180  # requeue at claimed + timeout + 180 s
 JOB_LONG_POLL_MAX_SECONDS = 25

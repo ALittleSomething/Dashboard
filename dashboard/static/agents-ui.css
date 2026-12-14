@@ -320,3 +320,12 @@ body.aui-body::before { display: none; }
   .aui-hero { grid-template-columns: 1fr; }
   .aui-side { grid-template-columns: 1fr; }
 }
+
+/* Quota alerts: notice <=50%, warning <=20%, critical <=5% */
+.aui-quota.notice i, .aui-tele .bar.notice i {
+  background: linear-gradient(90deg, #fbbf24, #f59e0b); }
+.aui-quota.warning i, .aui-tele .bar.warning i {
+  background: linear-gradient(90deg, #fb923c, #f97316); }
+.aui-quota.critical i, .aui-tele .bar.critical i {
+  background: linear-gradient(90deg, #fb7185, #e11d48);
+  box-shadow: 0 0 12px rgba(251,113,133,.7); }
